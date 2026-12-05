@@ -1,10 +1,6 @@
 """
-Persistent configuration store for the Telegram Stremio addon.
-
-- Environment variables remain the base layer (12-factor friendly)
-- data/config.json (saved via the /configure wizard) overrides env values
-- The wizard is locked behind CONFIG_PASSWORD; first-run claim is allowed only
-  when no password exists and no config has been saved yet.
+File-backed configuration store for /configure overrides.
+Env vars act as defaults; values saved in data/config.json take precedence.
 """
 
 import os
@@ -21,7 +17,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.getenv("DATA_DIR", os.path.join(BASE_DIR, "data"))
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 
-# Keys that may be stored/edited via the wizard
 WIZARD_KEYS = [
     "API_ID", "API_HASH", "BOT_TOKEN", "USER_SESSION_STRING",
     "TELEGRAM_CHANNEL_ID", "LOG_CHANNEL_ID",
@@ -55,7 +50,6 @@ def _verify_password(password: str, stored: str) -> bool:
 
 
 def load_file_config() -> dict:
-    """Load the saved wizard config (empty dict if none)."""
     try:
         if os.path.exists(CONFIG_FILE):
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -68,7 +62,6 @@ def load_file_config() -> dict:
 
 
 def sanitize_file_config(data: dict) -> dict:
-    """Keep only known keys, coerce types. Password is stored hashed."""
     clean = {}
     for k in WIZARD_KEYS:
         if k not in data:
@@ -85,17 +78,16 @@ def sanitize_file_config(data: dict) -> dict:
             v = bool(v) if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
         else:
             v = str(v).strip()
-            if v == "":
-                continue
-        if k == "CONFIG_PASSWORD":
-            if "$" not in str(v):  # store hashed, never plaintext
-                v = _hash_password(str(v))
+            if k == "CONFIG_PASSWORD":
+                if not v:
+                    continue
+                if "$" not in v:
+                    v = _hash_password(v)
         clean[k] = v
     return clean
 
 
 def save_file_config(data: dict) -> bool:
-    """Persist sanitized config atomically. Returns True on success."""
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         clean = sanitize_file_config(data)
@@ -110,7 +102,6 @@ def save_file_config(data: dict) -> bool:
 
 
 def verify_wizard_password(password: str) -> bool:
-    """Check a password against stored hash, CONFIG_PASSWORD, or API_KEY fallback."""
     if not password:
         return False
     file_cfg = load_file_config()
@@ -120,7 +111,6 @@ def verify_wizard_password(password: str) -> bool:
     env_pass = os.getenv("CONFIG_PASSWORD", "").strip()
     if env_pass:
         return hmac.compare_digest(password, env_pass)
-    # Fallback to API_KEY if CONFIG_PASSWORD is not set
     api_key = os.getenv("API_KEY", "").strip()
     if api_key:
         return hmac.compare_digest(password, api_key)
@@ -128,7 +118,6 @@ def verify_wizard_password(password: str) -> bool:
 
 
 def can_unlock_wizard() -> bool:
-    """Check if an unlock method exists (stored hash, CONFIG_PASSWORD, or API_KEY)."""
     file_cfg = load_file_config()
     if file_cfg.get("CONFIG_PASSWORD"):
         return True
@@ -140,14 +129,11 @@ def can_unlock_wizard() -> bool:
 
 
 def is_first_run() -> bool:
-    """Wizard is openly claimable only on completely unconfigured fresh instances with no existing credentials."""
-    file_cfg = load_file_config()
-    if file_cfg:
+    """Allow open claim only on a brand-new instance with no config or credentials."""
+    if load_file_config():
         return False
     if os.getenv("CONFIG_PASSWORD", "").strip():
         return False
-    # If the instance already has Telegram credentials or an API key configured,
-    # NEVER allow an open first-run claim by random visitors on public deployments!
     if os.getenv("API_ID") or os.getenv("API_KEY") or os.getenv("BOT_TOKEN") or os.getenv("USER_SESSION_STRING"):
         return False
     return True
@@ -158,7 +144,6 @@ def wizard_locked() -> bool:
 
 
 def mask_value(key: str, value) -> str:
-    """Mask secrets for display in the wizard UI."""
     if value is None or value == "":
         return ""
     s = str(value)
@@ -170,32 +155,29 @@ def mask_value(key: str, value) -> str:
 
 
 def validate_config_dict(data: dict) -> list:
-    """Validate a candidate config dict (pre-save). Returns list of error strings."""
     errors = []
-    merged = dict(data)
-    api_id = merged.get("API_ID")
+    api_id = data.get("API_ID")
     try:
-        api_id_int = int(api_id)
-        if api_id_int <= 0:
+        if int(api_id) <= 0:
             raise ValueError
     except (TypeError, ValueError):
         errors.append("API_ID must be a positive integer.")
 
-    if not merged.get("API_HASH"):
+    if not data.get("API_HASH"):
         errors.append("API_HASH is required (get it from my.telegram.org).")
 
-    if not merged.get("BOT_TOKEN") and not merged.get("USER_SESSION_STRING"):
+    if not data.get("BOT_TOKEN") and not data.get("USER_SESSION_STRING"):
         errors.append("Either BOT_TOKEN or USER_SESSION_STRING is required.")
 
-    if not merged.get("TELEGRAM_CHANNEL_ID"):
-        errors.append("TELEGRAM_CHANNEL_ID is required (comma separated channel ids).")
+    if not data.get("TELEGRAM_CHANNEL_ID"):
+        errors.append("TELEGRAM_CHANNEL_ID is required (comma-separated channel IDs).")
 
-    if merged.get("ADDON_URL"):
-        url = str(merged["ADDON_URL"]).strip()
+    if data.get("ADDON_URL"):
+        url = str(data["ADDON_URL"]).strip()
         if not url.startswith(("http://", "https://")):
             errors.append("ADDON_URL must start with http:// or https://")
 
-    if merged.get("BOT_TOKEN") and not str(merged["BOT_TOKEN"]).count(":") == 1:
+    if data.get("BOT_TOKEN") and str(data["BOT_TOKEN"]).count(":") != 1:
         errors.append("BOT_TOKEN format looks invalid (expected '123456:ABC-DEF...').")
 
     return errors

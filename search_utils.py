@@ -8,8 +8,6 @@ RES_1080P = "1080p"
 RES_720P = "720p"
 RES_480P = "480p"
 RES_360P = "360p"
-RES_CAM = "CAM"
-RES_SCR = "SCR"
 RES_UNKNOWN = "Unknown"
 
 # Regexes for matching
@@ -35,8 +33,6 @@ _RES_SCORES = {
     RES_720P: 40,
     RES_480P: 30,
     RES_360P: 20,
-    RES_CAM: -10,
-    RES_SCR: -10,
 }
 
 def normalize_text(text: str) -> str:
@@ -87,11 +83,7 @@ def parse_video_resolution(raw_name: str) -> str:
         return RES_480P
     if any(q in tag for q in ["360", "36o"]):
         return RES_360P
-    if any(q in tag for q in ["camrip", "hdcam", "hdts", "telesync", "cam"]):
-        return RES_CAM
-    if any(q in tag for q in ["dvdscr", "screener", "scr"]):
-        return RES_SCR
-        
+
     return RES_UNKNOWN
 
 def get_resolution_score(res: str) -> int:

@@ -1,10 +1,7 @@
 """
-SQLite-backed persistent cache + watch history for the Telegram Stremio addon.
-
-- Survives restarts (data/config.json + data/addon_cache.db)
-- Dramatically reduces Telegram API calls (anti-ban protection)
-- Stores search results, message metadata, ZIP listings and external metadata
-- Tracks watch sessions (start / seek / stop) to build a "Continue Watching" feed
+SQLite-backed cache and watch history store.
+Persists search results, message metadata, ZIP listings, and playback progress
+across restarts so Telegram API calls stay minimal.
 """
 
 import os
@@ -25,7 +22,7 @@ DB_PATH = _DEFAULT_DB
 
 
 class MediaInfo:
-    """Lightweight stand-in for pyrogram media objects (duck-typed)."""
+    """Lightweight stand-in for pyrogram media metadata."""
 
     def __init__(self, file_name, file_size, mime_type):
         self.file_name = file_name
@@ -57,9 +54,12 @@ class CachedMessage:
 
 
 def msg_to_dict(msg) -> dict:
-    """Serialize a pyrogram Message (or CachedMessage) into a cache-friendly dict."""
     media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)
-    kind = "video" if getattr(msg, "video", None) else ("document" if getattr(msg, "document", None) else ("audio" if getattr(msg, "audio", None) else None))
+    kind = (
+        "video" if getattr(msg, "video", None)
+        else ("document" if getattr(msg, "document", None)
+              else ("audio" if getattr(msg, "audio", None) else None))
+    )
     date = getattr(msg, "date", None)
     if isinstance(date, datetime):
         date_epoch = date.timestamp()
@@ -98,7 +98,6 @@ def dict_to_msg(d: dict) -> CachedMessage:
 
 
 def init(db_path: str = None):
-    """Initialize the SQLite database (WAL mode). Safe to call multiple times."""
     global conn, DB_PATH
     if db_path:
         DB_PATH = db_path
@@ -148,7 +147,6 @@ def init(db_path: str = None):
                 PRIMARY KEY (chat_id, msg_id)
             )
         """)
-        # Keep the cache table from growing forever
         conn.execute("CREATE INDEX IF NOT EXISTS idx_kv_expires ON kv_cache (expires)")
         conn.commit()
         logger.info(f"Persistent cache initialized at {DB_PATH}")
@@ -166,12 +164,7 @@ def close():
             conn = None
 
 
-# ---------------------------------------------------------------------------
-# Generic KV cache
-# ---------------------------------------------------------------------------
-
 def cache_get(ns: str, key: str):
-    """Return cached value (any JSON-serializable object) or None if missing/expired."""
     if conn is None:
         return None
     try:
@@ -200,7 +193,6 @@ def cache_set(ns: str, key: str, value, ttl: int = 1800):
                 "INSERT OR REPLACE INTO kv_cache (ns, key, value, expires) VALUES (?, ?, ?, ?)",
                 (ns, key, payload, time.time() + max(60, ttl)),
             )
-            # Occasional purge of expired rows (cheap)
             if int(time.time()) % 97 == 0:
                 conn.execute("DELETE FROM kv_cache WHERE expires < ?", (time.time(),))
             conn.commit()
@@ -228,10 +220,6 @@ def message_cache_set(msg) -> None:
     except Exception as e:
         logger.debug(f"message_cache_set failed: {e}")
 
-
-# ---------------------------------------------------------------------------
-# Show map (episode message -> show) for series grouping / continue watching
-# ---------------------------------------------------------------------------
 
 def show_map_put(chat_id, msg_ids: list, show_meta_id: str, show_name: str):
     if conn is None or not msg_ids:
@@ -262,13 +250,9 @@ def show_map_get(chat_id, msg_id):
         return None, None
 
 
-# ---------------------------------------------------------------------------
-# Watch history (start / seek / stop events + Continue Watching feed)
-# ---------------------------------------------------------------------------
-
-_MIN_START_GAP = 900        # 15 min idle => new play session (increments play count)
-_SEEK_THRESHOLD = 4 * 1024 * 1024   # jump > 4 MB counts as a seek event
-_STOP_IDLE = 600            # 10 min without activity => session stopped
+_MIN_START_GAP = 900
+_SEEK_THRESHOLD = 4 * 1024 * 1024
+_STOP_IDLE = 600
 
 
 def record_watch(
@@ -282,10 +266,7 @@ def record_watch(
     msg_id=None,
     poster: str = None,
 ) -> dict:
-    """
-    Record a streaming position for a file. Returns an event dict when a notable
-    event happened ("start", "seek") that should be logged, else {"type": "progress"}.
-    """
+    """Record a byte-range playback position; returns notable events ('start', 'seek', 'progress')."""
     if conn is None or not file_key:
         return {"type": None}
     now = time.time()
@@ -295,41 +276,46 @@ def record_watch(
     try:
         with _db_lock:
             row = conn.execute(
-                "SELECT total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, display_name FROM watch_sessions WHERE file_key=?",
+                "SELECT total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, display_name "
+                "FROM watch_sessions WHERE file_key=?",
                 (file_key,),
             ).fetchone()
 
             if row is None:
-                # First ever play (or db was cleared)
                 conn.execute(
-                    "INSERT INTO watch_sessions (file_key, meta_id, display_name, poster, kind, show_meta_id, show_name, show_poster, total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO watch_sessions (file_key, meta_id, display_name, poster, kind, show_meta_id, "
+                    "show_name, show_poster, total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (file_key, meta_id, display_name, poster, kind, None, None, None,
                      total_bytes, position, position, 1, now, now, 0),
                 )
                 event = {"type": "start", "play_count": 1, "position": position}
             else:
-                (db_total, max_pos, last_pos, play_count, started_at, last_seen, completed, db_name) = row
+                (db_total, max_pos, last_pos, play_count, started_at, last_seen, _, db_name) = row
                 new_session = (now - (last_seen or 0)) > _MIN_START_GAP
                 if new_session:
                     play_count = (play_count or 0) + 1
                     started_at = now
                     max_pos = position
-                    completed = 0
                     event = {"type": "start", "play_count": play_count, "position": position}
-                elif position > (last_pos or 0) + _SEEK_THRESHOLD or (last_pos or 0) - position > _SEEK_THRESHOLD:
-                    event = {"type": "seek", "play_count": play_count or 1,
-                             "position": position, "from_position": last_pos or 0}
+                elif abs(position - (last_pos or 0)) > _SEEK_THRESHOLD:
+                    event = {
+                        "type": "seek",
+                        "play_count": play_count or 1,
+                        "position": position,
+                        "from_position": last_pos or 0,
+                    }
 
                 max_pos = max(max_pos or 0, position)
                 name = display_name or db_name
                 conn.execute(
-                    "UPDATE watch_sessions SET meta_id=?, display_name=?, poster=?, kind=?, total_bytes=?, max_pos=?, last_pos=?, play_count=?, started_at=?, last_seen=?, completed=0 WHERE file_key=?",
+                    "UPDATE watch_sessions SET meta_id=?, display_name=?, poster=?, kind=?, total_bytes=?, "
+                    "max_pos=?, last_pos=?, play_count=?, started_at=?, last_seen=?, completed=0 WHERE file_key=?",
                     (meta_id, name, poster, kind, total_bytes or db_total, max_pos, position,
                      play_count or 1, started_at or now, now, file_key),
                 )
             conn.commit()
 
-        # Attach show info for series (best-effort, outside lock)
         if kind == "series" and chat_id is not None and msg_id is not None:
             show_meta_id, show_name = show_map_get(chat_id, msg_id)
             if show_meta_id:
@@ -346,10 +332,7 @@ def record_watch(
 
 
 def finalize_stale_sessions(idle_seconds: int = _STOP_IDLE) -> list:
-    """
-    Mark sessions idle for > idle_seconds as stopped.
-    Returns list of dicts for sessions that transitioned to 'stopped' (for TG logs).
-    """
+    """Mark idle sessions as finalized so stop/finish events are logged once."""
     if conn is None:
         return []
     now = time.time()
@@ -357,7 +340,8 @@ def finalize_stale_sessions(idle_seconds: int = _STOP_IDLE) -> list:
     try:
         with _db_lock:
             rows = conn.execute(
-                "SELECT file_key, display_name, show_name, total_bytes, max_pos, play_count, last_seen, completed FROM watch_sessions WHERE completed=0 AND last_seen < ?",
+                "SELECT file_key, display_name, show_name, total_bytes, max_pos, play_count, last_seen, completed "
+                "FROM watch_sessions WHERE completed=0 AND last_seen < ?",
                 (now - idle_seconds,),
             ).fetchall()
             if rows:
@@ -385,22 +369,29 @@ def finalize_stale_sessions(idle_seconds: int = _STOP_IDLE) -> list:
 
 
 def get_continue_watching(kind: str = "movie", limit: int = 20) -> list:
-    """Sessions still in progress (between ~1% and ~95%), most recent first."""
+    """Return partially-watched items (0.5% - 95%), deduplicated by show/item, newest first."""
     if conn is None:
         return []
     try:
         with _db_lock:
             rows = conn.execute(
-                "SELECT meta_id, display_name, poster, show_meta_id, show_name, show_poster, total_bytes, max_pos, play_count, last_seen, kind FROM watch_sessions WHERE completed=0 AND kind=? ORDER BY last_seen DESC LIMIT ?",
-                (kind, limit * 2),
+                "SELECT meta_id, display_name, poster, show_meta_id, show_name, show_poster, "
+                "total_bytes, max_pos, play_count, last_seen, kind "
+                "FROM watch_sessions WHERE kind=? ORDER BY last_seen DESC LIMIT ?",
+                (kind, limit * 4),
             ).fetchall()
         items = []
+        seen_ids = set()
         for r in rows:
             total = r[6] or 0
             max_pos = r[7] or 0
             pct = (max_pos / total * 100) if total else 0
             if pct < 0.5 or pct > 95:
                 continue
+            dedup_id = r[3] if (kind == "series" and r[3]) else r[0]
+            if not dedup_id or dedup_id in seen_ids:
+                continue
+            seen_ids.add(dedup_id)
             items.append({
                 "meta_id": r[0],
                 "display_name": r[1],
@@ -422,7 +413,6 @@ def get_continue_watching(kind: str = "movie", limit: int = 20) -> list:
 
 
 def get_stats() -> dict:
-    """Aggregate stats for the wizard dashboard."""
     if conn is None:
         return {}
     try:
@@ -430,7 +420,12 @@ def get_stats() -> dict:
             n_cache = conn.execute("SELECT COUNT(*) FROM kv_cache").fetchone()[0]
             n_sessions = conn.execute("SELECT COUNT(*) FROM watch_sessions").fetchone()[0]
             n_shows = conn.execute("SELECT COUNT(DISTINCT show_meta_id) FROM show_map").fetchone()[0]
-        return {"cached_entries": n_cache, "watch_sessions": n_sessions, "tracked_shows": n_shows, "db_path": DB_PATH}
+        return {
+            "cached_entries": n_cache,
+            "watch_sessions": n_sessions,
+            "tracked_shows": n_shows,
+            "db_path": DB_PATH,
+        }
     except Exception as e:
         logger.debug(f"get_stats failed: {e}")
         return {}
@@ -439,7 +434,6 @@ def get_stats() -> dict:
 def format_player_position(position: int) -> str:
     if not position or position <= 0:
         return "0m"
-    # Rough estimate: assume ~5 Mbps average bitrate for display purposes
     seconds = position / (5_000_000 / 8)
     m = int(seconds // 60) % 60
     h = int(seconds // 3600)

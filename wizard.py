@@ -1,12 +1,6 @@
 """
-Web configuration wizard (/configure) for the Telegram Stremio addon.
-
-- Lets the instance owner set up the addon from a browser instead of env vars.
-- Locked behind a password (CONFIG_PASSWORD env or set on first run).
-- First-run claim: if no password exists anywhere and no config was saved yet,
-  the first visitor can claim the wizard (standard self-hosted app behaviour).
-- On save, the new config is validated, persisted to data/config.json and the
-  Telegram client is restarted with the new credentials.
+Web configuration wizard (/configure) for setting up credentials and options
+from a browser without editing environment variables.
 """
 
 import os
@@ -14,9 +8,10 @@ import secrets
 import asyncio
 import logging
 import time
-import urllib.parse
+from typing import Callable, Optional
 
-from fastapi import APIRouter, HTTPException, Request, Response
+import markupsafe
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 import cache
@@ -30,6 +25,29 @@ router = APIRouter()
 WIZARD_COOKIE = "tg_wizard_session"
 _sessions: set = set()
 _failed_logins: dict = {}
+_on_reconfigure: Optional[Callable] = None
+
+
+def set_on_reconfigure(cb: Callable):
+    global _on_reconfigure
+    _on_reconfigure = cb
+
+
+def _is_https(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
+
+
+def _set_wizard_cookie(resp: JSONResponse, request: Request, token: str):
+    https = _is_https(request)
+    resp.set_cookie(
+        WIZARD_COOKIE,
+        token,
+        httponly=False,
+        samesite="none" if https else "lax",
+        secure=https,
+        max_age=12 * 3600,
+    )
 
 
 def _is_login_throttled(ip: str) -> bool:
@@ -48,6 +66,7 @@ def _record_failed_login(ip: str):
 
 def _clear_failed_logins(ip: str):
     _failed_logins.pop(ip, None)
+
 
 LANGUAGES = [
     ("en-US", "English (US)"), ("en-GB", "English (UK)"), ("hi-IN", "Hindi"), ("es-ES", "Spanish"),
@@ -75,15 +94,12 @@ def _is_valid_token(token: str) -> bool:
 
 
 def _authorized(request: Request) -> bool:
-    # 1. Cookie
     cookie_token = request.cookies.get(WIZARD_COOKIE, "")
     if _is_valid_token(cookie_token):
         return True
-    # 2. Query param ?token= (needed when embedded in iframes where browsers block 3rd-party cookies)
     query_token = request.query_params.get("token", "")
     if _is_valid_token(query_token):
         return True
-    # 3. Header x-wizard-token or Authorization: Bearer <token>
     header_token = request.headers.get("x-wizard-token", "") or request.headers.get("authorization", "")
     if header_token.startswith("Bearer "):
         header_token = header_token[7:].strip()
@@ -105,36 +121,45 @@ async def _current_values() -> dict:
     saved = config_store.load_file_config()
     values = {}
     for key in config_store.WIZARD_KEYS:
-        env_val = getattr(Config, key, "") if hasattr(Config, key) else os.getenv(key, "")
-        if key in saved and saved[key] not in (None, ""):
-            val = saved[key]
-            if key == "CONFIG_PASSWORD":
-                val = ""  # never show the hash; empty means "unchanged"
-        else:
-            val = env_val or ""
         if key == "CONFIG_PASSWORD":
-            val = ""
+            values[key] = ""
+            continue
+        if key in saved and saved[key] is not None:
+            val = saved[key]
+        else:
+            env_val = getattr(Config, key, "") if hasattr(Config, key) else os.getenv(key, "")
+            val = env_val if env_val is not None else ""
         if isinstance(val, bool):
             val = "true" if val else "false"
         values[key] = "" if val is None else str(val)
     return values
 
 
-def _field(key: str, label: str, values: dict, placeholder: str = "", secret: bool = False,
-          hint: str = "", input_id: str = None, input_type: str = "text") -> str:
+def _field(
+    key: str,
+    label: str,
+    values: dict,
+    placeholder: str = "",
+    secret: bool = False,
+    hint: str = "",
+    input_id: str = None,
+    input_type: str = "text",
+) -> str:
     v = values.get(key, "")
-    shown = config_store.mask_value(key, v) if secret else v
+    shown = markupsafe.escape(config_store.mask_value(key, v) if secret else v)
+    had_value = "1" if v else "0"
     hint_html = f'<div class="hint">{hint}</div>' if hint else ""
+    fid = input_id or key
     return f"""
     <div class="field" data-key="{key}">
-        <label for="f_{input_id or key}">{label}</label>
-        <input id="f_{input_id or key}" data-key="{key}" type="{input_type}" value="{shown}" placeholder="{placeholder}" autocomplete="off" spellcheck="false">
+        <label for="f_{fid}">{label}</label>
+        <input id="f_{fid}" data-key="{key}" data-had-value="{had_value}" type="{input_type}" value="{shown}" placeholder="{markupsafe.escape(placeholder)}" autocomplete="off" spellcheck="false">
         {hint_html}
     </div>"""
 
 
 def _render_password_page(error: str = "", first_run: bool = False) -> str:
-    err = f'<div class="alert error">{error}</div>' if error else ""
+    err = f'<div class="alert error">{markupsafe.escape(error)}</div>' if error else ""
     if first_run:
         notice = """
         <div class="alert info">
@@ -164,10 +189,16 @@ def _render_password_page(error: str = "", first_run: bool = False) -> str:
         return _wrap_page("Locked", locked_msg, page_mode="locked")
 
     has_api_key = bool(os.getenv("API_KEY", "").strip())
-    sub_text = "This configuration wizard is protected. Enter your owner password or API key to unlock it." if has_api_key else "This configuration wizard is protected. Only the owner who deployed this addon (with the password) can unlock it."
+    sub_text = (
+        "This configuration wizard is protected. Enter your owner password or API key to unlock it."
+        if has_api_key
+        else "This configuration wizard is protected. Only the owner who deployed this addon can unlock it."
+    )
     placeholder = "Enter owner password or API key" if has_api_key else "Enter the owner password"
 
-    return _wrap_page("Locked", f"""
+    return _wrap_page(
+        "Locked",
+        f"""
     <form id="loginForm" class="login-box">
         <h2>Owner access</h2>
         <p class="sub">{sub_text}</p>
@@ -175,7 +206,9 @@ def _render_password_page(error: str = "", first_run: bool = False) -> str:
         <div class="field"><label for="pass">Password</label>
         <input id="pass" type="password" placeholder="{placeholder}" autocomplete="current-password"></div>
         <button type="submit" class="btn primary">Unlock</button>
-    </form>""", page_mode="login")
+    </form>""",
+        page_mode="login",
+    )
 
 
 def _render_wizard(values: dict, stats: dict, rate_enabled: bool, watch_logs: bool) -> str:
@@ -325,7 +358,11 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             const btn = e.target.querySelector('button[type="submit"]');
             if (btn) { btn.disabled = true; btn.textContent = 'Claiming...'; }
             try {
-                const res = await fetch('/configure/claim', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({password: p1})});
+                const res = await fetch('/configure/claim', {
+                    method:'POST',
+                    headers:{'Content-Type':'application/json'},
+                    body: JSON.stringify({password: p1})
+                });
                 const j = await res.json().catch(() => ({}));
                 if (res.ok && j.token) {
                     localStorage.setItem('tg_wizard_token', j.token);
@@ -355,7 +392,11 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         }
         function alertBox(msg, ok) {
             const box = document.getElementById('alerts');
-            box.innerHTML = `<div class="alert ${ok ? 'success' : 'error'}">${msg}</div>`;
+            box.innerHTML = '';
+            const div = document.createElement('div');
+            div.className = 'alert ' + (ok ? 'success' : 'error');
+            div.textContent = msg;
+            box.appendChild(div);
             setTimeout(() => { box.innerHTML = ''; }, 6000);
         }
         function collect() {
@@ -363,9 +404,14 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             document.querySelectorAll('[data-key]').forEach(el => {
                 const k = el.dataset.key;
                 if (el.type === 'checkbox') { data[k] = el.checked; return; }
-                let v = el.value.trim();
-                if (v === '') return;
+                const v = el.value.trim();
                 if (v.includes('••••')) return;
+                if (v === '') {
+                    if (k !== 'CONFIG_PASSWORD' && el.dataset.hadValue === '1') {
+                        data[k] = '';
+                    }
+                    return;
+                }
                 data[k] = v;
             });
             return data;
@@ -454,7 +500,6 @@ h1 {{ font-family:'Plus Jakarta Sans',sans-serif; font-size:1.7rem; letter-spaci
 }}
 .field input:focus, .field select:focus, .login-box input:focus {{ border-color:var(--primary); }}
 .hint {{ font-size:.72rem; color:var(--text2); margin-top:5px; line-height:1.45; }}
-.hidden {{ display:none; }}
 .toggle {{ display:flex; align-items:center; gap:10px; margin-top:14px; font-size:.86rem; color:var(--text); cursor:pointer; }}
 .toggle input {{ width:16px; height:16px; accent-color:var(--primary); }}
 .actions {{ display:flex; gap:10px; flex-wrap:wrap; margin:8px 0 18px; }}
@@ -490,26 +535,30 @@ def _check_wizard_enabled():
 async def configure_page(request: Request):
     _check_wizard_enabled()
     if config_store.is_first_run():
-        # Nothing configured and no password anywhere: show the claim page so
-        # the actual owner sets the password before anyone can touch the config.
         if _authorized(request):
             values = await _current_values()
             stats = cache.get_stats()
-            return HTMLResponse(_render_wizard(
-                values, stats,
-                rate_enabled=bool(Config.RATE_LIMIT_ENABLED),
-                watch_logs=bool(Config.WATCH_LOG_EVENTS),
-            ))
+            return HTMLResponse(
+                _render_wizard(
+                    values,
+                    stats,
+                    rate_enabled=bool(Config.RATE_LIMIT_ENABLED),
+                    watch_logs=bool(Config.WATCH_LOG_EVENTS),
+                )
+            )
         return HTMLResponse(_render_password_page(first_run=True))
     if not _authorized(request):
         return HTMLResponse(_render_password_page())
     values = await _current_values()
     stats = cache.get_stats()
-    return HTMLResponse(_render_wizard(
-        values, stats,
-        rate_enabled=bool(Config.RATE_LIMIT_ENABLED),
-        watch_logs=bool(Config.WATCH_LOG_EVENTS),
-    ))
+    return HTMLResponse(
+        _render_wizard(
+            values,
+            stats,
+            rate_enabled=bool(Config.RATE_LIMIT_ENABLED),
+            watch_logs=bool(Config.WATCH_LOG_EVENTS),
+        )
+    )
 
 
 @router.post("/configure/login")
@@ -535,14 +584,13 @@ async def configure_login(request: Request):
     except Exception:
         pass
     resp = JSONResponse({"ok": True, "token": token})
-    resp.set_cookie(WIZARD_COOKIE, token, httponly=False, samesite="none", secure=True, max_age=12 * 3600)
+    _set_wizard_cookie(resp, request, token)
     return resp
 
 
 @router.post("/configure/claim")
 async def configure_claim(request: Request):
     _check_wizard_enabled()
-    """First-run only: set the owner password, then open the wizard."""
     if config_store.wizard_locked():
         return JSONResponse({"detail": "Already claimed"}, status_code=403)
     try:
@@ -553,7 +601,7 @@ async def configure_claim(request: Request):
     if len(password) < 6:
         return JSONResponse({"detail": "Password must be at least 6 characters"}, status_code=400)
     cfg = config_store.load_file_config()
-    cfg["CONFIG_PASSWORD"] = password  # will be hashed by sanitize
+    cfg["CONFIG_PASSWORD"] = password
     if not config_store.save_file_config(cfg):
         return JSONResponse({"detail": "Failed to persist config"}, status_code=500)
     Config.apply_file_overrides()
@@ -564,14 +612,18 @@ async def configure_claim(request: Request):
     except Exception:
         pass
     resp = JSONResponse({"ok": True, "token": token})
-    resp.set_cookie(WIZARD_COOKIE, token, httponly=False, samesite="none", secure=True, max_age=12 * 3600)
+    _set_wizard_cookie(resp, request, token)
     return resp
 
 
 @router.post("/configure/logout")
 async def configure_logout(request: Request):
     _check_wizard_enabled()
-    token = request.cookies.get(WIZARD_COOKIE, "") or request.headers.get("x-wizard-token", "") or request.query_params.get("token", "")
+    token = (
+        request.cookies.get(WIZARD_COOKIE, "")
+        or request.headers.get("x-wizard-token", "")
+        or request.query_params.get("token", "")
+    )
     _sessions.discard(token)
     try:
         if cache.conn is not None and token:
@@ -581,7 +633,8 @@ async def configure_logout(request: Request):
     except Exception:
         pass
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie(WIZARD_COOKIE, samesite="none", secure=True)
+    https = _is_https(request)
+    resp.delete_cookie(WIZARD_COOKIE, samesite="none" if https else "lax", secure=https)
     return resp
 
 
@@ -605,16 +658,14 @@ async def configure_save(request: Request):
                 continue
             candidate[k] = v
 
-    # Fall back to active Config (e.g., from .env) for keys not yet in config.json
     for k in config_store.WIZARD_KEYS:
         if k == "CONFIG_PASSWORD":
             continue
-        if candidate.get(k) in (None, ""):
+        if k not in body and candidate.get(k) in (None, ""):
             env_val = getattr(Config, k, None) or os.getenv(k, None)
             if env_val is not None and env_val != "":
                 candidate[k] = env_val
 
-    # Never overwrite the password with an empty or masked value
     pw = str(body.get("CONFIG_PASSWORD", "") or "").strip()
     if not pw or "••••" in pw:
         candidate["CONFIG_PASSWORD"] = existing.get("CONFIG_PASSWORD", "") or getattr(Config, "CONFIG_PASSWORD", "")
@@ -623,23 +674,20 @@ async def configure_save(request: Request):
     if errors:
         return JSONResponse({"ok": False, "errors": errors}, status_code=400)
 
-    # Apply in-memory first to validate Telegram-specific formatting
-    saved_ok = config_store.save_file_config(candidate)
-    if not saved_ok:
-        return JSONResponse({"ok": False, "errors": ["Failed to write config file (check data/ permissions)"]}, status_code=500)
+    if not config_store.save_file_config(candidate):
+        return JSONResponse(
+            {"ok": False, "errors": ["Failed to write config file (check data/ permissions)"]},
+            status_code=500,
+        )
 
     Config.apply_file_overrides()
 
     note = "Config saved."
-    # Restart the Telegram client so new credentials take effect
     try:
         from tg_client import tg_client_manager
         await tg_client_manager.reconfigure()
-        try:
-            from addon import start_watch_finalizer
-            start_watch_finalizer()
-        except Exception:
-            pass
+        if _on_reconfigure:
+            _on_reconfigure()
         note += " Telegram client restarted with the new credentials."
     except Exception as e:
         note += f" Warning: client restart failed ({e}) - check your credentials."
@@ -673,27 +721,36 @@ async def configure_test(request: Request):
     if not api_id or not api_hash or (not session and not bot_token):
         return JSONResponse({"ok": False, "detail": "API_ID, API_HASH and (session string or bot token) are required"})
 
-    def _masked_token(tok: str) -> str:
-        return "".join(ch if ch.isdigit() or ch.isalpha() else ch for ch in tok[:6]) + "..."
-
     temp = None
     try:
         if session:
-            temp = Client(name=f"wizard_test_{secrets.token_hex(4)}", api_id=api_id, api_hash=api_hash,
-                          session_string=session, in_memory=True, no_updates=True)
+            temp = Client(
+                name=f"wizard_test_{secrets.token_hex(4)}",
+                api_id=api_id,
+                api_hash=api_hash,
+                session_string=session,
+                in_memory=True,
+                no_updates=True,
+            )
         else:
-            temp = Client(name=f"wizard_test_{secrets.token_hex(4)}", api_id=api_id, api_hash=api_hash,
-                          bot_token=bot_token, in_memory=True, no_updates=True)
+            temp = Client(
+                name=f"wizard_test_{secrets.token_hex(4)}",
+                api_id=api_id,
+                api_hash=api_hash,
+                bot_token=bot_token,
+                in_memory=True,
+                no_updates=True,
+            )
         await asyncio.wait_for(temp.start(), timeout=20)
         me = temp.me
         user = getattr(me, "username", None) or getattr(me, "first_name", None) or "connected"
 
-        # Also verify the first configured channel is reachable
         channels = str(body.get("TELEGRAM_CHANNEL_ID") or Config.TELEGRAM_CHANNEL_ID or "")
         first = channels.split(",")[0].strip() if channels else ""
         if first:
+            target = int(first) if (first.startswith("-") or first.isdigit()) else first
             try:
-                chat = await asyncio.wait_for(temp.get_chat(first), timeout=10)
+                chat = await asyncio.wait_for(temp.get_chat(target), timeout=10)
                 user += f" · channel OK ({getattr(chat, 'title', first)})"
             except Exception as ce:
                 return JSONResponse({"ok": False, "detail": f"Login OK ({user}) but channel not reachable: {ce}"})
@@ -716,7 +773,6 @@ async def configure_clear_cache(request: Request):
     if not _authorized(request):
         return JSONResponse({"detail": "Unauthorized"}, status_code=403)
     try:
-        import sqlite3
         if cache.conn is not None:
             with cache._db_lock:
                 cache.conn.execute("DELETE FROM kv_cache")

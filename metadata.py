@@ -17,7 +17,7 @@ import httpx
 
 import cache
 from config import Config
-from utils import _clean_title_prefix
+from utils import clean_title_prefix
 
 logger = logging.getLogger("metadata")
 
@@ -72,10 +72,15 @@ def derive_title_year(filename: str) -> tuple:
             year = int(m.group(1))
         except ValueError:
             year = None
-    title = _clean_title_prefix(filename)
-    title = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", title)          # drop (1080p) [x264] groups
-    title = re.sub(r"\b(2160p|1080p|720p|480p|4k|uhd|hdr|10bit|8bit|x264|x265|h\.?264|h\.?265|hevc|aac|aac5\.1|dts|ddp?5\.1|dd\+|atmos|web[- ]?dl|web[- ]?rip|brrip|bluray|hdrip|bdrip|dvdrip|hdts|camrip|remux|10bit|dual[- ]?audio|esub?s?|m-sub?s?|hd)\b",
-                   " ", title, flags=re.IGNORECASE)
+    title = clean_title_prefix(filename)
+    title = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", title)
+    title = re.sub(
+        r"\b(2160p|1080p|720p|480p|360p|4k|uhd|hdr|10bit|8bit|x264|x265|h\.?264|h\.?265|hevc|"
+        r"aac|aac5\.1|dts|ddp?5\.1|dd\+|atmos|bluray|hdrip|dual[- ]?audio|esub?s?|m-sub?s?|hd)\b",
+        " ",
+        title,
+        flags=re.IGNORECASE,
+    )
     title = title.replace(".", " ").replace("_", " ")
     title = re.sub(r"\s+", " ", title).strip(" -–—.,([{)]}")
     return title, year

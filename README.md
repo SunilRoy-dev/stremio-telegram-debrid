@@ -109,7 +109,7 @@ Grouped by the stuff you'd actually care about, not the order I wrote the code i
 
 ### Playback
 
-**Split files become one continuous video.** Telegram caps uploads at 2GB (regular accounts) or 4GB (Premium), so long videos often get uploaded in chunks — `Video.mkv.001`, `Video.mkv.002`, `Video.part1.rar`, `Video_part_1.mp4` and friends. The addon recognizes these patterns and stitches the parts back into a single continuous stream. Seeking works across part boundaries. It behaves well with standard formats in Stremio's player, and split detection is fully automatic. More detail [below](#split-file-playback).
+**Split files become one continuous video.** Telegram caps uploads at 2GB (regular accounts) or 4GB (Premium), so long videos often get uploaded in chunks — `Video.mkv.001`, `Video.mkv.002`, `Video.part1.mkv`, `Video_part_1.mp4` and friends. The addon recognizes these patterns and stitches the parts back into a single continuous stream. Seeking works across part boundaries. It behaves well with standard formats in Stremio's player, and split detection is fully automatic. More detail [below](#split-file-playback).
 
 **Instant seeking.** Full range request support end to end (HTTP 206). Scrub around in Stremio, VLC or MPV without waiting for anything to load.
 
@@ -179,7 +179,7 @@ A few things worth knowing:
 If Telegram's 2GB/4GB upload cap forced you to upload a long video in parts, the addon puts it back together at play time. You don't configure anything — it recognizes the patterns on its own:
 
 - **Numbered extensions:** `Video.mkv.001`, `Video.mkv.002`, `Video.mkv.003`...
-- **Part indicators:** `Video.part1.rar`, `Video.part2.rar`... (also `.part01.mkv`, `.part02.mkv`...)
+- **Part indicators:** `Video.part1.mp4`, `Video.part2.mp4`... (also `.part01.mkv`, `.part02.mkv`...)
 - **Suffix separators:** `Video_part_1.mp4`, `Video_part_2.mp4`...
 
 What happens under the hood: the parts are grouped into one item with their combined size (say, `6.2 GB`), and when you press play, the addon maps each byte range of your player's request onto the right part. It only downloads the segments needed at each moment and hands over from one part to the next in memory, so playback doesn't stop at the 2GB mark.

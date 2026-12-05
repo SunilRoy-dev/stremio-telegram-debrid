@@ -28,30 +28,25 @@ class Config:
     TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID")
     LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID")
 
-    # --- New: metadata / localization ---
     TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
     TMDB_LANGUAGE = os.getenv("TMDB_LANGUAGE", "en-US")
 
-    # --- New: rate limiting (disabled by default; owner can enable) ---
     RATE_LIMIT_ENABLED = _env_bool("RATE_LIMIT_ENABLED", "false")
-    RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", 120))      # JSON API reqs / window / IP
-    RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", 60))           # seconds
-    RATE_LIMIT_STREAM_REQUESTS = int(os.getenv("RATE_LIMIT_STREAM_REQUESTS", 600))  # media range reqs / window / IP
+    RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", 120))
+    RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", 60))
+    RATE_LIMIT_STREAM_REQUESTS = int(os.getenv("RATE_LIMIT_STREAM_REQUESTS", 600))
 
-    # --- New: watch history / play logs ---
-    WATCH_LOG_EVENTS = _env_bool("WATCH_LOG_EVENTS", "true")              # log start/seek/stop events
+    WATCH_LOG_EVENTS = _env_bool("WATCH_LOG_EVENTS", "true")
 
-    # --- New: wizard password (plaintext via env; hashed in config file) ---
     CONFIG_PASSWORD = os.getenv("CONFIG_PASSWORD", "")
     DISABLE_WIZARD = _env_bool("DISABLE_WIZARD", "false")
 
     @classmethod
     def apply_file_overrides(cls):
-        """Overlay values saved through the /configure wizard (file > env)."""
+        """Overlay settings saved from /configure on top of env defaults."""
         saved = config_store.load_file_config()
         for key, value in saved.items():
             if key == "CONFIG_PASSWORD":
-                # env password still works alongside the stored hash
                 if value:
                     cls.CONFIG_PASSWORD = value
                 continue
@@ -61,11 +56,13 @@ class Config:
 
     @classmethod
     def normalize(cls):
-        """Normalize channel ids / ints after any config change."""
         try:
             cls.API_ID = int(cls.API_ID)
         except (ValueError, TypeError):
             pass
+
+        if isinstance(cls.ADDON_URL, str):
+            cls.ADDON_URL = cls.ADDON_URL.strip().rstrip("/")
 
         for attr in ("TELEGRAM_CHANNEL_ID", "LOG_CHANNEL_ID"):
             val = getattr(cls, attr, None)
@@ -94,8 +91,8 @@ class Config:
 
         if missing:
             raise ValueError(
-                f"Missing critical configuration variables: {', '.join(missing)}. "
-                "Run the configuration wizard at /configure or set them in your environment."
+                f"Missing configuration: {', '.join(missing)}. "
+                "Complete setup at /configure or set environment variables."
             )
 
         try:
