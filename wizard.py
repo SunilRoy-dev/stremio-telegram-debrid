@@ -778,10 +778,13 @@ async def configure_clear_cache(request: Request):
                 cache.conn.execute("DELETE FROM kv_cache")
                 cache.conn.execute("DELETE FROM watch_sessions")
                 cache.conn.execute("DELETE FROM show_map")
+                cache.conn.execute("DELETE FROM channel_messages")
                 cache.conn.commit()
         from tg_client import tg_client_manager
         tg_client_manager._search_cache.clear()
         tg_client_manager._message_cache.clear()
+        tg_client_manager._live_msg_cache.clear()
+        tg_client_manager._last_sync_at = 0.0
         return JSONResponse({"ok": True})
     except Exception as e:
         return JSONResponse({"ok": False, "detail": str(e)}, status_code=500)

@@ -39,6 +39,7 @@ from metadata import GENRE_OPTIONS
 from ratelimit import check_rate_limit
 from search_utils import VideoMatcher, get_resolution_score, parse_video_resolution
 from streaming import router as streaming_router
+import hls
 from tg_client import tg_client_manager
 from utils import (
     format_size,
@@ -143,6 +144,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(wizard.router)
 app.include_router(streaming_router)
+app.include_router(hls.router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -155,7 +157,12 @@ app.add_middleware(
 
 @app.middleware("http")
 async def addon_middleware(request: Request, call_next):
-    if Config.RATE_LIMIT_ENABLED:
+    is_internal = (
+        request.query_params.get("internal") == "1"
+        and request.client is not None
+        and request.client.host in ("127.0.0.1", "::1")
+    )
+    if Config.RATE_LIMIT_ENABLED and not is_internal:
         path = request.url.path
         bucket = None
         if (
@@ -177,6 +184,7 @@ async def addon_middleware(request: Request, call_next):
                 )
 
     response = await call_next(request)
+    response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
     if "/stream/" in request.url.path:
         response.headers["X-Accel-Buffering"] = "no"
     return response
@@ -207,14 +215,14 @@ def get_manifest(api_key: str = ""):
             {
                 "id": "tg-movies",
                 "type": "movie",
-                "name": "Telegram Movies",
+                "name": "Telegram Videos",
                 "genres": GENRE_OPTIONS,
                 "extra": [{"name": "genre", "options": GENRE_OPTIONS}, {"name": "search"}, {"name": "skip"}],
             },
             {
                 "id": "tg-series",
                 "type": "series",
-                "name": "Telegram Shows",
+                "name": "Telegram Series",
                 "genres": GENRE_OPTIONS,
                 "extra": [{"name": "genre", "options": GENRE_OPTIONS}, {"name": "search"}, {"name": "skip"}],
             },
@@ -716,11 +724,15 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                 else:
                     queries = matcher.make_movie_search_queries(movie_name, year)
 
-                logger.info(f"Resolved IMDb {imdb_id} -> '{movie_name}'. Searching Telegram ({len(queries)} queries)...")
-                search_results_lists = await asyncio.gather(
-                    *(tg_client_manager.search_messages(query=q, limit=100) for q in queries),
-                    return_exceptions=True,
-                )
+                queries_to_run = queries[:2]
+                logger.info(f"Resolved IMDb {imdb_id} -> '{movie_name}'. Searching index ({len(queries_to_run)} queries)...")
+                search_results_lists = []
+                for q in queries_to_run:
+                    try:
+                        res = await tg_client_manager.search_messages(query=q, limit=100)
+                        search_results_lists.append(res)
+                    except Exception as se:
+                        search_results_lists.append(se)
 
                 seen_messages = set()
                 tg_results_flat = []

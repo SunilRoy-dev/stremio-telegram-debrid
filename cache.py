@@ -9,8 +9,11 @@ import json
 import time
 import sqlite3
 import logging
+import re
 import threading
 from datetime import datetime, timezone
+
+from utils import parse_split_info, get_message_filename
 
 logger = logging.getLogger("cache")
 
@@ -147,7 +150,21 @@ def init(db_path: str = None):
                 PRIMARY KEY (chat_id, msg_id)
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS channel_messages (
+                chat_id TEXT NOT NULL,
+                msg_id INTEGER NOT NULL,
+                kind TEXT,
+                file_name TEXT,
+                file_size INTEGER,
+                mime_type TEXT,
+                caption TEXT,
+                date REAL,
+                PRIMARY KEY (chat_id, msg_id)
+            )
+        """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_kv_expires ON kv_cache (expires)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chan_date ON channel_messages (chat_id, date DESC, msg_id DESC)")
         conn.commit()
         logger.info(f"Persistent cache initialized at {DB_PATH}")
 
@@ -219,6 +236,182 @@ def message_cache_set(msg) -> None:
         cache_set("msg", f"{d['chat_id']}:{d['msg_id']}", d, ttl=86400)
     except Exception as e:
         logger.debug(f"message_cache_set failed: {e}")
+
+
+def clear_search_cache() -> None:
+    if conn is None:
+        return
+    try:
+        with _db_lock:
+            conn.execute("DELETE FROM kv_cache WHERE ns='search'")
+            conn.commit()
+    except Exception as e:
+        logger.debug(f"clear_search_cache failed: {e}")
+
+
+def channel_upsert_messages(messages: list) -> int:
+    """Persist new or edited channel media messages and invalidate search cache if changed."""
+    if conn is None or not messages:
+        return 0
+    rows = []
+    for msg in messages:
+        try:
+            d = msg if isinstance(msg, dict) else msg_to_dict(msg)
+            if not d.get("kind"):
+                continue
+            rows.append((
+                str(d["chat_id"]),
+                int(d["msg_id"]),
+                d.get("kind"),
+                d.get("file_name"),
+                int(d.get("file_size") or 0),
+                d.get("mime_type"),
+                d.get("caption") or "",
+                float(d.get("date") or 0.0),
+            ))
+        except Exception:
+            continue
+    if not rows:
+        return 0
+    try:
+        with _db_lock:
+            conn.executemany(
+                "INSERT OR REPLACE INTO channel_messages "
+                "(chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.execute("DELETE FROM kv_cache WHERE ns='search'")
+            conn.commit()
+        return len(rows)
+    except Exception as e:
+        logger.debug(f"channel_upsert_messages failed: {e}")
+        return 0
+
+
+def channel_delete_messages(chat_id, msg_ids: list) -> None:
+    if conn is None or not msg_ids:
+        return
+    try:
+        with _db_lock:
+            conn.executemany(
+                "DELETE FROM channel_messages WHERE chat_id=? AND msg_id=?",
+                [(str(chat_id), int(mid)) for mid in msg_ids],
+            )
+            conn.execute("DELETE FROM kv_cache WHERE ns='search'")
+            conn.commit()
+    except Exception as e:
+        logger.debug(f"channel_delete_messages failed: {e}")
+
+
+def channel_get_max_id(chat_id) -> int:
+    if conn is None:
+        return 0
+    try:
+        with _db_lock:
+            row = conn.execute(
+                "SELECT MAX(msg_id) FROM channel_messages WHERE chat_id=?",
+                (str(chat_id),),
+            ).fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+
+
+def channel_count(chat_id=None) -> int:
+    if conn is None:
+        return 0
+    try:
+        with _db_lock:
+            if chat_id is None:
+                row = conn.execute("SELECT COUNT(*) FROM channel_messages").fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM channel_messages WHERE chat_id=?",
+                    (str(chat_id),),
+                ).fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+
+
+def _coerce_chat_id(cid_str: str):
+    if cid_str.startswith("-") or cid_str.isdigit():
+        try:
+            return int(cid_str)
+        except ValueError:
+            pass
+    return cid_str
+
+
+def channel_query_messages(chat_ids: list, query: str = "", limit: int = 150) -> list:
+    """
+    Search the local channel_messages index, normalizing punctuation/underscores
+    and keeping all split-part siblings together.
+    """
+    if conn is None or not chat_ids:
+        return []
+    str_ids = [str(c) for c in chat_ids]
+    placeholders = ",".join("?" for _ in str_ids)
+    try:
+        with _db_lock:
+            rows = conn.execute(
+                f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date "
+                f"FROM channel_messages WHERE chat_id IN ({placeholders}) "
+                f"ORDER BY date DESC, msg_id DESC",
+                str_ids,
+            ).fetchall()
+    except Exception as e:
+        logger.debug(f"channel_query_messages failed: {e}")
+        return []
+
+    all_msgs = [
+        dict_to_msg({
+            "chat_id": _coerce_chat_id(r[0]),
+            "msg_id": r[1],
+            "kind": r[2],
+            "file_name": r[3],
+            "file_size": r[4],
+            "mime_type": r[5],
+            "caption": r[6],
+            "date": r[7],
+        })
+        for r in rows
+    ]
+
+    q_tokens = [t for t in re.sub(r"[._\-]+", " ", (query or "").lower()).split() if t]
+    if q_tokens:
+        matched = []
+        for m in all_msgs:
+            hay = re.sub(
+                r"[._\-]+",
+                " ",
+                f"{get_message_filename(m)} {m.caption or ''}".lower(),
+            )
+            if all(tok in hay for tok in q_tokens):
+                matched.append(m)
+    else:
+        matched = all_msgs[:limit]
+
+    # Attach any split-part siblings from all_msgs that weren't in the initial slice
+    kept_keys = {(str(m.chat.id), m.id) for m in matched}
+    active_bases = set()
+    for m in matched:
+        base, part = parse_split_info(get_message_filename(m))
+        if base and part is not None:
+            active_bases.add((str(m.chat.id), base.lower()))
+
+    if active_bases:
+        for m in all_msgs:
+            key = (str(m.chat.id), m.id)
+            if key in kept_keys:
+                continue
+            base, part = parse_split_info(get_message_filename(m))
+            if base and part is not None and (str(m.chat.id), base.lower()) in active_bases:
+                matched.append(m)
+                kept_keys.add(key)
+
+    return matched
 
 
 def show_map_put(chat_id, msg_ids: list, show_meta_id: str, show_name: str):

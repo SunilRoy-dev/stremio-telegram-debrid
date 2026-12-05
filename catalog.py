@@ -19,6 +19,7 @@ from utils import (
 )
 from zip_helper import list_zip_files
 from streaming import is_standalone_container_parts
+import hls
 from search_utils import parse_video_resolution, get_resolution_score
 
 logger = logging.getLogger("catalog")
@@ -357,9 +358,25 @@ async def build_streams_for_split(
     subs = await find_subtitles_for_video(base_name, api_key=actual_key, cached_messages=cached_messages)
 
     if len(parts) > 1 and await is_standalone_container_parts(chat_id, parts):
-        # Each part has its own container header (MP4/MKV); raw-concatenating would stop at part 1.
+        # Each part is its own MP4/MKV container: stitch them via HLS so Stremio
+        # plays the full combined duration continuously with full seeking, and keep
+        # individual parts below as fallback.
         out = []
         total_parts = len(parts)
+        res_score = get_resolution_score(res_label) if res_label else 0
+
+        if hls.is_available():
+            hls_url = f"{Config.ADDON_URL}/stream/hls/{chat_id}/{msg_ids}/playlist.m3u8{qs}"
+            out.append({
+                "name": f"▶ TG Play (Full · {total_parts} Parts){res_tag}",
+                "title": f"{base_name}\n🎬 Full video ({total_parts} parts combined) | 📦 {format_size(total_size)}",
+                "url": hls_url,
+                "subtitles": subs,
+                "behaviorHints": {"notWebReady": False},
+                "_res_score": res_score,
+                "_file_size": total_size,
+            })
+
         binge_group = f"tg-parts-{chat_id}-{msg_ids}"
         for idx, part_msg in enumerate(parts, start=1):
             media = part_msg.video or part_msg.document or part_msg.audio
@@ -372,8 +389,8 @@ async def build_streams_for_split(
                 "url": url,
                 "subtitles": subs,
                 "behaviorHints": {"notWebReady": True, "bingeGroup": binge_group},
-                "_res_score": get_resolution_score(res_label) if res_label else 0,
-                "_file_size": total_size,
+                "_res_score": res_score,
+                "_file_size": part_size,
             })
         return out
 

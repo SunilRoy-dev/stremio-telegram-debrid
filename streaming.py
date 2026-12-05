@@ -5,6 +5,7 @@ import asyncio
 import logging
 import zipfile
 import urllib.parse
+from collections import OrderedDict
 from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Request, HTTPException, Response
@@ -27,7 +28,25 @@ logger = logging.getLogger("streaming")
 router = APIRouter()
 
 BLOCK_SIZE = 1024 * 1024
+_MAX_CACHED_BLOCKS = 32
+_block_cache: OrderedDict = OrderedDict()
 _background_tasks = set()
+
+
+def _block_cache_get(key: tuple) -> Optional[bytes]:
+    if key in _block_cache:
+        _block_cache.move_to_end(key)
+        return _block_cache[key]
+    return None
+
+
+def _block_cache_put(key: tuple, data: bytes):
+    if not data:
+        return
+    _block_cache[key] = data
+    _block_cache.move_to_end(key)
+    while len(_block_cache) > _MAX_CACHED_BLOCKS:
+        _block_cache.popitem(last=False)
 
 
 def _to_int_chat(chat_id):
@@ -207,7 +226,7 @@ def record_play(
     chat_id,
     msg_id,
 ):
-    if request.method != "GET":
+    if request.method != "GET" or request.query_params.get("internal") == "1":
         return
     kind = request.query_params.get("type", "movie")
     if kind not in ("movie", "series"):
@@ -277,12 +296,40 @@ async def stream_telegram_parts(chat_id_val, chunks: List[dict], start: int, end
             offset_blocks = local_offset // BLOCK_SIZE
             bytes_to_skip = local_offset % BLOCK_SIZE
             remaining = chunk_read_len - chunk_bytes_sent
+
+            # Serve any already-cached 1 MB blocks directly from RAM first
+            served_from_cache = False
+            while chunk_bytes_sent < chunk_read_len:
+                cur_offset = (read_start - c_start) + chunk_bytes_sent
+                blk_idx = cur_offset // BLOCK_SIZE
+                cached_blk = _block_cache_get((str(chat_id_val), msg.id, blk_idx))
+                if cached_blk is None:
+                    break
+                served_from_cache = True
+                in_blk_off = cur_offset % BLOCK_SIZE
+                avail = len(cached_blk) - in_blk_off
+                if avail <= 0:
+                    break
+                take = min(chunk_read_len - chunk_bytes_sent, avail)
+                yield cached_blk[in_blk_off:in_blk_off + take]
+                chunk_bytes_sent += take
+                bytes_sent += take
+
+            if chunk_bytes_sent >= chunk_read_len:
+                break
+            if served_from_cache:
+                continue
+
             needed_blocks = math.ceil((bytes_to_skip + remaining) / BLOCK_SIZE)
+            cur_blk_idx = offset_blocks
 
             try:
                 async for block in tg_client_manager.client.stream_media(
                     msg, offset=offset_blocks, limit=needed_blocks
                 ):
+                    _block_cache_put((str(chat_id_val), msg.id, cur_blk_idx), block)
+                    cur_blk_idx += 1
+
                     if bytes_to_skip > 0:
                         if bytes_to_skip < len(block):
                             block = block[bytes_to_skip:]
@@ -331,7 +378,9 @@ async def stream_telegram_parts(chat_id_val, chunks: List[dict], start: int, end
                         f"File reference expired for msg {msg.id}, refreshing ({retry_count}/{max_retries})"
                     )
                     try:
-                        refreshed = await tg_client_manager.get_fresh_message(msg.id, chat_id=chat_id_val)
+                        refreshed = await tg_client_manager.get_fresh_message(
+                            msg.id, chat_id=chat_id_val, force_refresh=True
+                        )
                         if refreshed:
                             msg = refreshed
                             chunk["msg"] = refreshed

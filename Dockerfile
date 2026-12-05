@@ -1,11 +1,12 @@
 FROM python:3.10-slim
 
-# Install system compilation packages for tgcrypto (C extensions)
+# Install system compilation packages for tgcrypto and ffmpeg for multi-part HLS stitching
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     gcc \
     python3-dev \
     git \
+    ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # Set up a new user named "user" with UID 1000 (required by Hugging Face Spaces)

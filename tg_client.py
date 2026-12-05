@@ -1,4 +1,5 @@
 import time
+import random
 import logging
 import asyncio
 import datetime
@@ -9,7 +10,8 @@ from hashlib import sha256
 from typing import Callable, Optional, AsyncGenerator, Union
 
 import pyrogram
-from pyrogram import Client, raw, utils
+from pyrogram import Client, filters, raw, utils
+from pyrogram.handlers import DeletedMessagesHandler, EditedMessageHandler, MessageHandler
 from pyrogram.types import Message
 from pyrogram.session.auth import Auth
 from pyrogram.session import Session
@@ -29,7 +31,6 @@ import cache
 
 logger = logging.getLogger("tg_client")
 
-# Cache auth keys per (api_id, dc_id, test_mode) to avoid re-handshaking on every DC media session
 _original_auth_create = Auth.create
 _auth_key_cache = {}
 
@@ -246,7 +247,6 @@ async def _patched_get_file(
                 finally:
                     await cdn_session.stop()
         except Exception as e:
-            # Per-file RPC errors don't mean the DC session itself is broken
             per_file_errors = (
                 pyrogram.StopTransmission,
                 asyncio.CancelledError,
@@ -270,21 +270,34 @@ async def _patched_get_file(
 Client.get_file = _patched_get_file
 
 
+_LIVE_MSG_TTL = 1200  # 20 min (Telegram file references last ~1-2h)
+_SYNC_COOLDOWN = 120  # min seconds between incremental history head checks
+
+
 class TelegramClientManager:
     def __init__(self):
         self.client = None
         self.is_running = False
         self._search_cache = {}
         self._message_cache = {}
+        self._live_msg_cache = {}
         self._log_cache = {}
-        self._tg_semaphore = asyncio.Semaphore(2)
+        self._resolved_chat_ids = set()
+        self._tg_semaphore = asyncio.Semaphore(1)
         self._tg_spacing_lock = asyncio.Lock()
+        self._sync_lock = asyncio.Lock()
+        self._log_lock = asyncio.Lock()
         self._last_tg_call = 0.0
+        self._last_log_call = 0.0
+        self._last_sync_at = 0.0
         self._flood_wait_until = 0.0
+        self._bg_tasks = set()
 
     def initialize(self):
         Config.validate()
 
+        # Keep no_updates=False so Telegram pushes new/edited/deleted channel
+        # uploads passively over the socket without polling RPCs.
         if Config.USER_SESSION_STRING:
             logger.info("Initializing User Client...")
             self.client = Client(
@@ -293,7 +306,9 @@ class TelegramClientManager:
                 api_hash=Config.API_HASH,
                 session_string=Config.USER_SESSION_STRING,
                 in_memory=True,
-                no_updates=True,
+                no_updates=False,
+                workers=2,
+                sleep_threshold=30,
             )
         elif Config.BOT_TOKEN:
             logger.info("Initializing Bot Client...")
@@ -303,10 +318,56 @@ class TelegramClientManager:
                 api_hash=Config.API_HASH,
                 bot_token=Config.BOT_TOKEN,
                 in_memory=True,
-                no_updates=True,
+                no_updates=False,
+                workers=2,
+                sleep_threshold=30,
             )
         else:
             raise ValueError("Neither USER_SESSION_STRING nor BOT_TOKEN is configured!")
+
+        self.client.add_handler(MessageHandler(self._on_channel_post, filters.channel))
+        self.client.add_handler(EditedMessageHandler(self._on_channel_post, filters.channel))
+        self.client.add_handler(DeletedMessagesHandler(self._on_channel_delete))
+
+    async def _on_channel_post(self, client, msg: Message):
+        try:
+            if not msg or not msg.chat:
+                return
+            chat_id = msg.chat.id
+            if chat_id not in self._resolved_chat_ids:
+                return
+
+            if self._has_media(msg):
+                cache.channel_upsert_messages([msg])
+                now = time.time()
+                self._live_msg_cache[f"{chat_id}:{msg.id}"] = (now, msg)
+                self._message_cache[f"{chat_id}:{msg.id}"] = (now, msg)
+                self._search_cache.clear()
+                logger.info(f"Indexed channel update: chat={chat_id} msg={msg.id} ({get_message_filename(msg)})")
+            else:
+                cache.channel_delete_messages(chat_id, [msg.id])
+                self._search_cache.clear()
+        except Exception as e:
+            logger.debug(f"Channel update handler error: {e}")
+
+    async def _on_channel_delete(self, client, messages: list):
+        try:
+            by_chat = {}
+            for msg in messages or []:
+                chat = getattr(msg, "chat", None)
+                cid = getattr(chat, "id", None) if chat else None
+                if cid in self._resolved_chat_ids and getattr(msg, "id", None):
+                    by_chat.setdefault(cid, []).append(msg.id)
+            for cid, mids in by_chat.items():
+                cache.channel_delete_messages(cid, mids)
+                for mid in mids:
+                    self._live_msg_cache.pop(f"{cid}:{mid}", None)
+                    self._message_cache.pop(f"{cid}:{mid}", None)
+                logger.info(f"Removed {len(mids)} deleted message(s) from index in {cid}")
+            if by_chat:
+                self._search_cache.clear()
+        except Exception as e:
+            logger.debug(f"Channel delete handler error: {e}")
 
     async def start(self):
         if not self.client:
@@ -317,31 +378,42 @@ class TelegramClientManager:
             await self.client.start()
             self.is_running = True
 
-            try:
-                chat_ids = self.get_channel_ids()
+            self._resolved_chat_ids.clear()
+            unresolved = []
+            for raw_id in self.get_channel_ids():
+                try:
+                    chat = await self.client.get_chat(raw_id)
+                    self._resolved_chat_ids.add(chat.id)
+                    logger.info(f"Resolved channel: {getattr(chat, 'title', raw_id)} ({chat.id})")
+                except Exception:
+                    unresolved.append(raw_id)
 
-                if Config.USER_SESSION_STRING:
-                    cached_count = 0
-                    async for dialog in self.client.get_dialogs(limit=400):
-                        if dialog.chat.id in chat_ids:
-                            logger.info(f"Resolved channel: {dialog.chat.title} ({dialog.chat.id})")
-                            cached_count += 1
-                            if cached_count >= len(chat_ids):
+            if unresolved and Config.USER_SESSION_STRING:
+                try:
+                    async for dialog in self.client.get_dialogs(limit=250):
+                        if dialog.chat.id in unresolved:
+                            self._resolved_chat_ids.add(dialog.chat.id)
+                            unresolved.remove(dialog.chat.id)
+                            logger.info(f"Resolved channel via dialogs: {dialog.chat.title} ({dialog.chat.id})")
+                            if not unresolved:
                                 break
+                except Exception as e:
+                    logger.warning(f"Dialog scan for unresolved channels failed: {e}")
 
-                for chat_id in chat_ids:
-                    try:
-                        await self.client.get_chat(chat_id)
-                    except Exception as e:
-                        logger.warning(f"Failed to cache channel {chat_id}: {e}")
+            for raw_id in unresolved:
+                if isinstance(raw_id, int):
+                    self._resolved_chat_ids.add(raw_id)
+                logger.warning(f"Channel {raw_id} could not be pre-resolved")
 
-                if Config.LOG_CHANNEL_ID:
-                    try:
-                        await self.client.get_chat(Config.LOG_CHANNEL_ID)
-                    except Exception as e:
-                        logger.warning(f"Failed to cache log channel {Config.LOG_CHANNEL_ID}: {e}")
-            except Exception as e:
-                logger.warning(f"Failed to resolve target channels on startup: {e}")
+            if Config.LOG_CHANNEL_ID:
+                try:
+                    await self.client.get_chat(Config.LOG_CHANNEL_ID)
+                except Exception as e:
+                    logger.warning(f"Failed to cache log channel {Config.LOG_CHANNEL_ID}: {e}")
+
+            task = asyncio.create_task(self.sync_channels(force=False))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
 
     async def stop(self):
         if self.is_running and self.client:
@@ -360,7 +432,10 @@ class TelegramClientManager:
         self.is_running = False
         self._search_cache.clear()
         self._message_cache.clear()
+        self._live_msg_cache.clear()
         self._log_cache.clear()
+        self._resolved_chat_ids.clear()
+        self._last_sync_at = 0.0
         _auth_key_cache.clear()
         await self.start()
 
@@ -382,19 +457,21 @@ class TelegramClientManager:
                 ids.append(p)
         return ids
 
-    async def _throttle(self):
+    async def _throttle(self, min_gap: float = 1.0):
         async with self._tg_spacing_lock:
             now = time.time()
-            wait = self._last_tg_call + 0.35 - now
+            jitter = random.uniform(0.0, 0.25)
+            wait = self._last_tg_call + min_gap + jitter - now
             if wait > 0:
                 await asyncio.sleep(wait)
             self._last_tg_call = time.time()
 
-    async def _respect_flood_wait(self):
+    async def _respect_flood_wait(self) -> bool:
         remaining = self._flood_wait_until - time.time()
         if remaining > 0:
-            logger.warning(f"FloodWait backoff active, sleeping {remaining:.1f}s")
-            await asyncio.sleep(min(remaining, 60))
+            logger.warning(f"FloodWait backoff active ({remaining:.1f}s left), skipping Telegram RPC")
+            return False
+        return True
 
     def _local_now(self):
         tz_str = getattr(Config, "TIMEZONE", "UTC") or "UTC"
@@ -432,6 +509,8 @@ class TelegramClientManager:
             return
         if event_type in ("start", "seek", "stop", "finish") and not Config.WATCH_LOG_EVENTS:
             return
+        if not await self._respect_flood_wait():
+            return
 
         key = (event_type, str(chat_id), str(message_id))
         now = time.time()
@@ -443,52 +522,127 @@ class TelegramClientManager:
             cutoff = now - 1800
             self._log_cache = {k: v for k, v in self._log_cache.items() if v > cutoff}
 
-        try:
-            local_dt = self._local_now()
-            time_str = local_dt.strftime("%Y-%m-%d %H:%M:%S")
-            year_str = local_dt.strftime("%Y")
-            tz_str = getattr(Config, "TIMEZONE", "UTC") or "UTC"
+        async with self._log_lock:
+            gap = self._last_log_call + 5.0 - time.time()
+            if gap > 0:
+                await asyncio.sleep(gap)
+            self._last_log_call = time.time()
 
-            icons = {"play": "▶️", "start": "🟢", "seek": "⏩", "stop": "🔴", "finish": "🏁"}
-            titles = {
-                "play": "Media Stream Log",
-                "start": "Playback Started",
-                "seek": "Seek Event",
-                "stop": "Playback Stopped",
-                "finish": "Watched to End",
-            }
-            lines = [
-                f"{icons.get(event_type, '🎬')} **{titles.get(event_type, 'Watch Event')}**",
-                "",
-                f"📁 **File:** `{filename}`",
-                f"📅 **Date & Time:** `{time_str}` ({tz_str})",
-                f"📆 **Year:** `{year_str}`",
-                f"🔁 **Play Count:** `{play_count}`",
-            ]
-            if progress:
-                lines.append(f"📊 **Progress:** `{progress}`")
-            if chat_id is not None:
-                lines.append(f"💬 **Source Channel:** `{chat_id}`")
-            if message_id is not None:
-                lines.append(f"🆔 **Message ID:** `{message_id}`")
-            if extra:
-                lines.append(f"ℹ️ {extra}")
+            try:
+                local_dt = self._local_now()
+                time_str = local_dt.strftime("%Y-%m-%d %H:%M:%S")
+                year_str = local_dt.strftime("%Y")
+                tz_str = getattr(Config, "TIMEZONE", "UTC") or "UTC"
 
-            await self.client.send_message(chat_id=Config.LOG_CHANNEL_ID, text="\n".join(lines))
-        except Exception as e:
-            logger.error(f"Failed to send log to log channel: {e}")
+                icons = {"play": "▶️", "start": "🟢", "seek": "⏩", "stop": "🔴", "finish": "🏁"}
+                titles = {
+                    "play": "Media Stream Log",
+                    "start": "Playback Started",
+                    "seek": "Seek Event",
+                    "stop": "Playback Stopped",
+                    "finish": "Watched to End",
+                }
+                lines = [
+                    f"{icons.get(event_type, '🎬')} **{titles.get(event_type, 'Watch Event')}**",
+                    "",
+                    f"📁 **File:** `{filename}`",
+                    f"📅 **Date & Time:** `{time_str}` ({tz_str})",
+                    f"📆 **Year:** `{year_str}`",
+                    f"🔁 **Play Count:** `{play_count}`",
+                ]
+                if progress:
+                    lines.append(f"📊 **Progress:** `{progress}`")
+                if chat_id is not None:
+                    lines.append(f"💬 **Source Channel:** `{chat_id}`")
+                if message_id is not None:
+                    lines.append(f"🆔 **Message ID:** `{message_id}`")
+                if extra:
+                    lines.append(f"ℹ️ {extra}")
+
+                await self.client.send_message(chat_id=Config.LOG_CHANNEL_ID, text="\n".join(lines))
+            except FloodWait as fw:
+                self._flood_wait_until = time.time() + int(getattr(fw, "value", 30) or 30) + 2
+                logger.warning(f"FloodWait {fw.value}s while sending watch log")
+            except Exception as e:
+                logger.error(f"Failed to send log to log channel: {e}")
 
     async def send_play_log(self, filename: str, chat_id: Union[str, int], message_id: int):
         await self.send_watch_log("play", filename, chat_id, message_id, 1)
+
+    async def sync_channels(self, force: bool = False):
+        """
+        Incrementally sync recent messages per channel into SQLite.
+        Stops as soon as it reaches already-indexed message IDs so wakes/restarts
+        consume at most 1 lightweight RPC per channel.
+        """
+        if not Config.USER_SESSION_STRING:
+            # Bot tokens cannot call get_chat_history; they rely on live MessageHandler updates.
+            return
+
+        async with self._sync_lock:
+            now = time.time()
+            if not force and (now - self._last_sync_at) < _SYNC_COOLDOWN:
+                return
+            if not await self._respect_flood_wait():
+                return
+
+            chat_ids = list(self._resolved_chat_ids) or self.get_channel_ids()
+            if not chat_ids:
+                return
+
+            new_total = 0
+            for chat_id in chat_ids:
+                max_id = cache.channel_get_max_id(chat_id)
+                fetch_limit = 200 if max_id == 0 else 40
+                batch = []
+                try:
+                    await self._throttle(min_gap=1.0)
+                    async for msg in self.client.get_chat_history(chat_id=chat_id, limit=fetch_limit):
+                        if max_id > 0 and msg.id <= max_id:
+                            break
+                        if self._has_media(msg):
+                            batch.append(msg)
+                    if batch:
+                        new_total += cache.channel_upsert_messages(batch)
+                except FloodWait as fw:
+                    wait_s = int(getattr(fw, "value", 30) or 30)
+                    self._flood_wait_until = time.time() + wait_s + 2
+                    logger.warning(f"FloodWait {wait_s}s during channel sync - backing off")
+                    break
+                except Exception as e:
+                    logger.warning(f"Channel sync failed for {chat_id}: {e}")
+
+            self._last_sync_at = time.time()
+            if new_total > 0:
+                self._search_cache.clear()
+                logger.info(f"Synced {new_total} new channel media item(s) into local index")
 
     async def search_messages(self, query: str = "", limit: int = 50):
         if not self.is_running:
             await self.start()
 
         query_str = str(query).strip() if query else ""
+        chat_ids = list(self._resolved_chat_ids) or self.get_channel_ids()
+        if not chat_ids:
+            return []
+
+        # Cold start or stale catalog: run lightweight incremental head sync
+        if cache.channel_count() == 0:
+            await self.sync_channels(force=True)
+        elif not query_str and (time.time() - self._last_sync_at) >= _SYNC_COOLDOWN:
+            await self.sync_channels(force=False)
+
+        local_hits = cache.channel_query_messages(chat_ids, query_str, limit=limit)
+        if local_hits or not query_str:
+            return local_hits
+
+        # Fallback to Telegram search only for deep archives (>180 messages) when local index misses
+        deep_archive = any(cache.channel_count(cid) >= 180 for cid in chat_ids)
+        if not deep_archive:
+            return []
+
         cache_key = f"{query_str}:{limit}"
         now = time.time()
-
         if cache_key in self._search_cache:
             cached_time, cached_results = self._search_cache[cache_key]
             if now - cached_time < Config.CACHE_TTL:
@@ -504,23 +658,26 @@ class TelegramClientManager:
             results = await self._search_telegram(query_str, limit, cache_key)
 
         if results is None:
-            return self._search_cache.get(cache_key, (now, []))[1]
+            return []
 
-        self._search_cache[cache_key] = (now, results)
-        if len(self._search_cache) > 256:
-            cutoff = now - Config.CACHE_TTL
-            self._search_cache = {k: v for k, v in self._search_cache.items() if v[0] > cutoff}
+        if results:
+            cache.channel_upsert_messages(results)
+            self._search_cache[cache_key] = (now, results)
+            if len(self._search_cache) > 256:
+                cutoff = now - Config.CACHE_TTL
+                self._search_cache = {k: v for k, v in self._search_cache.items() if v[0] > cutoff}
         return results
 
     def _split_search_queries(self, base: str) -> list:
-        """Build Telegram search queries for a split base name, keeping Unicode and underscore variants."""
         stripped = re.sub(r"[^\w\s]", " ", base, flags=re.UNICODE)
-        words = [w for w in stripped.split() if w.lower() not in ("mkv", "mp4", "avi", "mov", "wmv", "flv", "webm", "ts", "m4v", "zip", "rar")]
+        words = [
+            w for w in stripped.split()
+            if w.lower() not in ("mkv", "mp4", "avi", "mov", "wmv", "flv", "webm", "ts", "m4v", "zip", "rar")
+        ]
         queries = []
         if words:
             queries.append(" ".join(words[:5]))
         if "_" in base:
-            # Telegram search treats '_' as a word char, so 'Movie_Name' won't match 'Movie Name'
             u_words = [w for w in re.sub(r"[^\w]", " ", base.replace("_", "\x00")).split() if w]
             u_query = " ".join(u_words[:4]).replace("\x00", "_")
             if u_query and u_query not in queries:
@@ -528,11 +685,6 @@ class TelegramClientManager:
         return queries
 
     async def _fetch_split_siblings(self, results: list) -> list:
-        """
-        Pull missing split-part siblings via both search and an adjacent message ID
-        window (+/- 10 messages around each split part, batched into minimal API calls).
-        """
-        split_hits = []
         neighbor_windows = {}
         search_targets = set()
 
@@ -544,47 +696,48 @@ class TelegramClientManager:
             if not base or part is None:
                 continue
 
-            split_hits.append((msg.chat.id, base.lower()))
             win = neighbor_windows.setdefault(msg.chat.id, set())
             for mid in range(max(1, msg.id - 10), msg.id + 11):
                 win.add(mid)
             for q in self._split_search_queries(base):
                 search_targets.add((msg.chat.id, q))
 
-        if not split_hits:
+        if not neighbor_windows:
             return []
 
         extra = []
-        # 1. Batch-fetch neighboring messages around known split parts (1 call per ~200 IDs)
         for chat_id, id_set in neighbor_windows.items():
             sorted_ids = sorted(id_set)
             for i in range(0, len(sorted_ids), 150):
                 batch = sorted_ids[i:i + 150]
+                if not await self._respect_flood_wait():
+                    return extra
                 try:
-                    await self._throttle()
+                    await self._throttle(min_gap=1.0)
                     fetched = await self.client.get_messages(chat_id=chat_id, message_ids=batch)
                     if not isinstance(fetched, list):
                         fetched = [fetched] if fetched else []
                     for m in fetched:
                         if m and not getattr(m, "empty", False) and self._has_media(m):
                             extra.append(m)
-                except FloodWait as e:
-                    self._flood_wait_until = time.time() + min(int(e.value or 10), 120)
-                    logger.warning(f"FloodWait {e.value}s during split neighbor scan")
+                except FloodWait as fw:
+                    self._flood_wait_until = time.time() + int(getattr(fw, "value", 30) or 30) + 2
+                    logger.warning(f"FloodWait {fw.value}s during split neighbor scan")
                     return extra
                 except Exception as e:
                     logger.debug(f"Split neighbor scan failed in {chat_id}: {e}")
 
-        # 2. Search-based sibling lookup for parts uploaded far apart in the channel
         for chat_id, q in search_targets:
+            if not await self._respect_flood_wait():
+                break
             try:
-                await self._throttle()
+                await self._throttle(min_gap=1.0)
                 async for msg in self.client.search_messages(chat_id=chat_id, query=q, limit=100):
                     if self._has_media(msg):
                         extra.append(msg)
-            except FloodWait as e:
-                self._flood_wait_until = time.time() + min(int(e.value or 10), 120)
-                logger.warning(f"FloodWait {e.value}s during split search")
+            except FloodWait as fw:
+                self._flood_wait_until = time.time() + int(getattr(fw, "value", 30) or 30) + 2
+                logger.warning(f"FloodWait {fw.value}s during split search")
                 break
             except Exception as e:
                 logger.debug(f"Split search failed for '{q}' in {chat_id}: {e}")
@@ -592,27 +745,25 @@ class TelegramClientManager:
         return extra
 
     async def _search_telegram(self, query_str: str, limit: int, cache_key: str):
-        chat_ids = self.get_channel_ids()
+        chat_ids = list(self._resolved_chat_ids) or self.get_channel_ids()
         results = []
-        per_channel_limit = max(100, limit)
+        per_channel_limit = max(80, limit)
 
-        await self._respect_flood_wait()
+        if not await self._respect_flood_wait():
+            return None
 
         for chat_id in chat_ids:
             try:
-                await self._throttle()
+                await self._throttle(min_gap=1.0)
                 try:
-                    stream = (
-                        self.client.search_messages(chat_id=chat_id, query=query_str, limit=per_channel_limit)
-                        if query_str
-                        else self.client.get_chat_history(chat_id=chat_id, limit=per_channel_limit)
-                    )
-                    async for msg in stream:
+                    async for msg in self.client.search_messages(
+                        chat_id=chat_id, query=query_str, limit=per_channel_limit
+                    ):
                         if self._has_media(msg):
                             results.append(msg)
-                except FloodWait as e:
-                    self._flood_wait_until = time.time() + min(int(e.value or 10), 120)
-                    logger.warning(f"FloodWait {e.value}s hit during search - backing off")
+                except FloodWait as fw:
+                    self._flood_wait_until = time.time() + int(getattr(fw, "value", 30) or 30) + 2
+                    logger.warning(f"FloodWait {fw.value}s hit during search - backing off")
                     return None
             except Exception as e:
                 logger.warning(f"Telegram query failed for {chat_id}: {e}")
@@ -630,7 +781,6 @@ class TelegramClientManager:
             pass
 
         final_results = all_msgs[:limit]
-        # Never slice off sibling parts of a split file that already made it into final_results
         kept_keys = {(m.chat.id, m.id) for m in final_results}
         active_split_bases = set()
         for m in final_results:
@@ -647,15 +797,15 @@ class TelegramClientManager:
                     final_results.append(m)
                     kept_keys.add((m.chat.id, m.id))
 
-        try:
-            cache.search_cache_set(cache_key, [cache.msg_to_dict(m) for m in final_results], ttl=Config.CACHE_TTL)
-        except Exception as e:
-            logger.debug(f"Failed persisting search cache: {e}")
+        if final_results:
+            try:
+                cache.search_cache_set(cache_key, [cache.msg_to_dict(m) for m in final_results], ttl=Config.CACHE_TTL)
+            except Exception as e:
+                logger.debug(f"Failed persisting search cache: {e}")
 
         return final_results
 
     async def get_message(self, message_id: int, chat_id: int = None) -> Message:
-        """Fetch message metadata (may return CachedMessage without file_id)."""
         if not self.is_running:
             await self.start()
 
@@ -675,35 +825,60 @@ class TelegramClientManager:
 
         return await self.get_fresh_message(message_id, chat_id=target_chat)
 
-    async def get_fresh_message(self, message_id: int, chat_id: int = None) -> Optional[Message]:
-        """Fetch a live Pyrogram Message with a valid file_id for streaming."""
-        msgs = await self.get_fresh_messages([message_id], chat_id=chat_id)
+    async def get_fresh_message(
+        self, message_id: int, chat_id: int = None, force_refresh: bool = False
+    ) -> Optional[Message]:
+        msgs = await self.get_fresh_messages([message_id], chat_id=chat_id, force_refresh=force_refresh)
         return msgs[0] if msgs else None
 
-    async def get_fresh_messages(self, message_ids: list, chat_id: int = None) -> list:
-        """Batch-fetch live Pyrogram Message objects for streaming."""
+    async def get_fresh_messages(
+        self, message_ids: list, chat_id: int = None, force_refresh: bool = False
+    ) -> list:
+        """
+        Return live Pyrogram Message objects with valid file_ids.
+        Reuses a 20-minute RAM cache unless force_refresh=True (on FileReferenceExpired)
+        to avoid hitting messages.GetMessages on every HTTP Range request.
+        """
         if not self.is_running:
             await self.start()
         if not message_ids:
             return []
 
         target_chat = chat_id if chat_id is not None else self.get_channel_ids()[0]
-        ids_arg = message_ids[0] if len(message_ids) == 1 else message_ids
-        raw_res = await self.client.get_messages(chat_id=target_chat, message_ids=ids_arg)
-        msg_list = raw_res if isinstance(raw_res, list) else ([raw_res] if raw_res else [])
-
-        valid = []
         now = time.time()
-        for msg in msg_list:
-            if not msg or getattr(msg, "empty", False):
-                continue
-            valid.append(msg)
-            self._message_cache[f"{target_chat}:{msg.id}"] = (now, msg)
-            try:
-                cache.message_cache_set(msg)
-            except Exception:
-                pass
-        return valid
+
+        by_id = {}
+        missing = []
+        for mid in message_ids:
+            ck = f"{target_chat}:{mid}"
+            if not force_refresh and ck in self._live_msg_cache:
+                ts, cached = self._live_msg_cache[ck]
+                if now - ts < _LIVE_MSG_TTL:
+                    by_id[mid] = cached
+                    continue
+            missing.append(mid)
+
+        if missing:
+            ids_arg = missing[0] if len(missing) == 1 else missing
+            raw_res = await self.client.get_messages(chat_id=target_chat, message_ids=ids_arg)
+            msg_list = raw_res if isinstance(raw_res, list) else ([raw_res] if raw_res else [])
+            for msg in msg_list:
+                if not msg or getattr(msg, "empty", False):
+                    continue
+                ck = f"{target_chat}:{msg.id}"
+                by_id[msg.id] = msg
+                self._live_msg_cache[ck] = (now, msg)
+                self._message_cache[ck] = (now, msg)
+                try:
+                    cache.message_cache_set(msg)
+                except Exception:
+                    pass
+
+            if len(self._live_msg_cache) > 512:
+                cutoff = now - _LIVE_MSG_TTL
+                self._live_msg_cache = {k: v for k, v in self._live_msg_cache.items() if v[0] > cutoff}
+
+        return [by_id[mid] for mid in message_ids if mid in by_id]
 
     def _has_media(self, msg) -> bool:
         return bool(getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None))
