@@ -372,7 +372,7 @@ async def build_streams_for_split(
                 "title": f"{base_name}\n🎬 Full video ({total_parts} parts combined) | 📦 {format_size(total_size)}",
                 "url": hls_url,
                 "subtitles": subs,
-                "behaviorHints": {"notWebReady": False},
+                "behaviorHints": {"notWebReady": True},
                 "_res_score": res_score,
                 "_file_size": total_size,
             })

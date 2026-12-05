@@ -29,6 +29,7 @@ _TS_COPY_AUDIO_CODECS = {"aac", "ac3", "eac3", "mp3", "mp2"}
 _seg_cache: OrderedDict = OrderedDict()
 _seg_cache_bytes = 0
 _inflight: dict = {}
+_plan_inflight: dict = {}
 _ffmpeg_sem = asyncio.Semaphore(1)
 _prefetch_tasks = set()
 
@@ -420,8 +421,13 @@ async def _ffprobe_url(url: str) -> dict:
 def _build_segments_from_keyframes(keyframes: list, duration: float, start_time: float = 0.0) -> List[Tuple[float, float]]:
     if duration <= 0:
         return []
-    end_t = start_time + duration
-    kfs = sorted({k for k in keyframes if start_time <= k < end_t - 0.1})
+    kfs_sorted = sorted(keyframes)
+    # Handle MKV splits where fmt.duration is end-PTS rather than segment length
+    if kfs_sorted and start_time > 0 and duration > (kfs_sorted[-1] - start_time) + 60:
+        end_t = duration
+    else:
+        end_t = start_time + duration
+    kfs = [k for k in kfs_sorted if start_time <= k < end_t - 0.1]
     if not kfs:
         # Unindexed fallback: 10s chunks
         segs = []
@@ -456,6 +462,27 @@ async def get_hls_plan(chat_id, msg_ids_str: str, local_base: str) -> dict:
     cached = cache.cache_get("hls_plan", cache_key)
     if cached:
         return cached
+
+    if cache_key in _plan_inflight:
+        return await _plan_inflight[cache_key]
+
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    _plan_inflight[cache_key] = fut
+    try:
+        plan = await _build_hls_plan(chat_id, chat_val, msg_ids_str, cache_key, local_base)
+        if not fut.done():
+            fut.set_result(plan)
+        return plan
+    except Exception as e:
+        if not fut.done():
+            fut.set_exception(e)
+        raise
+    finally:
+        _plan_inflight.pop(cache_key, None)
+
+
+async def _build_hls_plan(chat_id, chat_val, msg_ids_str: str, cache_key: str, local_base: str) -> dict:
 
     msg_id_list = [int(x) for x in msg_ids_str.split(",") if x.strip().isdigit()]
     if not msg_id_list:
@@ -525,6 +552,10 @@ async def get_hls_plan(chat_id, msg_ids_str: str, local_base: str) -> dict:
         "total_duration": round(total_duration, 6),
         "total_size": total_size,
     }
+    logger.info(
+        f"Built HLS plan for {cache_key}: {len(parts_plan)} parts, "
+        f"total={total_duration:.1f}s, segs={sum(len(p['segments']) for p in parts_plan)}"
+    )
     cache.cache_set("hls_plan", cache_key, plan, ttl=7 * 86400)
     return plan
 
@@ -570,11 +601,11 @@ async def _produce_segment(plan: dict, p_idx: int, s_idx: int, local_base: str) 
             cmd.extend(["-ss", f"{t_start:.6f}"])
         if not is_last:
             cmd.extend(["-to", f"{max(t_start + 0.1, t_end - 0.001):.6f}"])
-        cmd.extend(["-i", part_url, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy"])
+        cmd.extend(["-i", part_url, "-map", "0:V:0", "-map", "0:a:0?", "-c:v", "copy"])
         if part.get("audio_copy", True):
             cmd.extend(["-c:a", "copy"])
         else:
-            cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+            cmd.extend(["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
         cmd.extend(["-copyts", "-avoid_negative_ts", "disabled", "-f", "mpegts", "pipe:1"])
 
         async with _ffmpeg_sem:
