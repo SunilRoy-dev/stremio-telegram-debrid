@@ -53,6 +53,14 @@ def _block_cache_put(key: tuple, data: bytes):
         _block_cache.popitem(last=False)
 
 
+def get_stats() -> dict:
+    """Return safe aggregate block-cache metrics (no paths, IDs, or filenames)."""
+    return {
+        "block_cache_items": int(len(_block_cache)),
+        "block_cache_bytes": int(sum(len(v) for v in _block_cache.values())),
+    }
+
+
 def _to_int_chat(chat_id):
     try:
         return int(chat_id)

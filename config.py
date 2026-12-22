@@ -114,6 +114,10 @@ class Config:
     TG_INCREMENTAL_SYNC_LIMIT = _env_int("TG_INCREMENTAL_SYNC_LIMIT", 40, min_val=1, max_val=200)
 
     WATCH_LOG_EVENTS = _env_bool("WATCH_LOG_EVENTS", "true")
+    FAST_SEARCH_BUDGET_S = _env_float("FAST_SEARCH_BUDGET_S", 1.5, min_val=0.2, max_val=15.0)
+    ENABLE_CHANNEL_CATALOGS = _env_bool("ENABLE_CHANNEL_CATALOGS", "true")
+    ALBUM_DEBOUNCE_S = _env_float("ALBUM_DEBOUNCE_S", 0.75, min_val=0.0, max_val=5.0)
+    ENABLE_GAP_SYNC = _env_bool("ENABLE_GAP_SYNC", "true")
 
     CONFIG_PASSWORD = os.getenv("CONFIG_PASSWORD", "")
     DISABLE_WIZARD = _env_bool("DISABLE_WIZARD", "false")
@@ -155,6 +159,8 @@ class Config:
         cls.TG_SYNC_COOLDOWN = _to_int(cls.TG_SYNC_COOLDOWN, 120, min_val=30, max_val=86400)
         cls.TG_INITIAL_SYNC_LIMIT = _to_int(cls.TG_INITIAL_SYNC_LIMIT, 200, min_val=1, max_val=500)
         cls.TG_INCREMENTAL_SYNC_LIMIT = _to_int(cls.TG_INCREMENTAL_SYNC_LIMIT, 40, min_val=1, max_val=200)
+        cls.FAST_SEARCH_BUDGET_S = _to_float(cls.FAST_SEARCH_BUDGET_S, 1.5, min_val=0.2, max_val=15.0)
+        cls.ALBUM_DEBOUNCE_S = _to_float(cls.ALBUM_DEBOUNCE_S, 0.75, min_val=0.0, max_val=5.0)
 
         if not isinstance(cls.API_ID, bool):
             try:
@@ -190,6 +196,8 @@ class Config:
         cls.RATE_LIMIT_ENABLED = _to_bool(cls.RATE_LIMIT_ENABLED, False)
         cls.TRUST_PROXY_HEADERS = _to_bool(cls.TRUST_PROXY_HEADERS, False)
         cls.WATCH_LOG_EVENTS = _to_bool(cls.WATCH_LOG_EVENTS, True)
+        cls.ENABLE_CHANNEL_CATALOGS = _to_bool(cls.ENABLE_CHANNEL_CATALOGS, True)
+        cls.ENABLE_GAP_SYNC = _to_bool(cls.ENABLE_GAP_SYNC, True)
         cls.DISABLE_WIZARD = _to_bool(cls.DISABLE_WIZARD, False)
 
     @classmethod

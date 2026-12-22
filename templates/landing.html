@@ -356,15 +356,15 @@
                 <div class="feature-icon">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
                 </div>
-                <div class="feature-title">Segmented File Stitching</div>
-                <div class="feature-desc">Groups split parts (.001, .part1, 1of2) into a stitched HLS stream (via ffmpeg) plus numerically sorted individual parts.</div>
+                <div class="feature-title">Segmented &amp; Multi-Audio HLS</div>
+                <div class="feature-desc">Stitches split parts (.001, .part1, 1of2) via ffmpeg with multi-audio master playlists, embedded WebVTT subtitles, chapter markers, and individual parts.</div>
             </div>
             <div class="feature-card">
                 <div class="feature-icon">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M3 9h18M9 21V9"></path></svg>
                 </div>
-                <div class="feature-title">Catalogs, Genres &amp; Posters</div>
-                <div class="feature-desc">Home screen rows with genre filters, TMDB/Cinemeta posters, localized titles and grouped series pages.</div>
+                <div class="feature-title">Catalogs, Smart Filters &amp; Posters</div>
+                <div class="feature-desc">Recently Added, genre rows, channel-scoped catalogs (no private IDs exposed), quality/container filters (4K, MKV, Split/HLS), and TMDB/Cinemeta posters.</div>
             </div>
             <div class="feature-card">
                 <div class="feature-icon">
@@ -377,22 +377,22 @@
                 <div class="feature-icon">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
                 </div>
-                <div class="feature-title">Subtitle Mapping</div>
-                <div class="feature-desc">Scans the channel dynamically for matching subtitle files (.srt, .vtt, .ass) and injects them.</div>
+                <div class="feature-title">Companion &amp; Embedded Subtitles</div>
+                <div class="feature-desc">Automatically discovers local companion .srt/.vtt uploads with zero extra API calls and extracts embedded text subtitles for HLS streams.</div>
             </div>
             <div class="feature-card">
                 <div class="feature-icon">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
                 </div>
-                <div class="feature-title">Access Control &amp; Rate Limiting</div>
-                <div class="feature-desc">API key protection plus an optional per-IP rate limiter and a password-protected /configure wizard.</div>
+                <div class="feature-title">Wizard, Overrides &amp; Rate Limiting</div>
+                <div class="feature-desc">Password-protected /configure wizard with live health telemetry, manual title/IMDb overrides, cooldown-gated resync, secret-free tuning export/import, and optional rate limits.</div>
             </div>
             <div class="feature-card">
                 <div class="feature-icon">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>
                 </div>
-                <div class="feature-title">Persistent SQLite Cache</div>
-                <div class="feature-desc">Search results, metadata and watch history survive restarts — fewer Telegram API calls, less ban risk.</div>
+                <div class="feature-title">FTS5 Index &amp; Anti-Ban Safety</div>
+                <div class="feature-desc">Persistent SQLite FTS5 search with accent/typo tolerance, channel cursors, album debouncing, adaptive backoff, and FloodWait protection.</div>
             </div>
         </div>
 

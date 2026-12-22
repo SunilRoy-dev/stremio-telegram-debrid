@@ -61,5 +61,13 @@ services:
         value: "2"
       - key: TG_SYNC_COOLDOWN
         value: "120"
+      - key: FAST_SEARCH_BUDGET_S
+        value: "1.5"
+      - key: ENABLE_CHANNEL_CATALOGS
+        value: "true"
+      - key: ALBUM_DEBOUNCE_S
+        value: "0.75"
+      - key: ENABLE_GAP_SYNC
+        value: "true"
       - key: DATA_DIR
         value: "/app/data"

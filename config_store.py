@@ -30,16 +30,56 @@ WIZARD_KEYS = [
     "RATE_LIMIT_ENABLED", "RATE_LIMIT_REQUESTS", "RATE_LIMIT_WINDOW", "RATE_LIMIT_STREAM_REQUESTS",
     "TRUST_PROXY_HEADERS",
     "TG_MIN_RPC_GAP", "TG_MAX_CONCURRENT_MEDIA", "TG_SYNC_COOLDOWN",
+    "FAST_SEARCH_BUDGET_S", "ENABLE_CHANNEL_CATALOGS", "ALBUM_DEBOUNCE_S", "ENABLE_GAP_SYNC",
     "WATCH_LOG_EVENTS", "CONFIG_PASSWORD",
 ]
 
-_INT_KEYS = {
-    "API_ID", "CACHE_TTL", "NEGATIVE_CACHE_TTL",
-    "RATE_LIMIT_REQUESTS", "RATE_LIMIT_WINDOW", "RATE_LIMIT_STREAM_REQUESTS",
-    "TG_MAX_CONCURRENT_MEDIA", "TG_SYNC_COOLDOWN",
+# Non-secret tuning keys safe for JSON export/import. Never include credentials,
+# tokens, passwords, channel IDs, hostnames, or DISABLE_WIZARD.
+EXPORTABLE_KEYS = (
+    "TIMEZONE",
+    "TMDB_LANGUAGE",
+    "CACHE_TTL",
+    "NEGATIVE_CACHE_TTL",
+    "RATE_LIMIT_ENABLED",
+    "RATE_LIMIT_REQUESTS",
+    "RATE_LIMIT_WINDOW",
+    "RATE_LIMIT_STREAM_REQUESTS",
+    "TRUST_PROXY_HEADERS",
+    "TG_MIN_RPC_GAP",
+    "TG_MAX_CONCURRENT_MEDIA",
+    "TG_SYNC_COOLDOWN",
+    "FAST_SEARCH_BUDGET_S",
+    "ENABLE_CHANNEL_CATALOGS",
+    "ALBUM_DEBOUNCE_S",
+    "ENABLE_GAP_SYNC",
+    "WATCH_LOG_EVENTS",
+)
+
+_INT_BOUNDS = {
+    "CACHE_TTL": (60, 604_800),
+    "NEGATIVE_CACHE_TTL": (15, 86_400),
+    "RATE_LIMIT_REQUESTS": (1, 100_000),
+    "RATE_LIMIT_WINDOW": (1, 86_400),
+    "RATE_LIMIT_STREAM_REQUESTS": (1, 200_000),
+    "TG_MAX_CONCURRENT_MEDIA": (1, 4),
+    "TG_SYNC_COOLDOWN": (30, 86_400),
 }
-_FLOAT_KEYS = {"TG_MIN_RPC_GAP"}
-_BOOL_KEYS = {"RATE_LIMIT_ENABLED", "WATCH_LOG_EVENTS", "TRUST_PROXY_HEADERS"}
+_FLOAT_BOUNDS = {
+    "TG_MIN_RPC_GAP": (0.25, 30.0),
+    "FAST_SEARCH_BUDGET_S": (0.2, 15.0),
+    "ALBUM_DEBOUNCE_S": (0.0, 5.0),
+}
+
+_INT_KEYS = {"API_ID", *_INT_BOUNDS.keys()}
+_FLOAT_KEYS = set(_FLOAT_BOUNDS.keys())
+_BOOL_KEYS = {
+    "RATE_LIMIT_ENABLED",
+    "WATCH_LOG_EVENTS",
+    "TRUST_PROXY_HEADERS",
+    "ENABLE_CHANNEL_CATALOGS",
+    "ENABLE_GAP_SYNC",
+}
 _SECRET_KEYS = {"API_HASH", "BOT_TOKEN", "USER_SESSION_STRING", "API_KEY", "TMDB_API_KEY", "CONFIG_PASSWORD"}
 
 PBKDF2_PREFIX = "pbkdf2$"
@@ -144,6 +184,20 @@ def _parse_strict_float(val):
         return num if math.isfinite(num) else None
     except (TypeError, ValueError):
         return None
+
+
+def _parse_strict_bool(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+    return None
 
 
 def _config_file_state() -> str:
@@ -377,46 +431,23 @@ def validate_config_dict(data: dict) -> list:
     ):
         errors.append("API_KEY must not contain whitespace or URL delimiter characters (/, ?, #, &, =).")
 
-    cache_ttl_raw = data.get("CACHE_TTL")
-    if cache_ttl_raw not in (None, ""):
-        cache_ttl = _parse_strict_int(cache_ttl_raw)
-        if cache_ttl is None or cache_ttl < 60 or cache_ttl > 604_800:
-            errors.append("CACHE_TTL must be an integer between 60 and 604800 seconds.")
-
-    neg_ttl_raw = data.get("NEGATIVE_CACHE_TTL")
-    if neg_ttl_raw not in (None, ""):
-        neg_ttl = _parse_strict_int(neg_ttl_raw)
-        if neg_ttl is None or neg_ttl < 15 or neg_ttl > 86_400:
-            errors.append("NEGATIVE_CACHE_TTL must be an integer between 15 and 86400 seconds.")
-
-    rpc_gap_raw = data.get("TG_MIN_RPC_GAP")
-    if rpc_gap_raw not in (None, ""):
-        rpc_gap = _parse_strict_float(rpc_gap_raw)
-        if rpc_gap is None or rpc_gap < 0.25 or rpc_gap > 30.0:
-            errors.append("TG_MIN_RPC_GAP must be a number between 0.25 and 30.0 seconds.")
-
-    max_media_raw = data.get("TG_MAX_CONCURRENT_MEDIA")
-    if max_media_raw not in (None, ""):
-        max_media = _parse_strict_int(max_media_raw)
-        if max_media is None or max_media < 1 or max_media > 4:
-            errors.append("TG_MAX_CONCURRENT_MEDIA must be an integer between 1 and 4.")
-
-    sync_cd_raw = data.get("TG_SYNC_COOLDOWN")
-    if sync_cd_raw not in (None, ""):
-        sync_cd = _parse_strict_int(sync_cd_raw)
-        if sync_cd is None or sync_cd < 30 or sync_cd > 86_400:
-            errors.append("TG_SYNC_COOLDOWN must be an integer between 30 and 86400 seconds.")
-
-    for key, label, max_v in (
-        ("RATE_LIMIT_REQUESTS", "RATE_LIMIT_REQUESTS", 100_000),
-        ("RATE_LIMIT_WINDOW", "RATE_LIMIT_WINDOW", 86_400),
-        ("RATE_LIMIT_STREAM_REQUESTS", "RATE_LIMIT_STREAM_REQUESTS", 200_000),
-    ):
+    for key, (min_v, max_v) in _INT_BOUNDS.items():
         raw_val = data.get(key)
         if raw_val not in (None, ""):
             parsed = _parse_strict_int(raw_val)
-            if parsed is None or parsed < 1 or parsed > max_v:
-                errors.append(f"{label} must be an integer between 1 and {max_v}.")
+            if parsed is None or parsed < min_v or parsed > max_v:
+                errors.append(f"{key} must be an integer between {min_v} and {max_v}.")
+
+    for key, (min_v, max_v) in _FLOAT_BOUNDS.items():
+        raw_val = data.get(key)
+        if raw_val not in (None, ""):
+            parsed = _parse_strict_float(raw_val)
+            if parsed is None or parsed < min_v or parsed > max_v:
+                errors.append(f"{key} must be a number between {min_v} and {max_v}.")
+
+    tz = str(data.get("TIMEZONE") or "").strip()
+    if tz and (len(tz) > 64 or _CTRL_OR_WS_RE.search(tz)):
+        errors.append("TIMEZONE must be a valid short timezone name (e.g. UTC or Asia/Kolkata).")
 
     tmdb_lang = str(data.get("TMDB_LANGUAGE") or "").strip()
     if tmdb_lang and (len(tmdb_lang) > 20 or _CTRL_OR_WS_RE.search(tmdb_lang)):
@@ -430,3 +461,102 @@ def validate_config_dict(data: dict) -> list:
             errors.append(f"CONFIG_PASSWORD must be at most {MAX_PASSWORD_LEN} characters.")
 
     return errors
+
+
+def export_tuning_settings() -> dict:
+    """Export strictly non-secret tuning settings allowed by EXPORTABLE_KEYS."""
+    saved = load_file_config()
+    cfg_cls = None
+    try:
+        from config import Config as _Config
+        cfg_cls = _Config
+    except Exception:
+        cfg_cls = None
+
+    exported = {}
+    for key in EXPORTABLE_KEYS:
+        if key in saved and saved[key] is not None:
+            raw = saved[key]
+        elif cfg_cls is not None and hasattr(cfg_cls, key):
+            raw = getattr(cfg_cls, key)
+        else:
+            continue
+        if raw is None:
+            continue
+        if key in _INT_BOUNDS:
+            parsed = _parse_strict_int(raw)
+            if parsed is not None:
+                min_v, max_v = _INT_BOUNDS[key]
+                if min_v <= parsed <= max_v:
+                    exported[key] = parsed
+        elif key in _FLOAT_BOUNDS:
+            parsed = _parse_strict_float(raw)
+            if parsed is not None:
+                min_v, max_v = _FLOAT_BOUNDS[key]
+                if min_v <= parsed <= max_v:
+                    exported[key] = round(parsed, 4)
+        elif key in _BOOL_KEYS:
+            parsed = _parse_strict_bool(raw)
+            if parsed is not None:
+                exported[key] = parsed
+        else:
+            val = str(raw).strip()
+            if val:
+                exported[key] = val
+    return exported
+
+
+def validate_import_settings(payload: dict) -> tuple[dict, dict]:
+    """Validate an imported JSON tuning dict.
+
+    Unknown keys and secret/credential/channel keys are silently dropped.
+    Returns (valid_settings, errors_by_key).
+    """
+    if not isinstance(payload, dict):
+        return {}, {"_payload": "Import payload must be a JSON object."}
+
+    clean = {}
+    errors = {}
+    for key in EXPORTABLE_KEYS:
+        if key not in payload:
+            continue
+        raw = payload[key]
+        if key in _INT_BOUNDS:
+            min_v, max_v = _INT_BOUNDS[key]
+            parsed = _parse_strict_int(raw)
+            if parsed is None or parsed < min_v or parsed > max_v:
+                errors[key] = f"{key} must be an integer between {min_v} and {max_v}."
+            else:
+                clean[key] = parsed
+        elif key in _FLOAT_BOUNDS:
+            min_v, max_v = _FLOAT_BOUNDS[key]
+            parsed = _parse_strict_float(raw)
+            if parsed is None or parsed < min_v or parsed > max_v:
+                errors[key] = f"{key} must be a number between {min_v} and {max_v}."
+            else:
+                clean[key] = parsed
+        elif key in _BOOL_KEYS:
+            parsed = _parse_strict_bool(raw)
+            if parsed is None:
+                errors[key] = f"{key} must be a boolean."
+            else:
+                clean[key] = parsed
+        elif key == "TIMEZONE":
+            if not isinstance(raw, str):
+                errors[key] = "TIMEZONE must be a valid short timezone name (e.g. UTC or Asia/Kolkata)."
+                continue
+            val = raw.strip()
+            if not val or len(val) > 64 or _CTRL_OR_WS_RE.search(val):
+                errors[key] = "TIMEZONE must be a valid short timezone name (e.g. UTC or Asia/Kolkata)."
+            else:
+                clean[key] = val
+        elif key == "TMDB_LANGUAGE":
+            if not isinstance(raw, str):
+                errors[key] = "TMDB_LANGUAGE must be a valid short language tag (e.g. en-US)."
+                continue
+            val = raw.strip()
+            if not val or len(val) > 20 or _CTRL_OR_WS_RE.search(val):
+                errors[key] = "TMDB_LANGUAGE must be a valid short language tag (e.g. en-US)."
+            else:
+                clean[key] = val
+    return clean, errors

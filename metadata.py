@@ -9,6 +9,7 @@ Metadata enrichment for the Telegram Stremio addon.
 """
 
 import re
+import math
 import time
 import random
 import asyncio
@@ -17,6 +18,7 @@ import weakref
 import unicodedata
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime
+from typing import Optional
 from urllib.parse import quote
 
 import httpx
@@ -86,6 +88,13 @@ GENRE_OPTIONS = [
     "Drama", "Family", "Fantasy", "History", "Horror", "Music", "Mystery",
     "Romance", "Science Fiction", "Thriller", "War", "Western",
 ]
+
+# Local smart filter/sort options derived strictly from indexed file metadata
+SMART_FILTER_OPTIONS = [
+    "4K", "1080p", "720p", "480p", "MKV", "MP4", "Split/HLS", "Newest", "By Size",
+]
+
+CATALOG_GENRE_OPTIONS = SMART_FILTER_OPTIONS + GENRE_OPTIONS
 
 _YEAR_RE = re.compile(r"(?<![A-Za-z0-9])(19\d{2}|20[0-3]\d)(?![A-Za-z0-9])")
 
@@ -655,12 +664,75 @@ async def enrich(title: str, mtype: str = "movie", year=None, language: str = No
         return {}
 
 
-def _is_cached(title: str, mtype: str, year, language: str) -> bool:
+def _get_cached_meta(title: str, mtype: str, year, language: str) -> tuple:
+    """Return (hit, value_dict) from L1 RAM or SQLite cache without network I/O."""
     key = cache_key_for(title, mtype, year, language)
-    hit, _ = _l1_get(f"meta:{key}")
+    l1_key = f"meta:{key}"
+    hit, val = _l1_get(l1_key)
     if hit:
-        return True
-    return cache.cache_get("meta", key) is not None
+        if val:
+            _stats["hits"] += 1
+            return True, val if isinstance(val, dict) else {}
+        _stats["negative_hits"] += 1
+        return True, {}
+    cached = cache.cache_get("meta", key)
+    if cached is not None:
+        if cached:
+            _stats["hits"] += 1
+            _l1_set(l1_key, cached, 3600)
+            return True, cached if isinstance(cached, dict) else {}
+        _stats["negative_hits"] += 1
+        _l1_set(l1_key, {}, 600)
+        return True, {}
+    return False, {}
+
+
+def _normalize_budget(budget_s: Optional[float]) -> Optional[float]:
+    if budget_s is None:
+        return None
+    try:
+        val = float(budget_s)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return max(0.0, val)
+
+
+def _consume_task_exc(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        try:
+            task.exception()
+        except Exception:
+            pass
+
+
+async def _await_cold_tasks(cold_tasks: dict, out: dict, budget: Optional[float], mtype: str) -> None:
+    if not cold_tasks:
+        return
+    if budget is None:
+        for k, task in cold_tasks.items():
+            try:
+                out[k] = await task
+            except Exception:
+                out[k] = {}
+        return
+
+    task_to_key = {task: k for k, task in cold_tasks.items()}
+    done, pending = await asyncio.wait(list(cold_tasks.values()), timeout=budget)
+    for task in done:
+        k = task_to_key[task]
+        try:
+            out[k] = task.result()
+        except Exception:
+            out[k] = {}
+    if pending:
+        for task in pending:
+            k = task_to_key[task]
+            out[k] = {}
+            task.add_done_callback(_consume_task_exc)
+            task.cancel()
+        logger.debug(f"Metadata fast budget ({budget:.2f}s) deferred {len(pending)} cold {mtype} lookup(s)")
 
 
 async def enrich_batch(
@@ -668,13 +740,15 @@ async def enrich_batch(
     mtype: str = "movie",
     language: str = None,
     max_fresh: int = _MAX_FRESH_PER_BATCH,
+    budget_s: Optional[float] = None,
 ) -> dict:
     """
-    Enrich multiple titles with deduplication and a per-batch fresh lookup cap
-    so cold catalog loads never burst TMDB/Cinemeta or stall requests.
-    Returns {title_lower: info}.
+    Enrich multiple titles with deduplication, a per-batch fresh lookup cap,
+    and an optional wall-clock budget for cold network lookups.
+    Cached hits return immediately; timed-out or deferred lookups return {}.
     """
     language = language or getattr(Config, "TMDB_LANGUAGE", "en-US") or "en-US"
+    budget = _normalize_budget(budget_s)
     unique = {}
     for t in titles or []:
         clean = (t or "").strip()
@@ -682,16 +756,20 @@ async def enrich_batch(
             unique.setdefault(clean.lower(), clean)
 
     out = {}
-    tasks = {}
+    cold_tasks = {}
     fresh_budget = max(0, int(max_fresh))
     skipped = 0
 
     for key_lower, clean_title in unique.items():
-        if _is_cached(clean_title, mtype, None, language):
-            tasks[key_lower] = asyncio.create_task(enrich(clean_title, mtype, None, language))
+        hit, val = _get_cached_meta(clean_title, mtype, None, language)
+        if hit:
+            out[key_lower] = val
+        elif budget is not None and budget <= 0:
+            out[key_lower] = {}
+            skipped += 1
         elif fresh_budget > 0:
             fresh_budget -= 1
-            tasks[key_lower] = asyncio.create_task(enrich(clean_title, mtype, None, language))
+            cold_tasks[key_lower] = asyncio.create_task(enrich(clean_title, mtype, None, language))
         else:
             out[key_lower] = {}
             skipped += 1
@@ -699,11 +777,7 @@ async def enrich_batch(
     if skipped:
         logger.info(f"Metadata batch capped: deferred {skipped} uncached {mtype} lookup(s)")
 
-    for key_lower, task in tasks.items():
-        try:
-            out[key_lower] = await task
-        except Exception:
-            out[key_lower] = {}
+    await _await_cold_tasks(cold_tasks, out, budget, mtype)
     return out
 
 
@@ -712,12 +786,15 @@ async def enrich_batch_with_years(
     mtype: str = "movie",
     language: str = None,
     max_fresh: int = _MAX_FRESH_PER_BATCH,
+    budget_s: Optional[float] = None,
 ) -> dict:
     """
-    Enrich [(title, year), ...] pairs with deduplication and fresh-lookup cap.
-    Returns {(title_lower, year): info}.
+    Enrich [(title, year), ...] pairs with deduplication, fresh-lookup cap,
+    and an optional wall-clock budget for cold network lookups.
+    Returns {(title_lower, year): info}. Cached hits return immediately.
     """
     language = language or getattr(Config, "TMDB_LANGUAGE", "en-US") or "en-US"
+    budget = _normalize_budget(budget_s)
     unique = {}
     for title, year in items or []:
         clean = (title or "").strip()
@@ -725,16 +802,20 @@ async def enrich_batch_with_years(
             unique.setdefault((clean.lower(), year), (clean, year))
 
     out = {}
-    tasks = {}
+    cold_tasks = {}
     fresh_budget = max(0, int(max_fresh))
     skipped = 0
 
     for pair_key, (clean_title, year) in unique.items():
-        if _is_cached(clean_title, mtype, year, language):
-            tasks[pair_key] = asyncio.create_task(enrich(clean_title, mtype, year, language))
+        hit, val = _get_cached_meta(clean_title, mtype, year, language)
+        if hit:
+            out[pair_key] = val
+        elif budget is not None and budget <= 0:
+            out[pair_key] = {}
+            skipped += 1
         elif fresh_budget > 0:
             fresh_budget -= 1
-            tasks[pair_key] = asyncio.create_task(enrich(clean_title, mtype, year, language))
+            cold_tasks[pair_key] = asyncio.create_task(enrich(clean_title, mtype, year, language))
         else:
             out[pair_key] = {}
             skipped += 1
@@ -742,11 +823,7 @@ async def enrich_batch_with_years(
     if skipped:
         logger.info(f"Metadata batch capped: deferred {skipped} uncached {mtype} lookup(s)")
 
-    for pair_key, task in tasks.items():
-        try:
-            out[pair_key] = await task
-        except Exception:
-            out[pair_key] = {}
+    await _await_cold_tasks(cold_tasks, out, budget, mtype)
     return out
 
 

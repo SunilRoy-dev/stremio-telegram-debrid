@@ -5,13 +5,16 @@ from a browser without editing environment variables.
 
 import asyncio
 import hashlib
+import json
 import logging
+import math
 import os
 import re
 import secrets
+import shutil
 import time
 from typing import Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import markupsafe
 from fastapi import APIRouter, HTTPException, Request
@@ -33,6 +36,7 @@ LOGIN_MAX_PER_IP = 5
 LOGIN_MAX_GLOBAL = 25
 MAX_FAILED_IPS = 1024
 TEST_COOLDOWN_SEC = 5.0
+MAX_IMPORT_BYTES = 65_536
 _FORM_CONTENT_TYPES = (
     "application/x-www-form-urlencoded",
     "multipart/form-data",
@@ -46,9 +50,11 @@ _global_failed_logins: list[float] = []
 _on_reconfigure: Optional[Callable] = None
 _save_lock = asyncio.Lock()
 _test_lock = asyncio.Lock()
+_resync_lock = asyncio.Lock()
 _last_test_at = 0.0
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_OVERRIDE_IMDB_RE = re.compile(r"^tt\d{4,12}$")
 
 
 def set_on_reconfigure(cb: Callable):
@@ -314,6 +320,320 @@ def _safe_stats() -> dict:
         return {}
 
 
+def _format_bytes(num_bytes: int) -> str:
+    try:
+        n = max(0, int(num_bytes or 0))
+    except (TypeError, ValueError):
+        n = 0
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    if n < 1024 * 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    return f"{n / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _build_manifest_url(request: Optional[Request] = None) -> str:
+    base = str(getattr(Config, "ADDON_URL", "") or "").strip().rstrip("/")
+    if not base and request is not None:
+        scheme = "https" if _is_https(request) else request.url.scheme
+        host = (request.headers.get("host") or request.url.netloc or "").strip()
+        if host:
+            base = f"{scheme}://{host}"
+    if not base:
+        base = f"http://localhost:{getattr(Config, 'PORT', 7860)}"
+    api_key = str(getattr(Config, "API_KEY", "") or "").strip()
+    if api_key:
+        return f"{base}/{quote(api_key, safe='')}/manifest.json"
+    return f"{base}/manifest.json"
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        n = float(val)
+        return n if math.isfinite(n) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _collect_health_snapshot() -> dict:
+    """Aggregate safe non-secret health telemetry with zero Telegram RPCs."""
+    # Telegram status (allowlisted fields only; never leak private chat IDs/secrets/paths).
+    tg_raw = {}
+    try:
+        from tg_client import tg_client_manager
+        get_st = getattr(tg_client_manager, "get_status", None)
+        if callable(get_st):
+            res = get_st()
+            if isinstance(res, dict):
+                tg_raw = res
+    except Exception:
+        tg_raw = {}
+
+    last_sync_at = _safe_float(tg_raw.get("last_sync_at"), 0.0)
+    sync_cd_cfg = max(30, _safe_int(getattr(Config, "TG_SYNC_COOLDOWN", 120), 120))
+    sync_cd_rem = max(0.0, sync_cd_cfg - (time.time() - last_sync_at)) if last_sync_at > 0 else 0.0
+    if "sync_cooldown_remaining_s" in tg_raw:
+        sync_cd_rem = max(0.0, _safe_float(tg_raw.get("sync_cooldown_remaining_s"), sync_cd_rem))
+
+    base_gap = _safe_float(tg_raw.get("base_rpc_gap"), _safe_float(getattr(Config, "TG_MIN_RPC_GAP", 1.0), 1.0))
+    eff_gap = _safe_float(tg_raw.get("effective_rpc_gap"), base_gap)
+    flood_streak = _safe_int(tg_raw.get("flood_streak"), 0)
+    flood_wait_rem = max(0.0, _safe_float(tg_raw.get("flood_wait_remaining_s"), 0.0))
+    trans_rem = max(0.0, _safe_float(tg_raw.get("transient_backoff_remaining_s"), 0.0))
+    flood_active = bool(tg_raw.get("flood_wait_active")) or flood_wait_rem > 0
+
+    raw_bw = tg_raw.get("backoff_warning")
+    raw_bm = tg_raw.get("backoff_message")
+    if isinstance(raw_bw, str) and raw_bw.strip():
+        backoff_warning = True
+        backoff_warning_msg = _CTRL_RE.sub(" ", raw_bw.strip())[:160]
+    else:
+        backoff_warning = bool(raw_bw) or flood_streak >= 2 or eff_gap > base_gap * 1.05
+        if isinstance(raw_bm, str) and raw_bm.strip():
+            backoff_warning_msg = _CTRL_RE.sub(" ", raw_bm.strip())[:160]
+        else:
+            backoff_warning_msg = (
+                f"Adaptive backoff active (effective RPC gap {round(eff_gap, 2)}s vs base {round(base_gap, 2)}s)."
+                if backoff_warning
+                else ""
+            )
+
+    fatal_raw = tg_raw.get("fatal_error")
+    fatal_safe = None
+    if isinstance(fatal_raw, dict) and fatal_raw.get("type"):
+        fatal_safe = {
+            "type": _CTRL_RE.sub("", str(fatal_raw.get("type")))[:64],
+            "since": _safe_float(fatal_raw.get("since"), 0.0),
+        }
+
+    channels_safe = []
+    raw_channels = tg_raw.get("channels")
+    if isinstance(raw_channels, list):
+        for idx, ch in enumerate(raw_channels, start=1):
+            if not isinstance(ch, dict):
+                continue
+            channels_safe.append({
+                "index": max(1, _safe_int(ch.get("index"), idx)),
+                "indexed_count": max(0, _safe_int(ch.get("indexed_count"), 0)),
+                "last_event_at": max(0.0, _safe_float(ch.get("last_event_at"), 0.0)),
+                "last_sync_at": max(0.0, _safe_float(ch.get("last_sync_at"), 0.0)),
+            })
+
+    stats_safe = {}
+    raw_tg_stats = tg_raw.get("stats")
+    if isinstance(raw_tg_stats, dict):
+        for k, v in raw_tg_stats.items():
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool):
+                stats_safe[k] = v
+
+    telegram_info = {
+        "running": bool(tg_raw.get("running", False)),
+        "fatal_error": fatal_safe,
+        "flood_wait_active": flood_active,
+        "flood_wait_remaining_s": round(flood_wait_rem, 1),
+        "transient_backoff_remaining_s": round(trans_rem, 1),
+        "sync_cooldown_remaining_s": round(sync_cd_rem, 1),
+        "last_sync_at": last_sync_at,
+        "active_media_streams": max(0, _safe_int(tg_raw.get("active_media_streams"), 0)),
+        "base_rpc_gap": round(base_gap, 3),
+        "effective_rpc_gap": round(eff_gap, 3),
+        "flood_streak": max(0, flood_streak),
+        "backoff_warning": backoff_warning,
+        "backoff_warning_message": backoff_warning_msg,
+        "channels": channels_safe,
+        "stats": stats_safe,
+    }
+
+    # Cache stats (explicit allowlist — excludes db_path).
+    c_raw = _safe_stats()
+    cache_info = {
+        "cached_entries": max(0, _safe_int(c_raw.get("cached_entries"), 0)),
+        "expired_entries": max(0, _safe_int(c_raw.get("expired_entries"), 0)),
+        "watch_sessions": max(0, _safe_int(c_raw.get("watch_sessions"), 0)),
+        "tracked_shows": max(0, _safe_int(c_raw.get("tracked_shows"), 0)),
+        "indexed_messages": max(0, _safe_int(c_raw.get("indexed_messages"), 0)),
+        "db_size_bytes": max(0, _safe_int(c_raw.get("db_size_bytes"), 0)),
+        "fts_enabled": bool(c_raw.get("fts_enabled", False)),
+        "overrides_count": max(0, _safe_int(c_raw.get("overrides_count"), 0)),
+        "channel_cursors_count": max(0, _safe_int(c_raw.get("channel_cursors_count"), len(channels_safe))),
+    }
+
+    # Metadata stats.
+    m_raw = {}
+    try:
+        import metadata
+        get_m = getattr(metadata, "get_stats", None)
+        if callable(get_m):
+            res = get_m()
+            if isinstance(res, dict):
+                m_raw = res
+    except Exception:
+        m_raw = {}
+
+    cooldown_map = {}
+    if isinstance(m_raw.get("provider_cooldown_s"), dict):
+        for p in ("tmdb", "cinemeta"):
+            if p in m_raw["provider_cooldown_s"]:
+                cooldown_map[p] = round(max(0.0, _safe_float(m_raw["provider_cooldown_s"][p], 0.0)), 1)
+    metadata_info = {
+        "tmdb_configured": bool(m_raw.get("tmdb_configured", bool(getattr(Config, "TMDB_API_KEY", "")))),
+        "provider_cooldown_s": cooldown_map,
+        "l1_cache_entries": max(0, _safe_int(m_raw.get("l1_cache_entries"), 0)),
+        "hits": max(0, _safe_int(m_raw.get("hits"), 0)),
+        "misses": max(0, _safe_int(m_raw.get("misses"), 0)),
+        "negative_hits": max(0, _safe_int(m_raw.get("negative_hits"), 0)),
+        "rate_limited": max(0, _safe_int(m_raw.get("rate_limited"), 0)),
+        "errors": max(0, _safe_int(m_raw.get("errors"), 0)),
+    }
+
+    # HLS stats.
+    h_raw = {}
+    try:
+        import hls
+        get_h = getattr(hls, "get_stats", None)
+        if callable(get_h):
+            res = get_h()
+            if isinstance(res, dict):
+                h_raw = res
+    except Exception:
+        h_raw = {}
+    ffmpeg_ok = bool(h_raw["ffmpeg_available"]) if "ffmpeg_available" in h_raw else (shutil.which("ffmpeg") is not None)
+    hls_info = {
+        "ffmpeg_available": ffmpeg_ok,
+        "active_hls_sessions": max(0, _safe_int(h_raw.get("active_hls_sessions"), 0)),
+        "seg_cache_items": max(0, _safe_int(h_raw.get("seg_cache_items"), 0)),
+        "seg_cache_bytes": max(0, _safe_int(h_raw.get("seg_cache_bytes"), 0)),
+        "temp_disk_bytes": max(0, _safe_int(h_raw.get("temp_disk_bytes"), 0)),
+    }
+
+    # Streaming stats.
+    s_raw = {}
+    try:
+        import streaming
+        get_s = getattr(streaming, "get_stats", None)
+        if callable(get_s):
+            res = get_s()
+            if isinstance(res, dict):
+                s_raw = res
+    except Exception:
+        s_raw = {}
+    streaming_info = {
+        "block_cache_items": max(0, _safe_int(s_raw.get("block_cache_items"), 0)),
+        "block_cache_bytes": max(0, _safe_int(s_raw.get("block_cache_bytes"), 0)),
+    }
+
+    return {
+        "ok": True,
+        "indexed_messages": cache_info["indexed_messages"],
+        "fts_enabled": cache_info["fts_enabled"],
+        "overrides_count": cache_info["overrides_count"],
+        "channel_cursors_count": cache_info["channel_cursors_count"],
+        "ffmpeg_available": ffmpeg_ok,
+        "flood_wait_active": telegram_info["flood_wait_active"],
+        "flood_wait_remaining_s": telegram_info["flood_wait_remaining_s"],
+        "backoff_warning": telegram_info["backoff_warning"],
+        "backoff_warning_message": telegram_info["backoff_warning_message"],
+        "effective_rpc_gap": telegram_info["effective_rpc_gap"],
+        "telegram": telegram_info,
+        "cache": cache_info,
+        "metadata": metadata_info,
+        "hls": hls_info,
+        "streaming": streaming_info,
+    }
+
+
+def _validate_override_payload(body: dict) -> tuple[Optional[dict], list[str]]:
+    errors = []
+    if not isinstance(body, dict):
+        return None, ["Invalid JSON object."]
+
+    raw_key = body.get("match_key")
+    if not isinstance(raw_key, str):
+        errors.append("match_key is required.")
+        match_key = ""
+    else:
+        match_key = _CTRL_RE.sub("", raw_key).strip()
+        if not match_key:
+            errors.append("match_key is required.")
+        elif len(match_key) > 200:
+            errors.append("match_key must be at most 200 characters.")
+
+    raw_title = body.get("title", "")
+    if raw_title is None:
+        title = ""
+    elif not isinstance(raw_title, str):
+        errors.append("title must be a string.")
+        title = ""
+    else:
+        title = _CTRL_RE.sub("", raw_title).strip()
+        if len(title) > 200:
+            errors.append("title must be at most 200 characters.")
+
+    raw_imdb = body.get("imdb_id", "")
+    if raw_imdb is None:
+        imdb_id = ""
+    elif not isinstance(raw_imdb, str):
+        errors.append("imdb_id must be a string.")
+        imdb_id = ""
+    else:
+        imdb_id = raw_imdb.strip()
+        if imdb_id and not _OVERRIDE_IMDB_RE.match(imdb_id):
+            errors.append("imdb_id must match tt followed by 4 to 12 digits.")
+
+    raw_year = body.get("year")
+    year = None
+    if raw_year not in (None, ""):
+        parsed_year = config_store._parse_strict_int(raw_year)
+        if parsed_year is None or parsed_year < 1900 or parsed_year > 2100:
+            errors.append("year must be an integer between 1900 and 2100.")
+        else:
+            year = parsed_year
+
+    raw_mtype = body.get("media_type", "")
+    if raw_mtype is None:
+        media_type = ""
+    elif not isinstance(raw_mtype, str):
+        errors.append("media_type must be '', 'movie', or 'series'.")
+        media_type = ""
+    else:
+        media_type = raw_mtype.strip().lower()
+        if media_type not in ("", "movie", "series"):
+            errors.append("media_type must be '', 'movie', or 'series'.")
+
+    raw_notes = body.get("notes", "")
+    if raw_notes is None:
+        notes = ""
+    elif not isinstance(raw_notes, str):
+        errors.append("notes must be a string.")
+        notes = ""
+    else:
+        notes = _CTRL_RE.sub(" ", raw_notes).strip()
+        if len(notes) > 200:
+            errors.append("notes must be at most 200 characters.")
+
+    if errors:
+        return None, errors
+    return {
+        "match_key": match_key,
+        "title": title,
+        "imdb_id": imdb_id,
+        "year": year,
+        "media_type": media_type,
+        "notes": notes,
+    }, []
+
+
 LANGUAGES = [
     ("en-US", "English (US)"), ("en-GB", "English (UK)"), ("hi-IN", "Hindi"), ("es-ES", "Spanish"),
     ("fr-FR", "French"), ("de-DE", "German"), ("it-IT", "Italian"), ("pt-BR", "Portuguese (Brazil)"),
@@ -322,6 +642,13 @@ LANGUAGES = [
     ("ta-IN", "Tamil"), ("te-IN", "Telugu"), ("ml-IN", "Malayalam"), ("kn-IN", "Kannada"),
     ("bn-IN", "Bengali"), ("mr-IN", "Marathi"), ("pa-IN", "Punjabi"), ("gu-IN", "Gujarati"),
 ]
+
+_TUNING_DEFAULTS = {
+    "FAST_SEARCH_BUDGET_S": "1.5",
+    "ENABLE_CHANNEL_CATALOGS": "true",
+    "ALBUM_DEBOUNCE_S": "0.75",
+    "ENABLE_GAP_SYNC": "true",
+}
 
 
 async def _current_values() -> dict:
@@ -335,6 +662,8 @@ async def _current_values() -> dict:
             val = saved[key]
         else:
             env_val = getattr(Config, key, None) if hasattr(Config, key) else os.getenv(key, "")
+            if env_val in (None, "") and key in _TUNING_DEFAULTS:
+                env_val = _TUNING_DEFAULTS[key]
             val = "" if env_val is None else env_val
         if isinstance(val, bool):
             val = "true" if val else "false"
@@ -438,14 +767,46 @@ def _render_wizard(
     rate_enabled: bool,
     watch_logs: bool,
     trust_proxy: bool,
+    enable_channel_catalogs: bool = True,
+    enable_gap_sync: bool = True,
+    health: Optional[dict] = None,
+    manifest_url: str = "",
 ) -> str:
     lang_options = "".join(
         f'<option value="{markupsafe.escape(code)}" {"selected" if values.get("TMDB_LANGUAGE", "en-US") == code else ""}>{markupsafe.escape(name)}</option>'
         for code, name in LANGUAGES
     )
-    cached_entries = int(stats.get("cached_entries", 0) or 0)
-    watch_sessions = int(stats.get("watch_sessions", 0) or 0)
-    tracked_shows = int(stats.get("tracked_shows", 0) or 0)
+    h = health if isinstance(health, dict) else _collect_health_snapshot()
+    c_info = h.get("cache", {}) if isinstance(h.get("cache"), dict) else {}
+    t_info = h.get("telegram", {}) if isinstance(h.get("telegram"), dict) else {}
+    hl_info = h.get("hls", {}) if isinstance(h.get("hls"), dict) else {}
+    st_info = h.get("streaming", {}) if isinstance(h.get("streaming"), dict) else {}
+
+    cached_entries = int(stats.get("cached_entries", c_info.get("cached_entries", 0)) or 0)
+    watch_sessions = int(stats.get("watch_sessions", c_info.get("watch_sessions", 0)) or 0)
+    tracked_shows = int(stats.get("tracked_shows", c_info.get("tracked_shows", 0)) or 0)
+    indexed_msgs = int(c_info.get("indexed_messages", 0) or 0)
+    fts_label = "Yes" if c_info.get("fts_enabled") else "No"
+    overrides_count = int(c_info.get("overrides_count", 0) or 0)
+    cursor_count = int(c_info.get("channel_cursors_count", 0) or 0)
+    active_hls = int(hl_info.get("active_hls_sessions", 0) or 0)
+    ffmpeg_label = "Ready" if hl_info.get("ffmpeg_available") else "Missing"
+    cache_bytes = int(c_info.get("db_size_bytes", 0) or 0) + int(st_info.get("block_cache_bytes", 0) or 0)
+    temp_bytes = int(hl_info.get("temp_disk_bytes", 0) or 0) + int(hl_info.get("seg_cache_bytes", 0) or 0)
+    flood_active = bool(t_info.get("flood_wait_active"))
+    flood_rem = _safe_float(t_info.get("flood_wait_remaining_s"), 0.0)
+    backoff_warn = bool(t_info.get("backoff_warning"))
+    backoff_msg = str(t_info.get("backoff_warning_message") or "")
+    eff_gap = _safe_float(t_info.get("effective_rpc_gap"), 1.0)
+    warn_banner_style = "" if (flood_active or backoff_warn) else "display:none;"
+    warn_banner_text = ""
+    if flood_active:
+        warn_banner_text = f"FloodWait active — cooling down for {flood_rem:.0f}s."
+    elif backoff_warn:
+        warn_banner_text = backoff_msg or f"Adaptive backoff active (effective RPC gap {eff_gap:.2f}s)."
+
+    esc_manifest = markupsafe.escape(manifest_url)
+    manifest_display = "" if manifest_url else "display:none;"
 
     html = f"""
     <div class="wizard-header">
@@ -459,6 +820,34 @@ def _render_wizard(
     </div>
 
     <div id="alerts"></div>
+
+    <div id="manifestBox" class="manifest-card" style="{manifest_display}">
+        <div class="manifest-title">Addon Manifest URL</div>
+        <div class="copy-row">
+            <input id="savedManifestUrl" type="text" readonly value="{esc_manifest}">
+            <button type="button" class="btn secondary" id="btnCopyManifest">Copy URL</button>
+        </div>
+        <div class="hint">Paste this URL into Stremio &rarr; Add-ons to install your addon. Keep API-keyed URLs private.</div>
+    </div>
+
+    <div class="health-card" id="healthCard">
+        <div class="health-head">
+            <div class="health-title">Live Index, Cooldown &amp; Health</div>
+            <button type="button" class="btn secondary btn-sm" id="btnRefreshHealth">Refresh</button>
+        </div>
+        <div id="healthWarning" class="alert warn" style="{warn_banner_style}">{markupsafe.escape(warn_banner_text)}</div>
+        <div class="health-grid">
+            <div class="h-item"><span class="h-label">Indexed messages</span><span class="h-val" id="hIndexed">{indexed_msgs}</span></div>
+            <div class="h-item"><span class="h-label">FTS5 search</span><span class="h-val" id="hFts">{fts_label}</span></div>
+            <div class="h-item"><span class="h-label">Channel cursors</span><span class="h-val" id="hCursors">{cursor_count}</span></div>
+            <div class="h-item"><span class="h-label">Manual overrides</span><span class="h-val" id="hOverrides">{overrides_count}</span></div>
+            <div class="h-item"><span class="h-label">Effective RPC gap</span><span class="h-val" id="hRpcGap">{eff_gap:.2f}s</span></div>
+            <div class="h-item"><span class="h-label">Active HLS sessions</span><span class="h-val" id="hHlsSessions">{active_hls}</span></div>
+            <div class="h-item"><span class="h-label">Cache / Temp bytes</span><span class="h-val" id="hBytes">{markupsafe.escape(_format_bytes(cache_bytes))} / {markupsafe.escape(_format_bytes(temp_bytes))}</span></div>
+            <div class="h-item"><span class="h-label">ffmpeg</span><span class="h-val" id="hFfmpeg">{ffmpeg_label}</span></div>
+        </div>
+        <div id="hChannels" class="h-channels"></div>
+    </div>
 
     <details class="sec" open>
         <summary>1. Telegram credentials <span class="tag">required</span></summary>
@@ -552,14 +941,91 @@ def _render_wizard(
             {_field("NEGATIVE_CACHE_TTL", "Negative cache TTL (seconds)", values, "300", input_type="number", min_val="15", max_val="86400",
                     hint="How long missing/404 lookups stay cached before retrying (15–86400)")}
         </div>
+        <div class="grid">
+            {_field("FAST_SEARCH_BUDGET_S", "Fast search metadata budget (seconds)", values, "1.5", input_type="number", min_val="0.2", max_val="15.0", step="0.1",
+                    hint="Time cap for cold TMDB/Cinemeta lookups during catalog search (0.2–15.0)")}
+            {_field("ALBUM_DEBOUNCE_S", "Album indexing debounce (seconds)", values, "0.75", input_type="number", min_val="0.0", max_val="5.0", step="0.05",
+                    hint="Coalesce media_group_id burst writes before updating search index (0.0–5.0)")}
+        </div>
+        <label class="toggle">
+            <input type="checkbox" id="f_ENABLE_CHANNEL_CATALOGS" data-key="ENABLE_CHANNEL_CATALOGS" {"checked" if enable_channel_catalogs else ""}>
+            <span>Expose channel-scoped catalog rows when multiple channels are configured (no private IDs exposed)</span>
+        </label>
+        <label class="toggle">
+            <input type="checkbox" id="f_ENABLE_GAP_SYNC" data-key="ENABLE_GAP_SYNC" {"checked" if enable_gap_sync else ""}>
+            <span>Run one-shot cooldown-gated gap catch-up sync when message ID gaps are detected</span>
+        </label>
         <label class="toggle">
             <input type="checkbox" id="f_TRUST_PROXY_HEADERS" data-key="TRUST_PROXY_HEADERS" {"checked" if trust_proxy else ""}>
             <span>Trust reverse-proxy headers (X-Forwarded-For / X-Forwarded-Proto) — enable only behind Traefik, Nginx, Render or Heroku</span>
         </label>
     </details>
 
+    <details class="sec">
+        <summary>7. Manual title &amp; IMDb overrides</summary>
+        <p class="hint" style="margin-top:10px;">Map ambiguous personal filenames or caption keywords to a clean title, year, or IMDb ID (applied locally with zero Telegram RPCs).</p>
+        <div class="grid">
+            <div class="field">
+                <label for="ov_key">Match key (required)</label>
+                <input id="ov_key" type="text" maxlength="200" placeholder="e.g. demo clip 2025">
+            </div>
+            <div class="field">
+                <label for="ov_title">Display title</label>
+                <input id="ov_title" type="text" maxlength="200" placeholder="e.g. Sample Archive Video">
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="ov_imdb">IMDb ID (optional)</label>
+                <input id="ov_imdb" type="text" maxlength="16" placeholder="tt1234567">
+            </div>
+            <div class="field">
+                <label for="ov_year">Year (optional)</label>
+                <input id="ov_year" type="number" min="1900" max="2100" placeholder="2025">
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="ov_type">Media type (optional)</label>
+                <select id="ov_type">
+                    <option value="">Auto</option>
+                    <option value="movie">Movie</option>
+                    <option value="series">Series</option>
+                </select>
+            </div>
+            <div class="field">
+                <label for="ov_notes">Notes (optional)</label>
+                <input id="ov_notes" type="text" maxlength="200" placeholder="Short note">
+            </div>
+        </div>
+        <div class="actions" style="margin-top:12px;">
+            <button type="button" class="btn secondary" id="btnAddOverride">Save override</button>
+            <button type="button" class="btn secondary" id="btnReloadOverrides">Reload list</button>
+        </div>
+        <div id="overridesList" class="overrides-list"></div>
+    </details>
+
+    <details class="sec">
+        <summary>8. Export &amp; import tuning settings (secret-free)</summary>
+        <p class="hint" style="margin-top:10px;">Exports only non-secret tuning options. Credentials, tokens, passwords, channel IDs, and hostnames are never included and are ignored on import.</p>
+        <div class="actions" style="margin-top:12px;">
+            <button type="button" class="btn secondary" id="btnExportSettings">Export tuning JSON</button>
+            <label class="btn secondary file-btn" for="importFileInput">Choose JSON file</label>
+            <input type="file" id="importFileInput" accept="application/json,.json" style="display:none;">
+        </div>
+        <div class="field" style="margin-top:8px;">
+            <label for="importJsonText">Or paste tuning JSON</label>
+            <textarea id="importJsonText" rows="4" placeholder='{{"CACHE_TTL": 1800, "FAST_SEARCH_BUDGET_S": 1.5}}'></textarea>
+        </div>
+        <div class="actions" style="margin-top:10px;">
+            <button type="button" class="btn secondary" id="btnImportSettings">Validate &amp; import JSON</button>
+        </div>
+    </details>
+
     <div class="actions">
         <button type="button" class="btn primary" id="btnSave">Save &amp; apply</button>
+        <button type="button" class="btn secondary" id="btnResync">Resync channels</button>
+        <button type="button" class="btn secondary" id="btnClearSearchCache">Clear search cache</button>
         <button type="button" class="btn danger" id="btnClearCache">Clear persistent cache</button>
         <button type="button" class="btn secondary" id="btnLogout">Lock wizard</button>
     </div>
@@ -590,6 +1056,12 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         if (tok) h['x-wizard-token'] = tok;
         return h;
     }
+    function authOnlyHeaders() {
+        const h = {};
+        const tok = getTok();
+        if (tok) h['x-wizard-token'] = tok;
+        return h;
+    }
     function alertBox(msg, ok) {
         const box = document.getElementById('alerts');
         if (!box) { alert(msg); return; }
@@ -599,6 +1071,194 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         div.textContent = msg;
         box.appendChild(div);
         setTimeout(() => { if (box.contains(div)) box.innerHTML = ''; }, 6000);
+    }
+    function fmtBytes(n) {
+        const b = Math.max(0, Number(n) || 0);
+        if (b < 1024) return b + ' B';
+        if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+        if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+        return (b / 1073741824).toFixed(2) + ' GB';
+    }
+    function fmtTs(ts) {
+        const n = Number(ts) || 0;
+        if (n <= 0) return 'never';
+        try { return new Date(n * 1000).toLocaleString(); } catch (e) { return 'ok'; }
+    }
+    function showManifestUrl(url) {
+        if (!url) return;
+        const box = document.getElementById('manifestBox');
+        const input = document.getElementById('savedManifestUrl');
+        if (input) input.value = url;
+        if (box) box.style.display = '';
+    }
+    function copyTextWithFallback(text, onDone) {
+        const fallback = () => {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                onDone(ok);
+            } catch (e) {
+                onDone(false);
+            }
+        };
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(text).then(() => onDone(true)).catch(fallback);
+        } else {
+            fallback();
+        }
+    }
+    function renderHealth(data) {
+        if (!data || !data.ok) return;
+        const c = data.cache || {};
+        const t = data.telegram || {};
+        const h = data.hls || {};
+        const s = data.streaming || {};
+        const setText = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = String(val); };
+        setText('statCache', c.cached_entries || 0);
+        setText('statSessions', c.watch_sessions || 0);
+        setText('statShows', c.tracked_shows || 0);
+        setText('hIndexed', c.indexed_messages || 0);
+        setText('hFts', c.fts_enabled ? 'Yes' : 'No');
+        setText('hCursors', c.channel_cursors_count || 0);
+        setText('hOverrides', c.overrides_count || 0);
+        setText('hRpcGap', (Number(t.effective_rpc_gap) || 1.0).toFixed(2) + 's');
+        setText('hHlsSessions', h.active_hls_sessions || 0);
+        setText('hBytes', fmtBytes((c.db_size_bytes || 0) + (s.block_cache_bytes || 0)) + ' / ' + fmtBytes((h.temp_disk_bytes || 0) + (h.seg_cache_bytes || 0)));
+        setText('hFfmpeg', h.ffmpeg_available ? 'Ready' : 'Missing');
+
+        const warn = document.getElementById('healthWarning');
+        if (warn) {
+            if (t.flood_wait_active) {
+                warn.textContent = 'FloodWait active — cooling down for ' + Math.round(Number(t.flood_wait_remaining_s) || 0) + 's.';
+                warn.style.display = '';
+            } else if (t.backoff_warning) {
+                warn.textContent = t.backoff_warning_message || ('Adaptive backoff active (effective RPC gap ' + (Number(t.effective_rpc_gap) || 0).toFixed(2) + 's).');
+                warn.style.display = '';
+            } else {
+                warn.textContent = '';
+                warn.style.display = 'none';
+            }
+        }
+
+        const chWrap = document.getElementById('hChannels');
+        if (chWrap) {
+            chWrap.innerHTML = '';
+            const channels = Array.isArray(t.channels) ? t.channels : [];
+            if (channels.length > 0) {
+                const tbl = document.createElement('table');
+                tbl.className = 'mini-table';
+                const thead = document.createElement('thead');
+                const hr = document.createElement('tr');
+                ['Channel', 'Indexed', 'Last Event', 'Last Sync'].forEach(lbl => {
+                    const th = document.createElement('th');
+                    th.textContent = lbl;
+                    hr.appendChild(th);
+                });
+                thead.appendChild(hr);
+                tbl.appendChild(thead);
+                const tbody = document.createElement('tbody');
+                channels.forEach(ch => {
+                    const tr = document.createElement('tr');
+                    const vals = [
+                        'Channel ' + (ch.index || '?'),
+                        String(ch.indexed_count || 0),
+                        fmtTs(ch.last_event_at),
+                        fmtTs(ch.last_sync_at),
+                    ];
+                    vals.forEach(v => {
+                        const td = document.createElement('td');
+                        td.textContent = v;
+                        tr.appendChild(td);
+                    });
+                    tbody.appendChild(tr);
+                });
+                tbl.appendChild(tbody);
+                chWrap.appendChild(tbl);
+            }
+        }
+    }
+    async function refreshHealth() {
+        try {
+            const res = await fetch('/configure/health', {headers: authOnlyHeaders(), cache: 'no-store'});
+            if (!res.ok) return;
+            const j = await res.json().catch(() => null);
+            if (j) renderHealth(j);
+        } catch (e) {}
+    }
+    function renderOverrides(list) {
+        const container = document.getElementById('overridesList');
+        if (!container) return;
+        container.innerHTML = '';
+        if (!Array.isArray(list) || list.length === 0) {
+            const p = document.createElement('p');
+            p.className = 'hint';
+            p.textContent = 'No manual overrides configured yet.';
+            container.appendChild(p);
+            return;
+        }
+        const tbl = document.createElement('table');
+        tbl.className = 'mini-table';
+        const thead = document.createElement('thead');
+        const hr = document.createElement('tr');
+        ['Match Key', 'Title', 'IMDb', 'Year', 'Type', 'Action'].forEach(lbl => {
+            const th = document.createElement('th');
+            th.textContent = lbl;
+            hr.appendChild(th);
+        });
+        thead.appendChild(hr);
+        tbl.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        list.forEach(ov => {
+            const tr = document.createElement('tr');
+            const key = String(ov.match_key || '');
+            const cols = [
+                key,
+                String(ov.title || ''),
+                String(ov.imdb_id || ''),
+                ov.year ? String(ov.year) : '',
+                String(ov.media_type || ''),
+            ];
+            cols.forEach(v => {
+                const td = document.createElement('td');
+                td.textContent = v;
+                tr.appendChild(td);
+            });
+            const act = document.createElement('td');
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'btn danger btn-sm';
+            delBtn.textContent = 'Delete';
+            delBtn.addEventListener('click', async () => {
+                if (!confirm('Delete override "' + key + '"?')) return;
+                const res = await fetch('/configure/overrides/' + encodeURIComponent(key), {
+                    method: 'DELETE',
+                    headers: authOnlyHeaders(),
+                });
+                const j = await res.json().catch(() => ({}));
+                alertBox(res.ok ? 'Override deleted.' : ('Delete failed: ' + (j.detail || 'unknown')), res.ok);
+                if (res.ok) { loadOverrides(); refreshHealth(); }
+            });
+            act.appendChild(delBtn);
+            tr.appendChild(act);
+            tbody.appendChild(tr);
+        });
+        tbl.appendChild(tbody);
+        container.appendChild(tbl);
+    }
+    async function loadOverrides() {
+        try {
+            const res = await fetch('/configure/overrides', {headers: authOnlyHeaders(), cache: 'no-store'});
+            if (!res.ok) return;
+            const j = await res.json().catch(() => ({}));
+            renderOverrides(j.overrides || []);
+        } catch (e) {}
     }
     function collect() {
         const data = {};
@@ -634,6 +1294,19 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         return true;
     }
     function bindWizardHandlers() {
+        document.getElementById('btnRefreshHealth')?.addEventListener('click', () => refreshHealth());
+        document.getElementById('btnCopyManifest')?.addEventListener('click', () => {
+            const input = document.getElementById('savedManifestUrl');
+            const btn = document.getElementById('btnCopyManifest');
+            if (!input || !input.value) return;
+            copyTextWithFallback(input.value, (ok) => {
+                if (btn) {
+                    const prev = btn.textContent;
+                    btn.textContent = ok ? 'Copied!' : 'Copy failed';
+                    setTimeout(() => { btn.textContent = prev; }, 2000);
+                }
+            });
+        });
         document.getElementById('btnSave')?.addEventListener('click', async () => {
             const btn = document.getElementById('btnSave');
             btn.disabled = true; btn.textContent = 'Validating & applying...';
@@ -642,11 +1315,9 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 const j = await res.json().catch(() => ({}));
                 if (res.ok && j.ok) {
                     if (j.token) setTok(j.token);
+                    if (j.manifest_url) showManifestUrl(j.manifest_url);
                     alertBox('Saved & applied! ' + (j.note || ''), true);
-                    setTimeout(async () => {
-                        const ok = await loadWizardWithToken(getTok());
-                        if (!ok) window.location.replace('/configure');
-                    }, 1500);
+                    refreshHealth();
                 } else {
                     alertBox('Error: ' + (j.errors ? j.errors.join(' | ') : (j.detail || 'unknown')), false);
                 }
@@ -665,24 +1336,107 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             } catch (err) { if (el) el.textContent = ' ✗ ' + err; }
             if (btn) btn.disabled = false;
         });
+        document.getElementById('btnResync')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnResync');
+            if (btn) { btn.disabled = true; btn.textContent = 'Syncing...'; }
+            try {
+                const res = await fetch('/configure/resync', {method:'POST', headers: authHeaders(), body: '{}'});
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.ok) {
+                    alertBox(j.note || 'Channel resync complete.', true);
+                } else {
+                    alertBox(j.detail || ('Resync returned HTTP ' + res.status), false);
+                }
+                refreshHealth();
+            } catch (err) { alertBox('Resync failed: ' + err, false); }
+            if (btn) { btn.disabled = false; btn.textContent = 'Resync channels'; }
+        });
+        document.getElementById('btnClearSearchCache')?.addEventListener('click', async () => {
+            const res = await fetch('/configure/clear-search-cache', {method:'POST', headers: authHeaders(), body: '{}'});
+            const j = await res.json().catch(() => ({}));
+            alertBox(res.ok ? 'Search caches cleared (history, overrides, and index preserved).' : (j.detail || 'Failed to clear search cache.'), res.ok);
+            if (res.ok) refreshHealth();
+        });
         document.getElementById('btnClearCache')?.addEventListener('click', async () => {
-            if (!confirm('Delete all cached search results and watch history?')) return;
-            const res = await fetch('/configure/clear-cache', {method:'POST', headers: authHeaders()});
-            alertBox(res.ok ? 'Cache cleared.' : 'Failed to clear cache.', res.ok);
-            if (res.ok) {
-                setTimeout(async () => {
-                    const ok = await loadWizardWithToken(getTok());
-                    if (!ok) window.location.replace('/configure');
-                }, 1000);
+            if (!confirm('Delete all cached search results, watch history, and indexed messages?')) return;
+            const res = await fetch('/configure/clear-cache', {method:'POST', headers: authHeaders(), body: '{}'});
+            alertBox(res.ok ? 'Persistent cache cleared.' : 'Failed to clear cache.', res.ok);
+            if (res.ok) refreshHealth();
+        });
+        document.getElementById('btnAddOverride')?.addEventListener('click', async () => {
+            const payload = {
+                match_key: (document.getElementById('ov_key')?.value || '').trim(),
+                title: (document.getElementById('ov_title')?.value || '').trim(),
+                imdb_id: (document.getElementById('ov_imdb')?.value || '').trim(),
+                year: (document.getElementById('ov_year')?.value || '').trim(),
+                media_type: (document.getElementById('ov_type')?.value || '').trim(),
+                notes: (document.getElementById('ov_notes')?.value || '').trim(),
+            };
+            const res = await fetch('/configure/overrides', {method:'POST', headers: authHeaders(), body: JSON.stringify(payload)});
+            const j = await res.json().catch(() => ({}));
+            if (res.ok && j.ok) {
+                alertBox('Override saved.', true);
+                ['ov_key', 'ov_title', 'ov_imdb', 'ov_year', 'ov_notes'].forEach(id => {
+                    const el = document.getElementById(id); if (el) el.value = '';
+                });
+                const sel = document.getElementById('ov_type'); if (sel) sel.value = '';
+                loadOverrides();
+                refreshHealth();
+            } else {
+                alertBox('Error: ' + (j.errors ? j.errors.join(' | ') : (j.detail || 'Failed to save override')), false);
+            }
+        });
+        document.getElementById('btnReloadOverrides')?.addEventListener('click', () => loadOverrides());
+        document.getElementById('btnExportSettings')?.addEventListener('click', async () => {
+            try {
+                const res = await fetch('/configure/export', {headers: authOnlyHeaders(), cache: 'no-store'});
+                if (!res.ok) { alertBox('Failed to export settings.', false); return; }
+                const txt = await res.text();
+                const blob = new Blob([txt], {type: 'application/json'});
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = 'addon-tuning-settings.json';
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
+                alertBox('Exported secret-free tuning JSON.', true);
+            } catch (err) { alertBox('Export failed: ' + err, false); }
+        });
+        document.getElementById('importFileInput')?.addEventListener('change', async (e) => {
+            const file = e.target?.files?.[0];
+            if (!file) return;
+            try {
+                const text = await file.text();
+                const ta = document.getElementById('importJsonText');
+                if (ta) ta.value = text;
+            } catch (err) { alertBox('Could not read file: ' + err, false); }
+            e.target.value = '';
+        });
+        document.getElementById('btnImportSettings')?.addEventListener('click', async () => {
+            const raw = (document.getElementById('importJsonText')?.value || '').trim();
+            if (!raw) { alertBox('Paste or choose a tuning JSON file first.', false); return; }
+            let parsed;
+            try { parsed = JSON.parse(raw); } catch (err) { alertBox('Invalid JSON: ' + err.message, false); return; }
+            const res = await fetch('/configure/import', {method:'POST', headers: authHeaders(), body: JSON.stringify(parsed)});
+            const j = await res.json().catch(() => ({}));
+            if (res.ok && j.ok) {
+                alertBox('Imported ' + (j.count || 0) + ' tuning setting(s).', true);
+                const ok = await loadWizardWithToken(getTok());
+                if (!ok) refreshHealth();
+            } else {
+                const msg = j.errors ? Object.values(j.errors).join(' | ') : (j.detail || 'Import failed');
+                alertBox('Import error: ' + msg, false);
             }
         });
         document.getElementById('btnLogout')?.addEventListener('click', async () => {
             try {
-                await fetch('/configure/logout', {method:'POST', headers: authHeaders()});
+                await fetch('/configure/logout', {method:'POST', headers: authHeaders(), body: '{}'});
             } catch(e) {}
             setTok('');
             window.location.replace('/configure');
         });
+        refreshHealth();
+        loadOverrides();
     }
     function bindAuthHandlers() {
         document.getElementById('loginForm')?.addEventListener('submit', async (e) => {
@@ -771,9 +1525,9 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
 }}
 * {{ box-sizing:border-box; margin:0; padding:0; }}
 body {{ font-family:'Inter',-apple-system,sans-serif; background:var(--bg); color:var(--text); min-height:100vh; display:flex; justify-content:center; padding:40px 16px; }}
-.wrap {{ width:100%; max-width:860px; }}
+.wrap {{ width:100%; max-width:880px; }}
 h1 {{ font-family:'Plus Jakarta Sans',sans-serif; font-size:1.7rem; letter-spacing:-0.02em; }}
-.login-box, .sec {{ background:var(--card); border:1px solid var(--border); border-radius:12px; }}
+.login-box, .sec, .health-card, .manifest-card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; }}
 .login-box {{ padding:32px; max-width:460px; margin:10vh auto 0; }}
 .login-box h2 {{ font-family:'Plus Jakarta Sans',sans-serif; margin-bottom:6px; }}
 .login-box .sub {{ color:var(--text2); font-size:.86rem; line-height:1.5; margin-bottom:16px; }}
@@ -783,22 +1537,38 @@ h1 {{ font-family:'Plus Jakarta Sans',sans-serif; font-size:1.7rem; letter-spaci
 .stat {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 16px; display:flex; align-items:baseline; gap:8px; }}
 .stat-num {{ font-family:'Plus Jakarta Sans',sans-serif; font-weight:700; font-size:1.15rem; color:var(--accent); }}
 .stat-label {{ font-size:.76rem; color:var(--text2); }}
+.health-card, .manifest-card {{ padding:18px 22px; margin-bottom:16px; }}
+.health-head {{ display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; gap:10px; }}
+.health-title, .manifest-title {{ font-family:'Plus Jakarta Sans',sans-serif; font-weight:600; font-size:.96rem; }}
+.health-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; }}
+.h-item {{ background:#09090b; border:1px solid var(--border); border-radius:8px; padding:10px 12px; display:flex; flex-direction:column; gap:3px; }}
+.h-label {{ font-size:.7rem; text-transform:uppercase; letter-spacing:.04em; color:var(--text2); }}
+.h-val {{ font-size:.92rem; font-weight:600; color:var(--text); }}
+.h-channels, .overrides-list {{ margin-top:12px; overflow-x:auto; }}
+.mini-table {{ width:100%; border-collapse:collapse; font-size:.82rem; }}
+.mini-table th, .mini-table td {{ text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }}
+.mini-table th {{ color:var(--text2); font-size:.72rem; text-transform:uppercase; letter-spacing:.04em; }}
+.copy-row {{ display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }}
+.copy-row input {{ flex:1; min-width:220px; background:#09090b; border:1px solid var(--border); color:var(--text); padding:10px 12px; border-radius:8px; font-family:monospace; font-size:.84rem; }}
 .sec {{ padding:20px 24px; margin-bottom:16px; }}
 .sec summary {{ font-family:'Plus Jakarta Sans',sans-serif; font-weight:600; cursor:pointer; user-select:none; outline:none; }}
 .sec summary .tag {{ font-size:.66rem; background:rgba(239,68,68,.15); color:var(--red); border:1px solid rgba(239,68,68,.4); padding:2px 8px; border-radius:99px; margin-left:8px; vertical-align:middle; }}
 .grid {{ display:grid; grid-template-columns:1fr; gap:14px; margin:18px 0 6px; }}
 @media(min-width:640px) {{ .grid {{ grid-template-columns:1fr 1fr; }} }}
 .field label, .login-box label {{ display:block; font-size:.78rem; font-weight:600; color:var(--text2); margin-bottom:6px; text-transform:uppercase; letter-spacing:.04em; }}
-.field input, .login-box input, .field select {{
+.field input, .login-box input, .field select, .field textarea {{
   width:100%; background:#09090b; border:1px solid var(--border); color:var(--text);
   padding:11px 14px; border-radius:8px; font-size:.88rem; font-family:'Inter',sans-serif; outline:none; transition:border-color .2s;
 }}
-.field input:focus, .field select:focus, .login-box input:focus {{ border-color:var(--primary); }}
+.field textarea {{ font-family:monospace; font-size:.82rem; resize:vertical; }}
+.field input:focus, .field select:focus, .field textarea:focus, .login-box input:focus {{ border-color:var(--primary); }}
 .hint {{ font-size:.72rem; color:var(--text2); margin-top:5px; line-height:1.45; }}
 .toggle {{ display:flex; align-items:center; gap:10px; margin-top:14px; font-size:.86rem; color:var(--text); cursor:pointer; }}
 .toggle input {{ width:16px; height:16px; accent-color:var(--primary); }}
 .actions {{ display:flex; gap:10px; flex-wrap:wrap; margin:8px 0 18px; }}
-.btn {{ padding:12px 22px; border-radius:8px; border:1px solid transparent; font-size:.9rem; font-weight:600; cursor:pointer; font-family:'Inter',sans-serif; transition:all .2s; }}
+.btn {{ padding:12px 22px; border-radius:8px; border:1px solid transparent; font-size:.9rem; font-weight:600; cursor:pointer; font-family:'Inter',sans-serif; transition:all .2s; display:inline-flex; align-items:center; justify-content:center; }}
+.btn-sm {{ padding:6px 12px; font-size:.78rem; }}
+.file-btn {{ cursor:pointer; }}
 .btn.primary {{ background:var(--primary); color:#fff; }} .btn.primary:hover {{ background:var(--primary-h); }}
 .btn.secondary {{ background:#27272a; color:var(--text); border-color:#3f3f46; }} .btn.secondary:hover {{ background:#3f3f46; }}
 .btn.danger {{ background:transparent; color:var(--red); border-color:rgba(239,68,68,.5); }} .btn.danger:hover {{ background:rgba(239,68,68,.1); }}
@@ -806,6 +1576,7 @@ h1 {{ font-family:'Plus Jakarta Sans',sans-serif; font-size:1.7rem; letter-spaci
 .alert.error {{ background:rgba(239,68,68,.12); border:1px solid rgba(239,68,68,.4); color:#fca5a5; }}
 .alert.success {{ background:rgba(34,197,94,.12); border:1px solid rgba(34,197,94,.4); color:#86efac; }}
 .alert.info {{ background:rgba(96,165,250,.1); border:1px solid rgba(96,165,250,.4); color:#93c5fd; }}
+.alert.warn {{ background:rgba(245,158,11,.12); border:1px solid rgba(245,158,11,.45); color:#fcd34d; }}
 .test-result {{ font-size:.82rem; margin-left:10px; }}
 .foot-note {{ color:var(--text2); font-size:.78rem; line-height:1.6; }}
 .foot-note code {{ background:#27272a; padding:2px 6px; border-radius:4px; }}
@@ -826,38 +1597,37 @@ def _check_wizard_enabled():
         raise HTTPException(status_code=404, detail="Not Found")
 
 
+def _render_wizard_for_request(values: dict, request: Request) -> str:
+    has_creds = bool(
+        (values.get("API_ID") and values.get("API_HASH"))
+        and (values.get("BOT_TOKEN") or values.get("USER_SESSION_STRING"))
+        and values.get("TELEGRAM_CHANNEL_ID")
+    )
+    return _render_wizard(
+        values,
+        _safe_stats(),
+        rate_enabled=bool(getattr(Config, "RATE_LIMIT_ENABLED", False)),
+        watch_logs=bool(getattr(Config, "WATCH_LOG_EVENTS", True)),
+        trust_proxy=bool(getattr(Config, "TRUST_PROXY_HEADERS", False)),
+        enable_channel_catalogs=bool(getattr(Config, "ENABLE_CHANNEL_CATALOGS", True)),
+        enable_gap_sync=bool(getattr(Config, "ENABLE_GAP_SYNC", True)),
+        health=_collect_health_snapshot(),
+        manifest_url=_build_manifest_url(request) if has_creds else "",
+    )
+
+
 @router.get("/configure", response_class=HTMLResponse)
 async def configure_page(request: Request):
     _check_wizard_enabled()
     if config_store.is_first_run():
         if _authorized(request):
             values = await _current_values()
-            return _apply_security_headers(
-                HTMLResponse(
-                    _render_wizard(
-                        values,
-                        _safe_stats(),
-                        rate_enabled=bool(getattr(Config, "RATE_LIMIT_ENABLED", False)),
-                        watch_logs=bool(getattr(Config, "WATCH_LOG_EVENTS", True)),
-                        trust_proxy=bool(getattr(Config, "TRUST_PROXY_HEADERS", False)),
-                    )
-                )
-            )
+            return _apply_security_headers(HTMLResponse(_render_wizard_for_request(values, request)))
         return _apply_security_headers(HTMLResponse(_render_password_page(first_run=True)))
     if not _authorized(request):
         return _apply_security_headers(HTMLResponse(_render_password_page()))
     values = await _current_values()
-    return _apply_security_headers(
-        HTMLResponse(
-            _render_wizard(
-                values,
-                _safe_stats(),
-                rate_enabled=bool(getattr(Config, "RATE_LIMIT_ENABLED", False)),
-                watch_logs=bool(getattr(Config, "WATCH_LOG_EVENTS", True)),
-                trust_proxy=bool(getattr(Config, "TRUST_PROXY_HEADERS", False)),
-            )
-        )
-    )
+    return _apply_security_headers(HTMLResponse(_render_wizard_for_request(values, request)))
 
 
 @router.post("/configure/login")
@@ -1030,7 +1800,7 @@ async def configure_save(request: Request):
             note += f" Warning: client restart failed ({safe_err}) - check your credentials."
             logger.error(f"Client reconfigure failed after wizard save: {safe_err}")
 
-        payload = {"ok": True, "note": note}
+        payload = {"ok": True, "note": note, "manifest_url": _build_manifest_url(request)}
         resp = JSONResponse(payload)
         if pw_changed:
             _clear_all_sessions()
@@ -1228,3 +1998,353 @@ async def configure_clear_cache(request: Request):
         return _apply_security_headers(
             JSONResponse({"ok": False, "detail": "Failed to clear cache"}, status_code=500)
         )
+
+
+@router.get("/configure/health")
+async def configure_health(request: Request):
+    _check_wizard_enabled()
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    return _apply_security_headers(JSONResponse(_collect_health_snapshot()))
+
+
+@router.post("/configure/clear-search-cache")
+async def configure_clear_search_cache(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+    try:
+        cleared = 0
+        from tg_client import tg_client_manager
+        clear_search_fn = getattr(tg_client_manager, "clear_search_caches", None)
+        if callable(clear_search_fn):
+            res = clear_search_fn()
+            if isinstance(res, int) and not isinstance(res, bool):
+                cleared = res
+        else:
+            for attr in ("_search_cache", "_missing_msg_cache"):
+                d = getattr(tg_client_manager, attr, None)
+                if hasattr(d, "clear"):
+                    d.clear()
+            c_fn = getattr(cache, "clear_search_caches_only", None)
+            if callable(c_fn):
+                res = c_fn()
+                if isinstance(res, int) and not isinstance(res, bool):
+                    cleared = res
+            elif getattr(cache, "conn", None) is not None:
+                with cache._db_lock:
+                    cur = cache.conn.execute(
+                        "DELETE FROM kv_cache WHERE ns IN ('search', 'neg:search', 'neg:tg_search', 'neg:msg')"
+                    )
+                    cache.conn.commit()
+                    cleared = max(0, int(cur.rowcount or 0))
+        return _apply_security_headers(JSONResponse({"ok": True, "cleared": cleared}))
+    except Exception as e:
+        logger.error(f"Failed to clear search cache: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to clear search cache"}, status_code=500)
+        )
+
+
+@router.post("/configure/resync")
+async def configure_resync(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+
+    if _resync_lock.locked():
+        return _apply_security_headers(
+            JSONResponse(
+                {"ok": False, "detail": "A channel resync is already running."},
+                status_code=429,
+                headers={"Retry-After": "5"},
+            )
+        )
+
+    from tg_client import tg_client_manager
+
+    status = {}
+    try:
+        get_st = getattr(tg_client_manager, "get_status", None)
+        if callable(get_st):
+            res = get_st()
+            if isinstance(res, dict):
+                status = res
+    except Exception:
+        status = {}
+
+    if status.get("fatal_error"):
+        return _apply_security_headers(
+            JSONResponse(
+                {"ok": False, "detail": "Telegram client halted due to an auth error. Update credentials first."},
+                status_code=503,
+            )
+        )
+
+    flood_rem = max(
+        0.0,
+        _safe_float(status.get("flood_wait_remaining_s"), 0.0),
+        _safe_float(status.get("transient_backoff_remaining_s"), 0.0),
+    )
+    cd_fn = getattr(tg_client_manager, "cooldown_remaining", None)
+    if callable(cd_fn):
+        try:
+            flood_rem = max(flood_rem, _safe_float(cd_fn(), 0.0))
+        except Exception:
+            pass
+    if flood_rem > 0:
+        wait_s = max(1, int(math.ceil(flood_rem)))
+        return _apply_security_headers(
+            JSONResponse(
+                {"ok": False, "detail": f"Telegram cooldown active. Wait {wait_s}s before resyncing.", "retry_after": wait_s},
+                status_code=429,
+                headers={"Retry-After": str(wait_s)},
+            )
+        )
+
+    if not getattr(Config, "USER_SESSION_STRING", ""):
+        return _apply_security_headers(
+            JSONResponse(
+                {"ok": False, "detail": "Manual channel resync requires USER_SESSION_STRING (bots rely on live events)."},
+                status_code=400,
+            )
+        )
+
+    is_running = bool(status.get("running", getattr(tg_client_manager, "is_running", False)))
+    if not is_running:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Telegram client is not running."}, status_code=503)
+        )
+
+    cooldown = max(30, _safe_int(getattr(Config, "TG_SYNC_COOLDOWN", 120), 120))
+    last_sync_at = _safe_float(status.get("last_sync_at", getattr(tg_client_manager, "_last_sync_at", 0.0)), 0.0)
+    if last_sync_at > 0:
+        rem = cooldown - (time.time() - last_sync_at)
+        if rem > 0:
+            wait_s = max(1, int(math.ceil(rem)))
+            return _apply_security_headers(
+                JSONResponse(
+                    {"ok": False, "detail": f"Channel resync is on cooldown. Wait {wait_s}s before retrying.", "retry_after": wait_s},
+                    status_code=429,
+                    headers={"Retry-After": str(wait_s)},
+                )
+            )
+
+    async with _resync_lock:
+        try:
+            await tg_client_manager.sync_channels(force=False)
+        except Exception as e:
+            safe_err = _sanitize_error(
+                e,
+                [
+                    str(getattr(Config, k, "") or "")
+                    for k in config_store._SECRET_KEYS
+                    if getattr(Config, k, None)
+                ],
+            )
+            logger.warning(f"Wizard resync failed: {safe_err}")
+            return _apply_security_headers(
+                JSONResponse({"ok": False, "detail": "Channel resync failed."}, status_code=502)
+            )
+
+    after_flood = 0.0
+    if callable(cd_fn):
+        try:
+            after_flood = max(0.0, _safe_float(cd_fn(), 0.0))
+        except Exception:
+            after_flood = 0.0
+    if after_flood > 0:
+        wait_s = max(1, int(math.ceil(after_flood)))
+        return _apply_security_headers(
+            JSONResponse(
+                {"ok": False, "detail": f"Telegram cooldown triggered during sync. Wait {wait_s}s.", "retry_after": wait_s},
+                status_code=429,
+                headers={"Retry-After": str(wait_s)},
+            )
+        )
+
+    c_stats = _safe_stats()
+    return _apply_security_headers(
+        JSONResponse({
+            "ok": True,
+            "note": "Channel resync finished.",
+            "last_sync_at": _safe_float(getattr(tg_client_manager, "_last_sync_at", 0.0), 0.0),
+            "indexed_messages": max(0, _safe_int(c_stats.get("indexed_messages"), 0)),
+        })
+    )
+
+
+@router.get("/configure/overrides")
+async def configure_list_overrides(request: Request):
+    _check_wizard_enabled()
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    try:
+        list_fn = getattr(cache, "override_list", None)
+        items = list_fn() if callable(list_fn) else []
+        if not isinstance(items, list):
+            items = []
+        return _apply_security_headers(JSONResponse({"ok": True, "overrides": items}))
+    except Exception as e:
+        logger.error(f"Failed to list overrides: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to list overrides"}, status_code=500)
+        )
+
+
+@router.post("/configure/overrides")
+async def configure_upsert_override(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+    try:
+        body = await request.json()
+    except Exception:
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid JSON body"}, status_code=400))
+
+    cleaned, errors = _validate_override_payload(body)
+    if errors or cleaned is None:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "errors": errors, "detail": errors[0] if errors else "Invalid override"}, status_code=400)
+        )
+
+    set_fn = getattr(cache, "override_set", None)
+    if not callable(set_fn):
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Overrides store unavailable"}, status_code=503)
+        )
+    try:
+        saved = set_fn(
+            cleaned["match_key"],
+            title=cleaned["title"],
+            imdb_id=cleaned["imdb_id"],
+            year=cleaned["year"],
+            media_type=cleaned["media_type"],
+            notes=cleaned["notes"],
+        )
+        return _apply_security_headers(JSONResponse({"ok": True, "override": saved}))
+    except Exception as e:
+        logger.error(f"Failed to save override: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to save override"}, status_code=500)
+        )
+
+
+@router.delete("/configure/overrides/{match_key:path}")
+async def configure_delete_override(match_key: str, request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+
+    cleaned_key = _CTRL_RE.sub("", str(match_key or "")).strip()
+    if not cleaned_key or len(cleaned_key) > 200 or _CTRL_RE.search(str(match_key or "")):
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Invalid match_key"}, status_code=400)
+        )
+
+    del_fn = getattr(cache, "override_delete", None)
+    if not callable(del_fn):
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Overrides store unavailable"}, status_code=503)
+        )
+    try:
+        deleted = bool(del_fn(cleaned_key))
+        if not deleted:
+            return _apply_security_headers(
+                JSONResponse({"ok": False, "detail": "Override not found"}, status_code=404)
+            )
+        return _apply_security_headers(JSONResponse({"ok": True, "deleted": True}))
+    except Exception as e:
+        logger.error(f"Failed to delete override: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to delete override"}, status_code=500)
+        )
+
+
+@router.get("/configure/export")
+async def configure_export(request: Request):
+    _check_wizard_enabled()
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    data = config_store.export_tuning_settings()
+    resp = JSONResponse(
+        data,
+        headers={"Content-Disposition": 'attachment; filename="addon-tuning-settings.json"'},
+    )
+    return _apply_security_headers(resp)
+
+
+@router.post("/configure/import")
+async def configure_import(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+
+    raw_bytes = await request.body()
+    if len(raw_bytes) > MAX_IMPORT_BYTES:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Import payload is too large."}, status_code=413)
+        )
+    try:
+        body = json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid JSON body"}, status_code=400))
+    if not isinstance(body, dict):
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Import payload must be a JSON object."}, status_code=400))
+
+    valid, errors = config_store.validate_import_settings(body)
+    if errors:
+        first_err = next(iter(errors.values()))
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "errors": errors, "detail": first_err}, status_code=400)
+        )
+    if not valid:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "No valid exportable tuning keys found."}, status_code=400)
+        )
+
+    ignored_count = sum(1 for k in body.keys() if k not in config_store.EXPORTABLE_KEYS)
+
+    async with _save_lock:
+        existing = config_store.load_file_config()
+        merged = dict(existing)
+        merged.update(valid)
+        if not config_store.save_file_config(merged):
+            return _apply_security_headers(
+                JSONResponse({"ok": False, "detail": "Failed to write config file"}, status_code=500)
+            )
+        Config.apply_file_overrides()
+
+    return _apply_security_headers(
+        JSONResponse({
+            "ok": True,
+            "applied": sorted(valid.keys()),
+            "count": len(valid),
+            "ignored_count": ignored_count,
+        })
+    )

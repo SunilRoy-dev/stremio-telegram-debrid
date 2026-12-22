@@ -57,6 +57,51 @@ def infer_video_mime(filename: str, telegram_mime: str = None) -> str:
     return "video/mp4"
 
 
+_CONTAINER_BADGE_BY_EXT = {
+    ".mkv": "MKV",
+    ".mp4": "MP4",
+    ".m4v": "MP4",
+    ".webm": "WEBM",
+    ".avi": "AVI",
+    ".mov": "MOV",
+    ".wmv": "WMV",
+    ".flv": "FLV",
+    ".ts": "TS",
+    ".m2ts": "TS",
+    ".zip": "ZIP",
+}
+
+_CONTAINER_BADGE_BY_MIME = {
+    "video/x-matroska": "MKV",
+    "video/mkv": "MKV",
+    "video/mp4": "MP4",
+    "video/webm": "WEBM",
+    "video/x-msvideo": "AVI",
+    "video/quicktime": "MOV",
+    "video/mp2t": "TS",
+    "application/zip": "ZIP",
+}
+
+
+def get_container_badge(filename: str, telegram_mime: str = "") -> str:
+    """Return a short uppercase container label (e.g. MKV, MP4) from filename or MIME type."""
+    if filename:
+        lower = re.sub(r"\.0\d{2,3}$", "", filename.strip().lower())
+        for ext, badge in _CONTAINER_BADGE_BY_EXT.items():
+            if lower.endswith(ext):
+                return badge
+    mime = (telegram_mime or "").strip().lower().split(";", 1)[0]
+    if mime in _CONTAINER_BADGE_BY_MIME:
+        return _CONTAINER_BADGE_BY_MIME[mime]
+    if "matroska" in mime:
+        return "MKV"
+    if "webm" in mime:
+        return "WEBM"
+    if "mp4" in mime:
+        return "MP4"
+    return ""
+
+
 def get_message_filename(msg) -> str:
     """Extract the most informative filename for a Telegram media message."""
     media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)

@@ -581,6 +581,8 @@ class TelegramClientManager:
         self._cooldown_reason = ""
         self._last_flood_mono = 0.0
         self._consecutive_floods = 0
+        self._flood_streak = 0
+        self._clean_rpcs_since_flood = 0
         self._transient_backoff_mono = 0.0
         self._consecutive_transient = 0
         self._fatal_error: Optional[dict] = None
@@ -590,6 +592,11 @@ class TelegramClientManager:
         self._active_media_streams = 0
         self._index_version = 0
         self._bg_tasks = set()
+        self._gap_sync_task: Optional[asyncio.Task] = None
+        self._last_disconnect_at = 0.0
+        self._channel_last_msg_id: dict = {}
+        self._pending_albums: dict = {}
+        self._album_flush_tasks: dict = {}
         self._stats = {
             "rpc_calls": 0,
             "flood_waits": 0,
@@ -658,6 +665,61 @@ class TelegramClientManager:
         except (TypeError, ValueError):
             return 1.0
 
+    def _album_debounce_s(self) -> float:
+        try:
+            raw = getattr(Config, "ALBUM_DEBOUNCE_S", 0.75)
+            val = 0.75 if raw is None else float(raw)
+            if not math.isfinite(val):
+                return 0.75
+            return max(0.0, min(5.0, val))
+        except (TypeError, ValueError):
+            return 0.75
+
+    def _gap_sync_enabled(self) -> bool:
+        return bool(getattr(Config, "ENABLE_GAP_SYNC", True))
+
+    def effective_rpc_gap(self) -> float:
+        base_gap = self._min_rpc_gap()
+        if self._flood_streak < 2:
+            return round(base_gap, 3)
+        mult = min(4.0, 1.0 + 0.5 * (self._flood_streak - 1))
+        cap = min(base_gap * 4.0, 10.0) if base_gap < 10.0 else base_gap
+        return round(min(cap, base_gap * mult), 3)
+
+    def get_channel_display_list(self) -> list:
+        """Return neutral channel display metadata for internal routing and catalog rows."""
+        return [
+            {"id": cid, "index": idx, "label": f"Channel {idx}"}
+            for idx, cid in enumerate(self.get_channel_ids(), start=1)
+        ]
+
+    def _build_channel_status_summary(self) -> list:
+        """Return non-secret per-channel cursor summary without chat IDs, names, or filenames."""
+        by_cid = {}
+        for row in cache.channel_cursors_get():
+            by_cid[str(row.get("chat_id"))] = row
+        summary = []
+        for item in self.get_channel_display_list():
+            cid = item["id"]
+            cur = by_cid.get(str(cid))
+            summary.append({
+                "index": item["index"],
+                "indexed_count": int(cur["indexed_count"]) if cur else int(cache.channel_count(cid)),
+                "last_event_at": float(cur["last_event_at"]) if cur else 0.0,
+                "last_sync_at": float(cur["last_sync_at"]) if cur else 0.0,
+            })
+        return summary
+
+    def get_recent_messages(self, limit: int = 50, offset: int = 0, chat_id=None) -> list:
+        """Flush queued albums and return recently indexed message dicts from SQLite (0 RPCs)."""
+        self.flush_pending_albums()
+        return cache.channel_recent_messages(limit=limit, offset=offset, chat_id=chat_id)
+
+    def clear_search_caches(self) -> int:
+        """Clear RAM and SQLite search/negative caches without touching history, overrides, or index."""
+        self._search_cache.clear()
+        return cache.clear_search_caches_only()
+
     def _sync_cooldown(self) -> int:
         try:
             return max(30, int(getattr(Config, "TG_SYNC_COOLDOWN", 120) or 120))
@@ -698,6 +760,9 @@ class TelegramClientManager:
         now_wall = time.time()
         flood_rem = max(0.0, self._flood_wait_mono - now_mono, self._flood_wait_until - now_wall)
         trans_rem = max(0.0, self._transient_backoff_mono - now_mono)
+        base_gap = round(self._min_rpc_gap(), 3)
+        eff_gap = self.effective_rpc_gap()
+        backoff_active = self._flood_streak >= 2
         return {
             "running": bool(self.is_running),
             "fatal_error": dict(self._fatal_error) if self._fatal_error else None,
@@ -706,6 +771,16 @@ class TelegramClientManager:
             "transient_backoff_remaining_s": round(trans_rem, 1),
             "last_sync_at": self._last_sync_at,
             "active_media_streams": self._active_media_streams,
+            "base_rpc_gap": base_gap,
+            "effective_rpc_gap": eff_gap,
+            "flood_streak": int(self._flood_streak),
+            "backoff_warning": backoff_active,
+            "backoff_message": (
+                f"Adaptive RPC pacing active ({eff_gap:.2f}s gap after {self._flood_streak} rate-limit events)"
+                if backoff_active
+                else ""
+            ),
+            "channels": self._build_channel_status_summary(),
             "stats": dict(self._stats),
         }
 
@@ -732,7 +807,14 @@ class TelegramClientManager:
 
     def record_rpc_success(self):
         self._consecutive_transient = 0
-        if self._consecutive_floods and (time.monotonic() - self._last_flood_mono) > 300.0:
+        if self._flood_streak > 0:
+            self._clean_rpcs_since_flood += 1
+            if self._clean_rpcs_since_flood >= 5:
+                self._clean_rpcs_since_flood = 0
+                self._flood_streak = max(0, self._flood_streak - 1)
+                if self._flood_streak == 0:
+                    self._consecutive_floods = 0
+        elif self._consecutive_floods and (time.monotonic() - self._last_flood_mono) > 300.0:
             self._consecutive_floods = 0
 
     def record_media_chunk(self, num_bytes: int):
@@ -765,6 +847,8 @@ class TelegramClientManager:
                 self._consecutive_floods = min(6, self._consecutive_floods + 1)
             else:
                 self._consecutive_floods = 1
+            self._flood_streak = min(10, self._flood_streak + 1)
+            self._clean_rpcs_since_flood = 0
             self._last_flood_mono = now_mono
 
             # Always respect exact Telegram wait + safety buffer; escalate buffer modestly on repeated floods
@@ -781,7 +865,7 @@ class TelegramClientManager:
                 self._stats["flood_waits"] += 1
             logger.warning(
                 f"Telegram {kind} ({wait_s}s) — global cooldown active for {total_wait:.1f}s "
-                f"(streak={self._consecutive_floods})"
+                f"(streak={self._flood_streak}, effective_gap={self.effective_rpc_gap():.2f}s)"
             )
             return
 
@@ -923,6 +1007,153 @@ class TelegramClientManager:
                     return True
         return False
 
+    def _schedule_gap_sync(self, reason: str = "gap"):
+        """Schedule at most one cooldown-gated catch-up sync task (never polls or bypasses cooldown)."""
+        if not self._gap_sync_enabled():
+            return
+        if not Config.USER_SESSION_STRING:
+            return
+        if not self.is_running or not self.client:
+            return
+        if self._fatal_error or self.cooldown_remaining() > 0:
+            return
+        if (time.time() - self._last_sync_at) < self._sync_cooldown():
+            return
+        if self._gap_sync_task is not None and not self._gap_sync_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        logger.info(f"Scheduling one-shot cooldown-gated channel catch-up sync ({reason})")
+        task = loop.create_task(self.sync_channels(force=False))
+        self._gap_sync_task = task
+        self._bg_tasks.add(task)
+
+        def _done(t):
+            self._bg_tasks.discard(t)
+            if self._gap_sync_task is t:
+                self._gap_sync_task = None
+
+        task.add_done_callback(_done)
+
+    def _flush_album_keys(self, album_keys: list) -> int:
+        entries = []
+        current_task = None
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            pass
+        for ak in album_keys:
+            task = self._album_flush_tasks.pop(ak, None)
+            if task is not None and task is not current_task:
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+                self._bg_tasks.discard(task)
+            grp = self._pending_albums.pop(ak, None)
+            if grp and grp.get("items"):
+                entries.extend(grp["items"].values())
+        if not entries:
+            return 0
+
+        msgs = [e[1] for e in entries]
+        changed = cache.channel_upsert_messages(msgs)
+        any_missing = False
+        any_replaced = False
+        max_by_chat = {}
+        for chat_id, msg, ts, was_missing, prev_sig, sig in entries:
+            ck = f"{chat_id}:{msg.id}"
+            _bounded_set(self._message_cache, ck, (ts, msg), _MAX_MSG_CACHE)
+            cache.message_cache_set(msg)
+            if was_missing:
+                any_missing = True
+            else:
+                cache.negative_cache_delete("msg", ck)
+            if prev_sig is not None and prev_sig != sig:
+                any_replaced = True
+                self._invalidate_downstream_caches(chat_id, msg.id)
+            prev_m, prev_t = max_by_chat.get(chat_id, (0, 0.0))
+            max_by_chat[chat_id] = (max(prev_m, int(msg.id or 0)), max(prev_t, float(ts or 0.0)))
+
+        for chat_id, (max_mid, max_ts) in max_by_chat.items():
+            cache.channel_cursor_update(chat_id, last_msg_id=max_mid, last_event_at=max_ts)
+
+        if changed or any_missing or any_replaced:
+            self._index_version += 1
+            self._search_cache.clear()
+            if not changed:
+                cache.clear_search_cache()
+            logger.info(f"Flushed {len(msgs)} debounced album item(s) into local index")
+        return len(msgs)
+
+    def flush_pending_albums(self) -> int:
+        """Immediately flush all debounced media_group_id items into SQLite and update cursors."""
+        keys = list(dict.fromkeys(list(self._pending_albums.keys()) + list(self._album_flush_tasks.keys())))
+        if not keys:
+            return 0
+        return self._flush_album_keys(keys)
+
+    async def _album_flush_runner(self, album_key, delay: float):
+        try:
+            await asyncio.sleep(delay)
+            self._flush_album_keys([album_key])
+        except asyncio.CancelledError:
+            return
+        finally:
+            try:
+                cur_task = asyncio.current_task()
+            except RuntimeError:
+                cur_task = None
+            if cur_task is not None and self._album_flush_tasks.get(album_key) is cur_task:
+                self._album_flush_tasks.pop(album_key, None)
+
+    def _schedule_album_flush(self, album_key, debounce_s: float):
+        grp = self._pending_albums.get(album_key)
+        if not grp:
+            return
+        elapsed = max(0.0, time.monotonic() - grp["first_mono"])
+        max_wait = min(max(debounce_s * 3.0, debounce_s), 5.0)
+        wait_s = min(debounce_s, max(0.0, max_wait - elapsed))
+        if wait_s <= 0.0:
+            self._flush_album_keys([album_key])
+            return
+        old_task = self._album_flush_tasks.pop(album_key, None)
+        if old_task is not None:
+            try:
+                old_task.cancel()
+            except Exception:
+                pass
+            self._bg_tasks.discard(old_task)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._flush_album_keys([album_key])
+            return
+        task = loop.create_task(self._album_flush_runner(album_key, wait_s))
+        self._album_flush_tasks[album_key] = task
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _drop_pending_album_item(self, ck: str):
+        empty_keys = []
+        for ak, grp in list(self._pending_albums.items()):
+            items = grp.get("items")
+            if items and ck in items:
+                items.pop(ck, None)
+                if not items:
+                    empty_keys.append(ak)
+        for ak in empty_keys:
+            task = self._album_flush_tasks.pop(ak, None)
+            if task is not None:
+                try:
+                    task.cancel()
+                except Exception:
+                    pass
+                self._bg_tasks.discard(task)
+            self._pending_albums.pop(ak, None)
+
     async def _on_channel_post(self, client, msg: Message):
         try:
             if not msg or not msg.chat:
@@ -930,8 +1161,16 @@ class TelegramClientManager:
             if not self._chat_matches_configured(msg.chat):
                 return
             chat_id = msg.chat.id
+            msg_id = getattr(msg, "id", None)
 
-            ck = f"{chat_id}:{msg.id}"
+            if isinstance(msg_id, int) and msg_id > 0:
+                prev_max_id = max(self._channel_last_msg_id.get(chat_id, 0), cache.channel_get_max_id(chat_id))
+                if msg_id > self._channel_last_msg_id.get(chat_id, 0):
+                    self._channel_last_msg_id[chat_id] = msg_id
+                if self._gap_sync_enabled() and prev_max_id > 0 and msg_id > prev_max_id + 1:
+                    self._schedule_gap_sync(reason=f"gap:{prev_max_id}->{msg_id}")
+
+            ck = f"{chat_id}:{msg_id}"
             now = time.time()
             if self._has_media(msg):
                 sig = _media_signature(msg)
@@ -946,7 +1185,23 @@ class TelegramClientManager:
                 if prev_sig == sig and not was_missing:
                     return
                 _bounded_set(self._indexed_sigs, ck, sig, _MAX_SIG_CACHE)
+
+                mgid = getattr(msg, "media_group_id", None)
+                debounce_s = self._album_debounce_s()
+                if mgid is not None and str(mgid) != "" and debounce_s > 0.0:
+                    album_key = (chat_id, str(mgid))
+                    grp = self._pending_albums.get(album_key)
+                    if grp is None:
+                        if len(self._pending_albums) >= 200:
+                            self.flush_pending_albums()
+                        grp = {"first_mono": time.monotonic(), "items": {}}
+                        self._pending_albums[album_key] = grp
+                    grp["items"][ck] = (chat_id, msg, now, was_missing, prev_sig, sig)
+                    self._schedule_album_flush(album_key, debounce_s)
+                    return
+
                 changed = cache.channel_upsert_messages([msg])
+                cache.channel_cursor_update(chat_id, last_msg_id=msg_id, last_event_at=now)
                 _bounded_set(self._message_cache, ck, (now, msg), _MAX_MSG_CACHE)
                 cache.message_cache_set(msg)
                 if not was_missing:
@@ -957,21 +1212,22 @@ class TelegramClientManager:
                     if not changed:
                         cache.clear_search_cache()
                     if prev_sig is not None and prev_sig != sig:
-                        self._invalidate_downstream_caches(chat_id, msg.id)
-                    logger.info(f"Indexed channel update: chat={chat_id} msg={msg.id} ({get_message_filename(msg)})")
+                        self._invalidate_downstream_caches(chat_id, msg_id)
+                    logger.info(f"Indexed channel update: chat={chat_id} msg={msg_id} ({get_message_filename(msg)})")
             else:
+                self._drop_pending_album_item(ck)
                 self._indexed_sigs.pop(ck, None)
                 self._live_msg_cache.pop(ck, None)
                 self._message_cache.pop(ck, None)
                 self._last_refresh_at.pop(ck, None)
                 cache.cache_delete("msg", ck)
-                cache.channel_delete_messages(chat_id, [msg.id])
+                cache.channel_delete_messages(chat_id, [msg_id])
                 _bounded_set(self._missing_msg_cache, ck, time.monotonic() + self._neg_ttl(), _MAX_MISSING_CACHE)
                 cache.negative_cache_set("msg", ck, ttl=self._neg_ttl())
                 self._index_version += 1
                 self._search_cache.clear()
                 cache.clear_search_cache()
-                self._invalidate_downstream_caches(chat_id, msg.id)
+                self._invalidate_downstream_caches(chat_id, msg_id)
         except Exception as e:
             logger.debug(f"Channel update handler error: {e}")
 
@@ -1001,6 +1257,7 @@ class TelegramClientManager:
                 cache.channel_delete_messages(cid, mids)
                 for mid in mids:
                     ck = f"{cid}:{mid}"
+                    self._drop_pending_album_item(ck)
                     self._live_msg_cache.pop(ck, None)
                     self._message_cache.pop(ck, None)
                     self._indexed_sigs.pop(ck, None)
@@ -1052,7 +1309,7 @@ class TelegramClientManager:
                     continue
                 try:
                     async with self._get_tg_sem():
-                        await self._throttle(min_gap=self._min_rpc_gap())
+                        await self._throttle()
                         self._stats["rpc_calls"] += 1
                         chat = await asyncio.wait_for(self.client.get_chat(raw_id), timeout=_RPC_TIMEOUT_S)
                     self.record_rpc_success()
@@ -1068,7 +1325,7 @@ class TelegramClientManager:
             if unresolved and Config.USER_SESSION_STRING and not self._fatal_error and self.cooldown_remaining() <= 0:
                 try:
                     async with self._get_tg_sem():
-                        await self._throttle(min_gap=self._min_rpc_gap())
+                        await self._throttle()
                         self._stats["rpc_calls"] += 1
                         async for dialog in self.client.get_dialogs(limit=250):
                             if dialog.chat.id in unresolved:
@@ -1090,7 +1347,7 @@ class TelegramClientManager:
             if Config.LOG_CHANNEL_ID and not self._fatal_error and self.cooldown_remaining() <= 0:
                 try:
                     async with self._get_tg_sem():
-                        await self._throttle(min_gap=self._min_rpc_gap())
+                        await self._throttle()
                         self._stats["rpc_calls"] += 1
                         await asyncio.wait_for(self.client.get_chat(Config.LOG_CHANNEL_ID), timeout=_RPC_TIMEOUT_S)
                     self.record_rpc_success()
@@ -1098,11 +1355,14 @@ class TelegramClientManager:
                     self.record_rpc_error(e, api_id=Config.API_ID)
                     logger.warning(f"Failed to cache log channel {Config.LOG_CHANNEL_ID}: {e}")
 
-            task = asyncio.create_task(self.sync_channels(force=False))
-            self._bg_tasks.add(task)
-            task.add_done_callback(self._bg_tasks.discard)
+            reason = "reconnect" if self._last_disconnect_at > 0 else "startup"
+            self._last_disconnect_at = 0.0
+            if self._gap_sync_enabled():
+                self._schedule_gap_sync(reason=reason)
 
     async def stop(self):
+        self._last_disconnect_at = time.time()
+        self.flush_pending_albums()
         pending = [t for t in list(self._bg_tasks) if not t.done()]
         for t in pending:
             t.cancel()
@@ -1112,6 +1372,7 @@ class TelegramClientManager:
             except Exception:
                 pass
         self._bg_tasks.clear()
+        self._gap_sync_task = None
 
         if self.is_running and self.client:
             logger.info("Stopping Pyrogram client...")
@@ -1131,6 +1392,7 @@ class TelegramClientManager:
         self.is_running = False
         self.clear_caches()
         self._resolved_chat_ids.clear()
+        self._channel_last_msg_id.clear()
         self._fatal_error = None
         self._consecutive_transient = 0
         self._transient_backoff_mono = 0.0
@@ -1140,6 +1402,8 @@ class TelegramClientManager:
             self._flood_wait_until = 0.0
             self._cooldown_reason = ""
             self._consecutive_floods = 0
+            self._flood_streak = 0
+            self._clean_rpcs_since_flood = 0
             _invalidate_auth_keys()
         await self.start()
 
@@ -1162,7 +1426,7 @@ class TelegramClientManager:
         return ids
 
     async def _throttle(self, min_gap: float = None):
-        gap = self._min_rpc_gap() if min_gap is None else max(0.0, float(min_gap))
+        gap = self.effective_rpc_gap() if min_gap is None else max(0.0, float(min_gap))
         async with self._get_spacing_lock():
             now = time.monotonic()
             jitter = random.uniform(0.0, min(0.35, max(0.05, gap * 0.25)))
@@ -1281,7 +1545,7 @@ class TelegramClientManager:
                     lines.append(f"ℹ️ {extra}")
 
                 async with self._get_tg_sem():
-                    await self._throttle(min_gap=self._min_rpc_gap())
+                    await self._throttle()
                     self._stats["rpc_calls"] += 1
                     await asyncio.wait_for(
                         self.client.send_message(chat_id=Config.LOG_CHANNEL_ID, text="\n".join(lines)),
@@ -1332,20 +1596,31 @@ class TelegramClientManager:
                 if not await self._respect_flood_wait():
                     break
                 max_id = cache.channel_get_max_id(chat_id)
+                max_seen_id = max_id
                 fetch_limit = init_limit if max_id == 0 else inc_limit
                 batch = []
                 try:
                     async with self._get_tg_sem():
-                        await self._throttle(min_gap=self._min_rpc_gap())
+                        await self._throttle()
                         self._stats["rpc_calls"] += 1
                         async for msg in self.client.get_chat_history(chat_id=chat_id, limit=fetch_limit):
-                            if max_id > 0 and msg.id <= max_id:
+                            msg_id = getattr(msg, "id", None)
+                            if isinstance(msg_id, int) and msg_id > max_seen_id:
+                                max_seen_id = msg_id
+                            if max_id > 0 and isinstance(msg_id, int) and msg_id <= max_id:
                                 break
                             if self._has_media(msg):
                                 batch.append(msg)
                     self.record_rpc_success()
                     if batch:
                         new_total += cache.channel_upsert_messages(batch)
+                    if max_seen_id > self._channel_last_msg_id.get(chat_id, 0):
+                        self._channel_last_msg_id[chat_id] = max_seen_id
+                    cache.channel_cursor_update(
+                        chat_id,
+                        last_msg_id=(max_seen_id if max_seen_id > 0 else None),
+                        last_sync_at=time.time(),
+                    )
                 except Exception as e:
                     self.record_rpc_error(e, api_id=Config.API_ID)
                     if self._fatal_error or self.cooldown_remaining() > 0:
@@ -1375,6 +1650,7 @@ class TelegramClientManager:
         _bounded_set(self._search_cache, cache_key, (time.monotonic() + max(1, int(ttl)), results), _MAX_SEARCH_CACHE)
 
     async def search_messages(self, query: str = "", limit: int = 50):
+        self.flush_pending_albums()
         if not self.is_running:
             await self.start()
 
@@ -1527,7 +1803,7 @@ class TelegramClientManager:
                 batch = sorted_ids[i:i + _GET_MESSAGES_BATCH_SIZE]
                 neighbor_batches += 1
                 try:
-                    await self._throttle(min_gap=self._min_rpc_gap())
+                    await self._throttle()
                     self._stats["rpc_calls"] += 1
                     fetched = await asyncio.wait_for(
                         self.client.get_messages(chat_id=chat_id, message_ids=batch),
@@ -1557,7 +1833,7 @@ class TelegramClientManager:
             if not await self._respect_flood_wait():
                 break
             try:
-                await self._throttle(min_gap=self._min_rpc_gap())
+                await self._throttle()
                 self._stats["rpc_calls"] += 1
                 async for msg in self.client.search_messages(chat_id=chat_id, query=q, limit=50):
                     if self._has_media(msg) and (msg.chat.id, msg.id) not in existing_keys:
@@ -1587,7 +1863,7 @@ class TelegramClientManager:
                 had_error = True
                 break
             try:
-                await self._throttle(min_gap=self._min_rpc_gap())
+                await self._throttle()
                 self._stats["rpc_calls"] += 1
                 async for msg in self.client.search_messages(
                     chat_id=chat_id, query=query_str, limit=per_channel_limit
@@ -1773,7 +2049,7 @@ class TelegramClientManager:
                         batch = still_missing[i:i + _GET_MESSAGES_BATCH_SIZE]
                         ids_arg = batch[0] if len(batch) == 1 else batch
                         try:
-                            await self._throttle(min_gap=self._min_rpc_gap())
+                            await self._throttle()
                             self._stats["rpc_calls"] += 1
                             raw_res = await asyncio.wait_for(
                                 self.client.get_messages(chat_id=target_chat, message_ids=ids_arg),

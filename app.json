@@ -107,6 +107,22 @@
     "TG_SYNC_COOLDOWN": {
       "description": "Minimum interval between channel sync scans in seconds (30-86400, default: 120)",
       "required": false
+    },
+    "FAST_SEARCH_BUDGET_S": {
+      "description": "Time cap in seconds for cold TMDB/Cinemeta enrichment during catalog search (0.2-15.0, default: 1.5)",
+      "required": false
+    },
+    "ENABLE_CHANNEL_CATALOGS": {
+      "description": "Expose channel-scoped catalog rows when multiple channels are configured (true/false, default: true)",
+      "required": false
+    },
+    "ALBUM_DEBOUNCE_S": {
+      "description": "Debounce delay in seconds to coalesce media_group_id album indexing writes (0.0-5.0, default: 0.75)",
+      "required": false
+    },
+    "ENABLE_GAP_SYNC": {
+      "description": "Run one-shot cooldown-gated gap catch-up sync when message ID gaps are detected (true/false, default: true)",
+      "required": false
     }
   },
   "buildpacks": [

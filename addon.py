@@ -24,22 +24,31 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 import cache
 import config_store
 import metadata as meta_enricher
+import streaming
 import wizard
 from catalog import (
     build_continue_metas,
     build_show_groups,
     build_streams_for_split,
+    coerce_to_message,
     fetch_messages_by_ids,
+    filter_and_sort_smart,
     find_subtitles_for_video,
+    format_hls_plan_summary,
     genre_matches,
+    get_cached_hls_plan,
+    get_media_override,
     group_tg_messages,
+    is_smart_filter,
+    list_media_overrides_for_imdb,
+    msg_date_epoch,
     parse_catalog_extra,
     parse_media_id,
     stream_qs,
     to_int_chat,
 )
 from config import Config
-from metadata import GENRE_OPTIONS
+from metadata import CATALOG_GENRE_OPTIONS, GENRE_OPTIONS
 from ratelimit import check_rate_limit
 from search_utils import (
     VideoMatcher,
@@ -53,6 +62,7 @@ import hls
 from tg_client import tg_client_manager
 from utils import (
     format_size,
+    get_container_badge,
     get_message_filename,
     get_metadata_from_cinemeta,
     is_subtitle_file,
@@ -77,7 +87,9 @@ ADDON_VERSION = "1.0.0"
 
 _IMDB_ID_RE = re.compile(r"^tt\d{4,12}$")
 _YEAR_ANY_RE = re.compile(r"(19\d{2}|20\d{2})")
-_VALID_CATALOG_IDS = {"tg-movies", "tg-series", "tg-continue-movie", "tg-continue-series"}
+_VALID_CATALOG_IDS = {"tg-movies", "tg-series", "tg-recent", "tg-continue-movie", "tg-continue-series"}
+_CHANNEL_CATALOG_ID_RE = re.compile(r"^tg-ch-(\d+)$")
+_RAW_CHAT_ID_IN_LABEL_RE = re.compile(r"-?\d{6,}")
 
 _background_tasks = set()
 _finalizer_task = None
@@ -128,6 +140,213 @@ def _tg_status_safe() -> dict:
         "flood_wait_active": wait_s > 0,
         "flood_wait_remaining_s": wait_s,
     }
+
+
+def _safe_backoff_fields(tg: dict) -> dict:
+    base_default = float(getattr(Config, "TG_MIN_RPC_GAP", 1.0) or 1.0)
+    try:
+        base_gap = float(tg.get("base_rpc_gap") if tg.get("base_rpc_gap") is not None else base_default)
+    except (TypeError, ValueError):
+        base_gap = base_default
+    try:
+        eff_gap = float(tg.get("effective_rpc_gap") if tg.get("effective_rpc_gap") is not None else base_gap)
+    except (TypeError, ValueError):
+        eff_gap = base_gap
+    try:
+        flood_streak = int(tg.get("flood_streak") or 0)
+    except (TypeError, ValueError):
+        flood_streak = 0
+    raw_warn = tg.get("backoff_warning")
+    warn_bool = flood_streak >= 2 or bool(raw_warn)
+    warn_msg = ""
+    if warn_bool:
+        if isinstance(raw_warn, str) and raw_warn.strip():
+            # Keep warning strictly free of paths/IDs/filenames
+            cleaned = re.sub(r"[/\\]\S+|-?\d{6,}", "", raw_warn.strip())
+            warn_msg = (cleaned[:120] or f"Adaptive RPC backoff active (streak {flood_streak}).").strip()
+        else:
+            warn_msg = f"Adaptive RPC backoff active (streak {flood_streak})."
+    return {
+        "base_rpc_gap": round(base_gap, 2),
+        "effective_rpc_gap": round(eff_gap, 2),
+        "flood_streak": flood_streak,
+        "backoff_warning": warn_bool,
+        "backoff_message": warn_msg,
+    }
+
+
+def _safe_channel_summaries(tg: dict) -> list:
+    raw = tg.get("channels")
+    if not isinstance(raw, list):
+        return []
+    safe = []
+    for i, entry in enumerate(raw, start=1):
+        if not isinstance(entry, dict):
+            continue
+        safe.append({
+            "index": int(entry.get("index") or i),
+            "indexed_count": int(entry.get("indexed_count") or 0),
+            "last_event_at": entry.get("last_event_at") or 0,
+            "last_sync_at": entry.get("last_sync_at") or 0,
+        })
+    return safe
+
+
+def _safe_hls_stats() -> dict:
+    fn = getattr(hls, "get_stats", None)
+    if callable(fn):
+        try:
+            raw = fn()
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+    return {"ffmpeg_available": bool(hls.is_available())}
+
+
+def _safe_streaming_stats() -> dict:
+    fn = getattr(streaming, "get_stats", None)
+    if callable(fn):
+        try:
+            raw = fn()
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+    return {}
+
+
+def _safe_meta_stats() -> dict:
+    fn = getattr(meta_enricher, "get_stats", None)
+    if callable(fn):
+        try:
+            raw = fn()
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+    return {}
+
+
+def _configured_chat_ids_safe() -> list:
+    resolved = getattr(tg_client_manager, "_resolved_chat_ids", None)
+    if resolved:
+        return list(resolved)
+    fn = getattr(tg_client_manager, "get_channel_ids", None)
+    if callable(fn):
+        try:
+            ids = fn()
+            if ids:
+                return list(ids)
+        except Exception:
+            pass
+    raw = str(getattr(Config, "TELEGRAM_CHANNEL_ID", "") or "")
+    out = []
+    for part in raw.split(","):
+        p = part.strip()
+        if p:
+            out.append(to_int_chat(p))
+    return out
+
+
+def _channel_display_list_safe() -> list:
+    fn = getattr(tg_client_manager, "get_channel_display_list", None)
+    if not callable(fn):
+        return []
+    try:
+        raw = fn() or []
+    except Exception:
+        return []
+    out = []
+    for i, entry in enumerate(raw, start=1):
+        if not isinstance(entry, dict) or entry.get("id") is None:
+            continue
+        idx = int(entry.get("index") or i)
+        label = str(entry.get("label") or f"Channel {idx}").strip()
+        if not label or _RAW_CHAT_ID_IN_LABEL_RE.search(label):
+            label = f"Channel {idx}"
+        out.append({"id": entry["id"], "index": idx, "label": label})
+    return out
+
+
+def _resolve_channel_catalog_id(catalog_id: str):
+    m = _CHANNEL_CATALOG_ID_RE.match(catalog_id or "")
+    if not m:
+        return None, ""
+    want_idx = int(m.group(1))
+    for entry in _channel_display_list_safe():
+        if entry["index"] == want_idx:
+            return entry["id"], entry["label"]
+    return None, ""
+
+
+def _flush_albums_safe() -> None:
+    fn = getattr(tg_client_manager, "flush_pending_albums", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def _local_display_title(raw_name: str) -> tuple:
+    tg_title, tg_year = meta_enricher.derive_title_year(raw_name)
+    if tg_title and len(tg_title) >= 2:
+        return tg_title, tg_year
+    return raw_name, None
+
+
+def _fast_search_budget(catalog_id: str, query: str, genre: str):
+    if catalog_id == "tg-recent":
+        return 0.0
+    if query or is_smart_filter(genre):
+        try:
+            return max(0.0, float(getattr(Config, "FAST_SEARCH_BUDGET_S", 1.5)))
+        except (TypeError, ValueError):
+            return 1.5
+    return None
+
+
+async def _call_enrich_batch(titles: list, mtype: str, budget_s=None) -> dict:
+    if not titles:
+        return {}
+    if budget_s is None:
+        return await meta_enricher.enrich_batch(titles, mtype)
+    try:
+        return await meta_enricher.enrich_batch(titles, mtype, budget_s=budget_s)
+    except TypeError:
+        return await meta_enricher.enrich_batch(titles, mtype)
+
+
+async def _call_enrich_batch_with_years(pairs: list, mtype: str, budget_s=None) -> dict:
+    if not pairs:
+        return {}
+    if budget_s is None:
+        return await meta_enricher.enrich_batch_with_years(pairs, mtype)
+    try:
+        return await meta_enricher.enrich_batch_with_years(pairs, mtype, budget_s=budget_s)
+    except TypeError:
+        return await meta_enricher.enrich_batch_with_years(pairs, mtype)
+
+
+def _format_badges(
+    res: str = "",
+    container: str = "",
+    is_split: bool = False,
+    part_count: int = 1,
+    hls_ready: bool = False,
+    hls_summary: str = "",
+) -> str:
+    bits = []
+    if res and res != "Unknown":
+        bits.append(res)
+    if container:
+        bits.append(container)
+    if is_split and part_count > 1:
+        bits.append(f"HLS · {part_count} Parts" if hls_ready else f"Split · {part_count} Parts")
+    if hls_summary:
+        bits.append(hls_summary)
+    return " · ".join(bits)
 
 
 def _is_configured() -> bool:
@@ -389,7 +608,7 @@ async def addon_middleware(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     if "/stream/" in path:
         response.headers["X-Accel-Buffering"] = "no"
-        if path.endswith(".m3u8"):
+        if path.endswith((".m3u8", ".vtt")) or path.endswith("/chapters.json"):
             response.headers.setdefault("Cache-Control", "no-cache")
             response.headers.setdefault("Access-Control-Allow-Origin", "*")
     if path.endswith(".json") and (
@@ -411,6 +630,53 @@ def verify_api_key(request: Request):
 
 
 def get_manifest(api_key: str = ""):
+    catalogs = [
+        {
+            "id": "tg-movies",
+            "type": "movie",
+            "name": "Telegram Videos",
+            "genres": CATALOG_GENRE_OPTIONS,
+            "extra": [{"name": "genre", "options": CATALOG_GENRE_OPTIONS}, {"name": "search"}, {"name": "skip"}],
+        },
+        {
+            "id": "tg-series",
+            "type": "series",
+            "name": "Telegram Series",
+            "genres": CATALOG_GENRE_OPTIONS,
+            "extra": [{"name": "genre", "options": CATALOG_GENRE_OPTIONS}, {"name": "search"}, {"name": "skip"}],
+        },
+        {
+            "id": "tg-recent",
+            "type": "movie",
+            "name": "Recently Added",
+            "genres": CATALOG_GENRE_OPTIONS,
+            "extra": [{"name": "genre", "options": CATALOG_GENRE_OPTIONS}, {"name": "search"}, {"name": "skip"}],
+        },
+        {
+            "id": "tg-continue-movie",
+            "type": "movie",
+            "name": "Continue Watching",
+            "extra": [{"name": "skip"}],
+        },
+        {
+            "id": "tg-continue-series",
+            "type": "series",
+            "name": "Continue Watching",
+            "extra": [{"name": "skip"}],
+        },
+    ]
+    if bool(getattr(Config, "ENABLE_CHANNEL_CATALOGS", True)):
+        ch_list = _channel_display_list_safe()
+        if len(ch_list) > 1:
+            for entry in ch_list:
+                catalogs.append({
+                    "id": f"tg-ch-{entry['index']}",
+                    "type": "movie",
+                    "name": entry["label"],
+                    "genres": CATALOG_GENRE_OPTIONS,
+                    "extra": [{"name": "genre", "options": CATALOG_GENRE_OPTIONS}, {"name": "search"}, {"name": "skip"}],
+                })
+
     return {
         "id": "community.telegram.stremio.addon",
         "version": ADDON_VERSION,
@@ -424,34 +690,7 @@ def get_manifest(api_key: str = ""):
         "resources": ["catalog", "meta", "stream", "subtitles"],
         "types": ["movie", "series"],
         "idPrefixes": ["tgfile_", "tgshow_", "tt"],
-        "catalogs": [
-            {
-                "id": "tg-movies",
-                "type": "movie",
-                "name": "Telegram Videos",
-                "genres": GENRE_OPTIONS,
-                "extra": [{"name": "genre", "options": GENRE_OPTIONS}, {"name": "search"}, {"name": "skip"}],
-            },
-            {
-                "id": "tg-series",
-                "type": "series",
-                "name": "Telegram Series",
-                "genres": GENRE_OPTIONS,
-                "extra": [{"name": "genre", "options": GENRE_OPTIONS}, {"name": "search"}, {"name": "skip"}],
-            },
-            {
-                "id": "tg-continue-movie",
-                "type": "movie",
-                "name": "Continue Watching",
-                "extra": [{"name": "skip"}],
-            },
-            {
-                "id": "tg-continue-series",
-                "type": "series",
-                "name": "Continue Watching",
-                "extra": [{"name": "skip"}],
-            },
-        ],
+        "catalogs": catalogs,
         "behaviorHints": {
             "configurable": True,
             "configurationRequired": False,
@@ -468,14 +707,22 @@ async def health_check():
     connected = bool(tg.get("running"))
     fatal = bool(tg.get("fatal_error"))
     degraded = (configured and (not connected or fatal)) or wait_s > 0
+    backoff = _safe_backoff_fields(tg)
+    hls_stats = _safe_hls_stats()
+    ffmpeg_avail = bool(hls_stats.get("ffmpeg_available", hls.is_available()))
     payload = {
         "status": "degraded" if degraded else "ok",
         "configured": configured,
         "telegram_connected": connected,
         "telegram_flood_wait_seconds": wait_s,
         "hls_available": hls.is_available(),
+        "ffmpeg_available": ffmpeg_avail,
+        "effective_rpc_gap": backoff["effective_rpc_gap"],
+        "backoff_warning": backoff["backoff_warning"],
         "version": ADDON_VERSION,
     }
+    if backoff["backoff_warning"]:
+        payload["backoff_message"] = backoff["backoff_message"]
     headers = {"Cache-Control": "no-store"}
     if wait_s > 0:
         headers["Retry-After"] = str(wait_s)
@@ -500,19 +747,38 @@ async def status_endpoint(api_key: str = ""):
         raw_cache = {}
     safe_cache = {k: v for k, v in raw_cache.items() if k != "db_path"}
 
-    meta_stats = meta_enricher.get_stats()
+    backoff = _safe_backoff_fields(tg)
+    meta_stats = _safe_meta_stats()
+    hls_stats = _safe_hls_stats()
+    stream_stats = _safe_streaming_stats()
+    channels = _safe_channel_summaries(tg)
+
+    telegram_info = {
+        "running": connected,
+        "flood_wait_active": bool(tg.get("flood_wait_active") or wait_s > 0),
+        "flood_wait_remaining_s": wait_s,
+        "fatal_auth_error": fatal,
+        "base_rpc_gap": backoff["base_rpc_gap"],
+        "effective_rpc_gap": backoff["effective_rpc_gap"],
+        "flood_streak": backoff["flood_streak"],
+        "backoff_warning": backoff["backoff_warning"],
+    }
+    if backoff["backoff_warning"]:
+        telegram_info["backoff_message"] = backoff["backoff_message"]
+
     payload = {
         "status": "degraded" if degraded else "ok",
         "version": ADDON_VERSION,
         "configured": configured,
         "hls_available": hls.is_available(),
+        "ffmpeg_available": bool(hls_stats.get("ffmpeg_available", hls.is_available())),
         "rate_limit_enabled": bool(Config.RATE_LIMIT_ENABLED),
-        "telegram": {
-            "running": connected,
-            "flood_wait_active": bool(tg.get("flood_wait_active") or wait_s > 0),
-            "flood_wait_remaining_s": wait_s,
-            "fatal_auth_error": fatal,
-        },
+        "fts_enabled": bool(safe_cache.get("fts_enabled", False)),
+        "overrides_count": int(safe_cache.get("overrides_count", 0) or 0),
+        "telegram": telegram_info,
+        "channels": channels,
+        "hls": hls_stats,
+        "streaming": stream_stats,
         "metadata": meta_stats,
         "cache": safe_cache,
     }
@@ -571,11 +837,12 @@ async def manifest_endpoint(request: Request, api_key: str = ""):
 
 
 @app.get("/catalog/{type}/{catalog_id}.json", dependencies=[Depends(verify_api_key)])
-@app.get("/catalog/{type}/{catalog_id}/{extra}.json", dependencies=[Depends(verify_api_key)])
+@app.get("/catalog/{type}/{catalog_id}/{extra:path}.json", dependencies=[Depends(verify_api_key)])
 @app.get("/{api_key}/catalog/{type}/{catalog_id}.json", dependencies=[Depends(verify_api_key)])
-@app.get("/{api_key}/catalog/{type}/{catalog_id}/{extra}.json", dependencies=[Depends(verify_api_key)])
+@app.get("/{api_key}/catalog/{type}/{catalog_id}/{extra:path}.json", dependencies=[Depends(verify_api_key)])
 async def catalog_handler(type: str, catalog_id: str, extra: str = None, api_key: str = ""):
-    if type not in ("movie", "series") or catalog_id not in _VALID_CATALOG_IDS:
+    is_ch_cat = bool(_CHANNEL_CATALOG_ID_RE.match(catalog_id))
+    if type not in ("movie", "series") or (catalog_id not in _VALID_CATALOG_IDS and not is_ch_cat):
         return {"metas": []}
 
     extras = parse_catalog_extra(extra)
@@ -589,9 +856,51 @@ async def catalog_handler(type: str, catalog_id: str, extra: str = None, api_key
         metas = build_continue_metas(kind, logo_url)
         return {"metas": metas[skip:skip + PAGE_SIZE], "cacheMaxAge": 0}
 
+    is_recent = catalog_id == "tg-recent"
+    if (is_recent or is_ch_cat) and type != "movie":
+        return {"metas": [], "cacheMaxAge": 0}
+
     search_limit = 150 if query else min(500, max(150, skip + PAGE_SIZE + 50))
+    already_offset = 0
     try:
-        messages = await tg_client_manager.search_messages(query=query, limit=search_limit)
+        if is_recent:
+            _flush_albums_safe()
+            recent_offset = 0
+            recent_limit = 500 if (query or genre) else min(500, max(150, skip + PAGE_SIZE + 50))
+            if not query and not genre and skip > 350:
+                recent_offset = skip
+                recent_limit = PAGE_SIZE + 50
+                already_offset = skip
+            recent_fn = getattr(tg_client_manager, "get_recent_messages", None)
+            if callable(recent_fn):
+                raw_msgs = recent_fn(limit=recent_limit, offset=recent_offset)
+                if asyncio.iscoroutine(raw_msgs):
+                    raw_msgs = await raw_msgs
+            else:
+                fb_fn = getattr(cache, "channel_recent_messages", None)
+                raw_msgs = fb_fn(limit=recent_limit, offset=recent_offset) if callable(fb_fn) else []
+            messages = [m for m in (coerce_to_message(x) for x in (raw_msgs or [])) if m is not None]
+        elif is_ch_cat:
+            target_chat_id, _ = _resolve_channel_catalog_id(catalog_id)
+            if target_chat_id is None:
+                return {"metas": [], "cacheMaxAge": 0}
+            _flush_albums_safe()
+            local_count = 0
+            try:
+                local_count = int(cache.channel_count(target_chat_id) or 0)
+            except Exception:
+                local_count = 0
+            if local_count > 0:
+                raw_msgs = cache.channel_query_messages([target_chat_id], query, limit=search_limit)
+                messages = [m for m in (coerce_to_message(x) for x in (raw_msgs or [])) if m is not None]
+            else:
+                all_msgs = await tg_client_manager.search_messages(query=query, limit=search_limit)
+                messages = [
+                    m for m in (all_msgs or [])
+                    if str(getattr(getattr(m, "chat", None), "id", "")) == str(target_chat_id)
+                ]
+        else:
+            messages = await tg_client_manager.search_messages(query=query, limit=search_limit)
     except Exception as e:
         if _is_tg_cooldown_error(e):
             return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"metas": []})
@@ -600,38 +909,67 @@ async def catalog_handler(type: str, catalog_id: str, extra: str = None, api_key
         logger.error(f"Catalog search failed: {e}")
         return {"metas": [], "cacheMaxAge": 0}
 
-    if not messages:
+    if not messages and not is_recent and not is_ch_cat:
         wait_s = _tg_cooldown_seconds()
         if wait_s > 0:
             return _cooldown_response(wait_s, {"metas": []})
 
     search_tokens = _normalize_compact_apostrophes(query).split() if query else []
+    smart_mode = is_smart_filter(genre)
+    budget_s = _fast_search_budget(catalog_id, query, genre)
+    eff_skip = max(0, skip - already_offset)
 
     if type == "series":
         shows = build_show_groups(messages)
+        for s in shows:
+            ov = get_media_override(s["name"])
+            if not ov and s["episodes_list"]:
+                ov = get_media_override(s["episodes_list"][0]["filename"])
+            s["_override"] = ov
+
         if search_tokens:
             shows = [
                 s for s in shows
                 if _matches_search_tokens(
                     search_tokens,
                     s["name"],
+                    (s["_override"] or {}).get("title", ""),
                     " ".join(e["filename"] for e in s["episodes_list"]),
                 )
             ]
 
-        shows_to_render = shows if genre else shows[skip:skip + PAGE_SIZE]
-        titles = [s["name"] for s in (shows[:150] if genre else shows_to_render)]
+        if smart_mode:
+            shows = filter_and_sort_smart(shows, genre)
+            shows_to_render = shows[eff_skip:eff_skip + PAGE_SIZE]
+            lookup_shows = shows_to_render
+        elif genre:
+            shows_to_render = shows
+            lookup_shows = shows[:150]
+        else:
+            shows_to_render = shows[eff_skip:eff_skip + PAGE_SIZE]
+            lookup_shows = shows_to_render
+
+        titles = []
+        lookup_key_by_meta = {}
+        for s in lookup_shows:
+            ov = s.get("_override") or {}
+            ltitle = (ov.get("title") or "").strip() or s["name"]
+            lookup_key_by_meta[s["meta_id"]] = ltitle.lower()
+            titles.append(ltitle)
+
         try:
-            enriched = await meta_enricher.enrich_batch(titles, "series") if titles else {}
+            enriched = await _call_enrich_batch(titles, "series", budget_s=budget_s) if titles else {}
         except Exception as e:
             logger.error(f"Series catalog enrichment failed: {e}")
             enriched = {}
 
         metas = []
         for show in shows_to_render:
-            info = enriched.get(show["name"].lower()) or {}
+            ov = show.get("_override") or {}
+            lkey = lookup_key_by_meta.get(show["meta_id"], show["name"].lower())
+            info = enriched.get(lkey) or {}
             genres = info.get("genres") or []
-            if genre and not genre_matches(genres, genre):
+            if genre and not smart_mode and not genre_matches(genres, genre):
                 continue
 
             try:
@@ -641,9 +979,24 @@ async def catalog_handler(type: str, catalog_id: str, extra: str = None, api_key
 
             seasons = sorted({e["season"] for e in show["episodes_list"]})
             total_eps = len(show["episodes_list"])
+            display_name = (ov.get("title") or "").strip() or info.get("name") or show["name"]
+            display_year = ov.get("year") or info.get("year")
+
             desc = f"📺 Series · {total_eps} episode(s) · Season: {', '.join(map(str, seasons))}"
-            if info.get("year"):
-                desc += f" · {info['year']}"
+            if display_year:
+                desc += f" · {display_year}"
+            res_set = show.get("res_set") or set()
+            c_set = show.get("container_set") or set()
+            badge_bits = []
+            if res_set:
+                best_res = max(res_set, key=get_resolution_score)
+                badge_bits.append(best_res)
+            if c_set:
+                badge_bits.extend(sorted(c_set)[:2])
+            if show.get("is_split"):
+                badge_bits.append("Split/HLS")
+            if badge_bits:
+                desc += f"\n🏷 {' · '.join(badge_bits)}"
             if genres:
                 desc += f"\n\n🎭 {', '.join(genres[:6])}"
             if info.get("description"):
@@ -652,28 +1005,55 @@ async def catalog_handler(type: str, catalog_id: str, extra: str = None, api_key
             meta = {
                 "id": show["meta_id"],
                 "type": "series",
-                "name": info.get("name") or show["name"],
+                "name": display_name,
                 "poster": info.get("poster") or logo_url,
                 "background": info.get("background") or None,
                 "description": desc,
                 "genres": genres,
             }
-            if info.get("year"):
-                meta["releaseInfo"] = str(info["year"])
+            if display_year:
+                meta["releaseInfo"] = str(display_year)
             metas.append(meta)
 
-        return {"metas": metas[skip:skip + PAGE_SIZE] if genre else metas, "cacheMaxAge": 0}
+        if genre and not smart_mode:
+            return {"metas": metas[eff_skip:eff_skip + PAGE_SIZE], "cacheMaxAge": 0}
+        return {"metas": metas, "cacheMaxAge": 0}
 
     grouped_items = group_tg_messages(messages)
     pending = []
     seen_tg_ids = set()
+    hls_ready = hls.is_available()
 
-    def _add_pending(tg_id: str, name: str, desc: str):
+    def _add_pending(
+        tg_id: str,
+        name: str,
+        desc: str,
+        res: str = "",
+        container: str = "",
+        is_split: bool = False,
+        part_count: int = 1,
+        size: int = 0,
+        date_val: float = 0.0,
+        sort_id: int = 0,
+        hls_summary: str = "",
+        override=None,
+    ):
         if tg_id not in seen_tg_ids:
             seen_tg_ids.add(tg_id)
-            pending.append((tg_id, name, desc))
-
-    hls_ready = hls.is_available()
+            pending.append({
+                "tg_id": tg_id,
+                "name": name,
+                "desc": desc,
+                "res": res,
+                "container": container,
+                "is_split": is_split,
+                "part_count": part_count,
+                "size": int(size or 0),
+                "date": float(date_val or 0.0),
+                "sort_id": int(sort_id or 0),
+                "hls_summary": hls_summary,
+                "override": override,
+            })
 
     for item in grouped_items:
         if isinstance(item, tuple):
@@ -683,8 +1063,12 @@ async def catalog_handler(type: str, catalog_id: str, extra: str = None, api_key
             chat_id = first_msg.chat.id
             msg_ids = ",".join(str(x.id) for x in parts)
             first_cap = first_msg.caption or ""
+            newest_dt = max(msg_date_epoch(x) for x in parts)
+            max_mid = max(int(getattr(x, "id", 0) or 0) for x in parts)
+            first_media = getattr(first_msg, "video", None) or getattr(first_msg, "document", None) or getattr(first_msg, "audio", None)
+            first_mime = (getattr(first_media, "mime_type", None) or "") if first_media else ""
 
-            if parse_season_episode(base_name)[0] is not None:
+            if not is_recent and parse_season_episode(base_name)[0] is not None:
                 continue
 
             is_zip = False
@@ -695,36 +1079,60 @@ async def catalog_handler(type: str, catalog_id: str, extra: str = None, api_key
                     if video_entries:
                         is_zip = True
                         for entry in video_entries:
-                            if not _matches_search_tokens(search_tokens, entry.filename, base_name, first_cap):
+                            ov = get_media_override(entry.filename) or get_media_override(f"{base_name} {first_cap}")
+                            if not _matches_search_tokens(search_tokens, entry.filename, base_name, first_cap, (ov or {}).get("title", "")):
                                 continue
                             tg_id = f"tgfile_splitzip_{chat_id}_{msg_ids}//{entry.filename}"
                             _add_pending(
                                 tg_id,
                                 entry.filename,
                                 f"💾 Telegram ZIP Entry\n📦 Size: {format_size(entry.file_size)}\n📂 ZIP Archive: {base_name}",
+                                res=parse_video_resolution(entry.filename),
+                                container=get_container_badge(entry.filename),
+                                is_split=True,
+                                part_count=len(parts),
+                                size=int(getattr(entry, "file_size", 0) or 0),
+                                date_val=newest_dt,
+                                sort_id=max_mid,
+                                override=ov,
                             )
                 except Exception as e:
                     logger.error(f"Error reading split ZIP archive: {e}")
 
             if not is_zip:
-                if not _matches_search_tokens(search_tokens, base_name, first_cap):
+                ov = get_media_override(f"{base_name} {first_cap}") or get_media_override(base_name)
+                if not _matches_search_tokens(search_tokens, base_name, first_cap, (ov or {}).get("title", "")):
                     continue
                 tg_id = f"tgfile_split_{chat_id}_{msg_ids}"
                 split_badge = f"Split Parts: {len(parts)}" + (" · HLS Ready" if hls_ready else "")
+                hls_sum = format_hls_plan_summary(get_cached_hls_plan(chat_id, msg_ids))
                 _add_pending(
                     tg_id,
                     base_name,
                     f"💾 Telegram File ({split_badge})\n📦 Total Size: {format_size(total_size)}",
+                    res=parse_video_resolution(f"{base_name} {first_cap}"),
+                    container=get_container_badge(base_name, first_mime),
+                    is_split=True,
+                    part_count=len(parts),
+                    size=total_size,
+                    date_val=newest_dt,
+                    sort_id=max_mid,
+                    hls_summary=hls_sum,
+                    override=ov,
                 )
         else:
             msg = item
             file_name = get_message_filename(msg)
             file_size = _media_size(msg)
             caption = msg.caption or ""
+            msg_dt = msg_date_epoch(msg)
+            mid_int = int(getattr(msg, "id", 0) or 0)
+            media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)
+            mime_type = (getattr(media, "mime_type", None) or "") if media else ""
 
             if is_subtitle_file(file_name) or msg.audio:
                 continue
-            if parse_season_episode(file_name)[0] is not None:
+            if not is_recent and parse_season_episode(file_name)[0] is not None:
                 continue
 
             is_zip = False
@@ -735,55 +1143,110 @@ async def catalog_handler(type: str, catalog_id: str, extra: str = None, api_key
                     if video_entries:
                         is_zip = True
                         for entry in video_entries:
-                            if not _matches_search_tokens(search_tokens, entry.filename, file_name, caption):
+                            ov = get_media_override(entry.filename) or get_media_override(f"{file_name} {caption}")
+                            if not _matches_search_tokens(search_tokens, entry.filename, file_name, caption, (ov or {}).get("title", "")):
                                 continue
                             tg_id = f"tgfile_zip_{msg.chat.id}_{msg.id}//{entry.filename}"
                             _add_pending(
                                 tg_id,
                                 entry.filename,
                                 f"💾 Telegram ZIP Entry\n📦 Size: {format_size(entry.file_size)}\n📂 ZIP Archive: {file_name}",
+                                res=parse_video_resolution(entry.filename),
+                                container=get_container_badge(entry.filename),
+                                is_split=False,
+                                part_count=1,
+                                size=int(getattr(entry, "file_size", 0) or 0),
+                                date_val=msg_dt,
+                                sort_id=mid_int,
+                                override=ov,
                             )
                 except Exception as e:
                     logger.error(f"Error reading standalone ZIP archive: {e}")
 
             if not is_zip:
-                if not _matches_search_tokens(search_tokens, file_name, caption):
+                ov = get_media_override(f"{file_name} {caption}") or get_media_override(file_name)
+                if not _matches_search_tokens(search_tokens, file_name, caption, (ov or {}).get("title", "")):
                     continue
                 tg_id = f"tgfile_{msg.chat.id}_{msg.id}"
                 desc = f"💾 Telegram File\n📦 Size: {format_size(file_size)}"
                 if caption and caption != file_name:
                     desc += f"\n💬 {caption}"
-                _add_pending(tg_id, file_name, desc)
+                hls_sum = format_hls_plan_summary(get_cached_hls_plan(msg.chat.id, str(msg.id)))
+                _add_pending(
+                    tg_id,
+                    file_name,
+                    desc,
+                    res=parse_video_resolution(f"{file_name} {caption}"),
+                    container=get_container_badge(file_name, mime_type),
+                    is_split=False,
+                    part_count=1,
+                    size=file_size,
+                    date_val=msg_dt,
+                    sort_id=mid_int,
+                    hls_summary=hls_sum,
+                    override=ov,
+                )
 
-    entries_to_render = pending if genre else pending[skip:skip + PAGE_SIZE]
-    lookup_pool = pending[:150] if genre else entries_to_render
-    key_by_name = {}
+    if smart_mode:
+        pending = filter_and_sort_smart(pending, genre)
+        entries_to_render = pending[eff_skip:eff_skip + PAGE_SIZE]
+        lookup_pool = entries_to_render
+    else:
+        if is_recent:
+            pending.sort(key=lambda it: (it["date"], it["sort_id"]), reverse=True)
+        if genre:
+            entries_to_render = pending
+            lookup_pool = pending[:150]
+        else:
+            entries_to_render = pending[eff_skip:eff_skip + PAGE_SIZE]
+            lookup_pool = entries_to_render
+
+    key_by_id = {}
+    local_by_id = {}
     pairs = []
-    for _, raw_name, _ in lookup_pool:
-        tg_title, tg_year = meta_enricher.derive_title_year(raw_name)
-        clean_title = tg_title if (tg_title and len(tg_title) >= 2) else raw_name
-        clean_year = tg_year if (tg_title and len(tg_title) >= 2) else None
-        pair = (clean_title.lower(), clean_year)
-        key_by_name[raw_name.lower()] = pair
-        pairs.append((clean_title, clean_year))
+    for entry in lookup_pool:
+        ov = entry.get("override") or {}
+        clean_title, tg_year = _local_display_title(entry["name"])
+        local_by_id[entry["tg_id"]] = (clean_title, tg_year)
+        lookup_title = (ov.get("title") or "").strip() or clean_title
+        lookup_year = ov.get("year") if ov.get("year") else tg_year
+        pair = (lookup_title.lower(), lookup_year)
+        key_by_id[entry["tg_id"]] = pair
+        pairs.append((lookup_title, lookup_year))
 
     try:
-        enriched = await meta_enricher.enrich_batch_with_years(pairs, "movie") if pairs else {}
+        enriched = await _call_enrich_batch_with_years(pairs, "movie", budget_s=budget_s) if pairs else {}
     except Exception as e:
         logger.error(f"Catalog enrichment failed: {e}")
         enriched = {}
 
     metas = []
-    for tg_id, name, description in entries_to_render:
-        pair = key_by_name.get(name.lower())
+    for entry in entries_to_render:
+        tg_id = entry["tg_id"]
+        ov = entry.get("override") or {}
+        pair = key_by_id.get(tg_id)
         info = (enriched.get(pair) if pair else None) or {}
         genres = info.get("genres") or []
-        if genre and not genre_matches(genres, genre):
+        if genre and not smart_mode and not genre_matches(genres, genre):
             continue
 
-        final_desc = description
-        if info.get("year"):
-            final_desc += f"\n📆 {info['year']}"
+        clean_title, tg_year = local_by_id.get(tg_id) or _local_display_title(entry["name"])
+        display_name = (ov.get("title") or "").strip() or info.get("name") or clean_title
+        display_year = ov.get("year") or info.get("year") or tg_year
+
+        final_desc = entry["desc"]
+        badge_line = _format_badges(
+            res=entry["res"],
+            container=entry["container"],
+            is_split=entry["is_split"],
+            part_count=entry["part_count"],
+            hls_ready=hls_ready,
+            hls_summary=entry["hls_summary"],
+        )
+        if badge_line:
+            final_desc += f"\n🏷 {badge_line}"
+        if display_year:
+            final_desc += f"\n📆 {display_year}"
         if genres:
             final_desc += f"\n🎭 {', '.join(genres[:6])}"
         if info.get("description"):
@@ -792,19 +1255,21 @@ async def catalog_handler(type: str, catalog_id: str, extra: str = None, api_key
         meta = {
             "id": tg_id,
             "type": "movie",
-            "name": info.get("name") or name,
+            "name": display_name,
             "description": final_desc,
             "poster": info.get("poster") or logo_url,
         }
         if info.get("background"):
             meta["background"] = info["background"]
-        if info.get("year"):
-            meta["releaseInfo"] = str(info["year"])
+        if display_year:
+            meta["releaseInfo"] = str(display_year)
         if genres:
             meta["genres"] = genres
         metas.append(meta)
 
-    return {"metas": metas[skip:skip + PAGE_SIZE] if genre else metas, "cacheMaxAge": 0}
+    if genre and not smart_mode:
+        return {"metas": metas[eff_skip:eff_skip + PAGE_SIZE], "cacheMaxAge": 0}
+    return {"metas": metas, "cacheMaxAge": 0}
 
 
 @app.get("/stremio_telegram_logo.png")
@@ -843,8 +1308,14 @@ async def meta_handler(type: str, meta_id: str, api_key: str = ""):
             if not show:
                 return {"meta": {}}
 
+            ov = get_media_override(show["name"])
+            if not ov and show["episodes_list"]:
+                ov = get_media_override(show["episodes_list"][0]["filename"])
+            ov = ov or {}
+            lookup_title = (ov.get("title") or "").strip() or show["name"]
+
             try:
-                info = await meta_enricher.enrich(show["name"], "series")
+                info = await meta_enricher.enrich(lookup_title, "series")
             except Exception as e:
                 logger.debug(f"Series meta enrichment failed for {meta_id}: {e}")
                 info = {}
@@ -861,7 +1332,23 @@ async def meta_handler(type: str, meta_id: str, api_key: str = ""):
                     "episode": e["episode"],
                 })
             seasons = sorted({e["season"] for e in show["episodes_list"]})
+            display_name = (ov.get("title") or "").strip() or info.get("name") or show["name"]
+            display_year = ov.get("year") or info.get("year")
+
             desc = f"📺 Series · {len(videos)} episode(s) · Season: {', '.join(map(str, seasons))}"
+            if display_year:
+                desc += f" · {display_year}"
+            res_set = show.get("res_set") or set()
+            c_set = show.get("container_set") or set()
+            badge_bits = []
+            if res_set:
+                badge_bits.append(max(res_set, key=get_resolution_score))
+            if c_set:
+                badge_bits.extend(sorted(c_set)[:2])
+            if show.get("is_split"):
+                badge_bits.append("Split/HLS")
+            if badge_bits:
+                desc += f"\n🏷 {' · '.join(badge_bits)}"
             if info.get("description"):
                 desc += f"\n\n{info['description'][:500]}"
 
@@ -869,13 +1356,13 @@ async def meta_handler(type: str, meta_id: str, api_key: str = ""):
                 "meta": {
                     "id": meta_id,
                     "type": "series",
-                    "name": info.get("name") or show["name"],
+                    "name": display_name,
                     "description": desc,
                     "poster": info.get("poster") or logo_url,
                     "background": info.get("background") or banner_url,
                     "logo": logo_url,
                     "genres": info.get("genres") or [],
-                    "releaseInfo": str(info.get("year") or ""),
+                    "releaseInfo": str(display_year or ""),
                     "videos": videos,
                 },
                 "cacheMaxAge": 0,
@@ -891,59 +1378,98 @@ async def meta_handler(type: str, meta_id: str, api_key: str = ""):
 
         first_msg = messages[0]
         first_fn = get_message_filename(first_msg)
+        first_cap = first_msg.caption or ""
+        first_media = getattr(first_msg, "video", None) or getattr(first_msg, "document", None) or getattr(first_msg, "audio", None)
+        first_mime = (getattr(first_media, "mime_type", None) or "") if first_media else ""
+        hls_ready = hls.is_available()
 
         if is_zip_entry and zip_entry_filename:
             file_name = zip_entry_filename
             zip_entries = await list_zip_files(tg_client_manager.client, messages)
             file_size = next((int(e.file_size or 0) for e in zip_entries if e.filename == zip_entry_filename), 0)
             description = f"💾 Telegram ZIP Entry\n📦 Size: {format_size(file_size)}\n📂 ZIP Archive: {first_fn}"
+            badge_line = _format_badges(
+                res=parse_video_resolution(file_name),
+                container=get_container_badge(file_name),
+                is_split=is_split,
+                part_count=len(messages),
+                hls_ready=hls_ready,
+            )
+            ov = get_media_override(file_name) or get_media_override(f"{first_fn} {first_cap}") or {}
         elif is_split:
             base_name, _ = parse_split_info(first_fn)
             file_name = base_name or first_fn
             total_size = sum(_media_size(x) for x in messages)
-            hls_tag = " · HLS Ready" if hls.is_available() else ""
+            hls_tag = " · HLS Ready" if hls_ready else ""
             description = (
                 f"💾 Telegram File (Split Parts: {len(messages)}{hls_tag})\n"
                 f"📦 Total Size: {format_size(total_size)}"
             )
+            badge_line = _format_badges(
+                res=parse_video_resolution(f"{file_name} {first_cap}"),
+                container=get_container_badge(file_name, first_mime),
+                is_split=True,
+                part_count=len(messages),
+                hls_ready=hls_ready,
+                hls_summary=format_hls_plan_summary(get_cached_hls_plan(chat_id, msg_ids_str)),
+            )
+            ov = get_media_override(f"{file_name} {first_cap}") or get_media_override(file_name) or {}
         else:
             file_name = first_fn
             total_size = _media_size(first_msg)
-            caption = first_msg.caption or ""
             description = (
-                f"💾 Telegram File\n📦 Size: {format_size(total_size)}\n💬 {caption}"
-                if caption and caption != file_name
+                f"💾 Telegram File\n📦 Size: {format_size(total_size)}\n💬 {first_cap}"
+                if first_cap and first_cap != file_name
                 else f"💾 Telegram File\n📦 Size: {format_size(total_size)}"
             )
+            badge_line = _format_badges(
+                res=parse_video_resolution(f"{file_name} {first_cap}"),
+                container=get_container_badge(file_name, first_mime),
+                hls_summary=format_hls_plan_summary(get_cached_hls_plan(chat_id, str(first_msg.id))),
+            )
+            ov = get_media_override(f"{file_name} {first_cap}") or get_media_override(file_name) or {}
+
+        if badge_line:
+            description = f"{description}\n🏷 {badge_line}"
 
         poster = logo_url
         background = banner_url
-        release_info = ""
+        title_guess, year_guess = meta_enricher.derive_title_year(file_name)
+        lookup_title = (ov.get("title") or "").strip() or (title_guess if title_guess and len(title_guess) >= 2 else "")
+        lookup_year = ov.get("year") if ov.get("year") else year_guess
+        release_info = str(ov["year"]) if ov.get("year") else ""
+
         try:
-            title_guess, year_guess = meta_enricher.derive_title_year(file_name)
-            if title_guess and len(title_guess) >= 2:
-                info = await meta_enricher.enrich(title_guess, type, year_guess)
+            if lookup_title and len(lookup_title) >= 2:
+                info = await meta_enricher.enrich(lookup_title, type, lookup_year)
                 if info:
                     poster = info.get("poster") or poster
                     background = info.get("background") or background
-                    if info.get("year"):
+                    if not release_info and info.get("year"):
                         release_info = str(info["year"])
                     bits = []
-                    if info.get("year"):
-                        bits.append(f"📆 {info['year']}")
+                    disp_year = ov.get("year") or info.get("year")
+                    if disp_year:
+                        bits.append(f"📆 {disp_year}")
                     if info.get("genres"):
                         bits.append(f"🎭 {', '.join(info['genres'][:6])}")
                     if bits:
                         description = f"{description}\n" + "\n".join(bits)
                     if info.get("description"):
                         description = f"{description}\n\n{info['description'][:400]}"
+                elif ov.get("year"):
+                    description = f"{description}\n📆 {ov['year']}"
         except Exception as e:
             logger.debug(f"Meta enrichment failed for {meta_id}: {e}")
 
+        if not release_info and year_guess:
+            release_info = str(year_guess)
+
+        display_name = (ov.get("title") or "").strip() or file_name
         meta = {
             "id": meta_id,
             "type": type,
-            "name": file_name,
+            "name": display_name,
             "description": description,
             "poster": poster,
             "background": background,
@@ -956,7 +1482,7 @@ async def meta_handler(type: str, meta_id: str, api_key: str = ""):
             season, episode = parse_season_episode(file_name)
             if season is None:
                 season, episode = 1, 1
-            meta["videos"] = [{"id": meta_id, "title": file_name, "season": season, "episode": episode}]
+            meta["videos"] = [{"id": meta_id, "title": display_name, "season": season, "episode": episode}]
 
         return {"meta": meta, "cacheMaxAge": 0}
     except Exception as e:
@@ -966,6 +1492,110 @@ async def meta_handler(type: str, meta_id: str, api_key: str = ""):
             return _cooldown_response(300, {"meta": {}}, detail="Telegram authentication error.")
         logger.error(f"Failed to generate metadata for {meta_id}: {e}")
         return {"meta": {}}
+
+
+def _append_direct_and_optional_hls_streams(
+    target: list,
+    chat_id,
+    msg,
+    file_name: str,
+    file_size: int,
+    resolution: str,
+    type_str: str,
+    actual_key: str,
+    subs: list,
+    with_sort_keys: bool = False,
+) -> None:
+    media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)
+    mime_type = (getattr(media, "mime_type", None) or "") if media else ""
+    cbadge = get_container_badge(file_name, mime_type)
+    hls_plan = get_cached_hls_plan(chat_id, str(msg.id))
+    hls_sum = format_hls_plan_summary(hls_plan)
+    extra_bits = [b for b in (cbadge, hls_sum) if b]
+    extra_suffix = f" · {' · '.join(extra_bits)}" if extra_bits else ""
+    qs = stream_qs(actual_key, type_str)
+    stream_url = f"{Config.ADDON_URL}/stream/file/{chat_id}/{msg.id}/{urllib.parse.quote(file_name, safe='')}{qs}"
+    entry = {
+        "name": f"▶ TG Play{_res_tag(resolution)}",
+        "title": f"{file_name}\n💾 Direct stream{extra_suffix} | 📦 {format_size(file_size)}",
+        "url": stream_url,
+        "subtitles": subs,
+        "behaviorHints": _behavior_hints(file_name, file_size),
+    }
+    if with_sort_keys:
+        entry.update({
+            "_res_score": get_resolution_score(resolution),
+            "_file_size": file_size,
+            "_group_size": file_size,
+            "_part_idx": 0,
+        })
+    target.append(entry)
+
+    audio_tracks = hls_plan.get("audio_tracks") or []
+    if hls.is_available() and isinstance(audio_tracks, list) and len(audio_tracks) > 1:
+        master_url = f"{Config.ADDON_URL}/stream/hls/{chat_id}/{msg.id}/master.m3u8{qs}"
+        master_meta = f"🎧 Multi-Audio HLS ({len(audio_tracks)} tracks){extra_suffix}"
+        hls_entry = {
+            "name": f"▶ TG Play [Multi-Audio HLS · {len(audio_tracks)} Tracks]{_res_tag(resolution)}",
+            "title": f"{file_name}\n{master_meta} | 📦 {format_size(file_size)}",
+            "url": master_url,
+            "subtitles": subs,
+            "behaviorHints": _behavior_hints(file_name, file_size),
+        }
+        if with_sort_keys:
+            hls_entry.update({
+                "_res_score": get_resolution_score(resolution),
+                "_file_size": file_size,
+                "_group_size": file_size,
+                "_part_idx": 0.5,
+            })
+        target.append(hls_entry)
+
+
+def _find_local_override_messages(imdb_id: str, media_type: str) -> tuple:
+    """Look up indexed local messages matching overrides for an IMDb ID with 0 Telegram RPCs."""
+    ov_matches = list_media_overrides_for_imdb(imdb_id, media_type)
+    if not ov_matches:
+        return [], []
+    _flush_albums_safe()
+    chat_ids = _configured_chat_ids_safe()
+    if not chat_ids:
+        return ov_matches, []
+
+    seen = set()
+    found = []
+    for ov in ov_matches:
+        mkey = str(ov.get("match_key") or "").strip()
+        if not mkey:
+            continue
+        try:
+            raw_rows = cache.channel_query_messages(chat_ids, mkey, limit=50) or []
+        except Exception:
+            raw_rows = []
+        for item in raw_rows:
+            msg = coerce_to_message(item)
+            if msg is None or not getattr(msg, "chat", None):
+                continue
+            key = (str(msg.chat.id), msg.id)
+            if key not in seen:
+                seen.add(key)
+                found.append(msg)
+    return ov_matches, found
+
+
+def _override_matches_imdb(file_name: str, caption: str, imdb_id: str, season=None, episode=None) -> tuple:
+    """Return (decision, override_dict) where decision is 'match', 'reject', or 'neutral'."""
+    ov = get_media_override(f"{file_name} {caption}") or get_media_override(file_name)
+    if not ov:
+        return "neutral", {}
+    ov_imdb = str(ov.get("imdb_id") or "").strip().lower()
+    if ov_imdb:
+        if ov_imdb != imdb_id.lower():
+            return "reject", ov
+        if season is not None and episode is not None and not matches_episode(file_name, season, episode):
+            return "reject", ov
+        return "match", ov
+    return "neutral", ov
 
 
 @app.get("/stream/{type}/{stream_id}.json")
@@ -990,6 +1620,8 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                 zip_entries = await list_zip_files(tg_client_manager.client, messages)
                 file_size = next((int(e.file_size or 0) for e in zip_entries if e.filename == zip_entry_filename), 0)
                 entry_res = parse_video_resolution(zip_entry_filename)
+                entry_cb = get_container_badge(zip_entry_filename)
+                entry_csuf = f" · {entry_cb}" if entry_cb else ""
                 stream_url = (
                     f"{Config.ADDON_URL}/stream/zip/{chat_id}/{msg_ids_str}/"
                     f"{urllib.parse.quote(zip_entry_filename, safe='')}{stream_qs(actual_key, type)}"
@@ -997,7 +1629,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                 subs = await find_subtitles_for_video(zip_entry_filename, api_key=actual_key)
                 streams.append({
                     "name": f"▶ TG ZIP Play{_res_tag(entry_res)}",
-                    "title": f"{zip_entry_filename}\n💾 Stream ZIP entry | 📦 {format_size(file_size)}",
+                    "title": f"{zip_entry_filename}\n💾 Stream ZIP entry{entry_csuf} | 📦 {format_size(file_size)}",
                     "url": stream_url,
                     "subtitles": subs,
                     "behaviorHints": _behavior_hints(zip_entry_filename, file_size),
@@ -1020,18 +1652,11 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     file_name = get_message_filename(msg)
                     file_size = _media_size(msg)
                     resolution = parse_video_resolution(f"{file_name} {msg.caption or ''}")
-                    stream_url = (
-                        f"{Config.ADDON_URL}/stream/file/{chat_id}/{msg.id}/"
-                        f"{urllib.parse.quote(file_name, safe='')}{stream_qs(actual_key, type)}"
-                    )
                     subs = await find_subtitles_for_video(file_name, api_key=actual_key)
-                    streams.append({
-                        "name": f"▶ TG Play{_res_tag(resolution)}",
-                        "title": f"{file_name}\n💾 Direct stream | 📦 {format_size(file_size)}",
-                        "url": stream_url,
-                        "subtitles": subs,
-                        "behaviorHints": _behavior_hints(file_name, file_size),
-                    })
+                    _append_direct_and_optional_hls_streams(
+                        streams, chat_id, msg, file_name, file_size, resolution, type, actual_key, subs,
+                        with_sort_keys=False,
+                    )
         except Exception as e:
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"streams": []})
@@ -1045,16 +1670,79 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
             return {"streams": []}
 
         try:
+            matcher = VideoMatcher()
+            ov_matches, ov_local_msgs = _find_local_override_messages(imdb_id, type)
+            if ov_local_msgs:
+                ov_streams = []
+                for item in group_tg_messages(ov_local_msgs):
+                    if isinstance(item, tuple):
+                        base_name, parts = item
+                        first_msg = parts[0]
+                        caption = first_msg.caption or ""
+                        decision, _ = _override_matches_imdb(base_name, caption, imdb_id, season, episode)
+                        if decision != "match":
+                            continue
+                        if not base_name.lower().endswith(".zip") and not is_video_file(base_name):
+                            updated = _ensure_video_ext_if_video_msg(first_msg, base_name)
+                            if is_video_file(updated):
+                                base_name = updated
+                            else:
+                                continue
+                        resolution = parse_video_resolution(f"{base_name} {caption}")
+                        built = await build_streams_for_split(
+                            first_msg.chat.id,
+                            parts,
+                            base_name,
+                            type,
+                            actual_key,
+                            res_label=resolution,
+                            cached_messages=ov_local_msgs,
+                        )
+                        ov_streams.extend(built)
+                    else:
+                        msg = item
+                        file_name = get_message_filename(msg)
+                        caption = msg.caption or ""
+                        if not is_video_file(file_name) and not file_name.lower().endswith(".zip"):
+                            file_name = _ensure_video_ext_if_video_msg(msg, file_name)
+                        decision, _ = _override_matches_imdb(file_name, caption, imdb_id, season, episode)
+                        if decision != "match" or not is_video_file(file_name):
+                            continue
+                        file_size = _media_size(msg)
+                        resolution = parse_video_resolution(f"{file_name} {caption}")
+                        subs = await find_subtitles_for_video(
+                            file_name, api_key=actual_key, cached_messages=ov_local_msgs
+                        )
+                        _append_direct_and_optional_hls_streams(
+                            ov_streams, msg.chat.id, msg, file_name, file_size, resolution, type, actual_key, subs,
+                            with_sort_keys=True,
+                        )
+                if ov_streams:
+                    ov_streams.sort(
+                        key=lambda s: (
+                            s.get("_res_score", 0),
+                            s.get("_group_size", s.get("_file_size", 0)),
+                            -s.get("_part_idx", 0),
+                        ),
+                        reverse=True,
+                    )
+                    for s in ov_streams:
+                        streams.append(_strip_internal_stream_keys(s))
+                    return {"streams": streams, "cacheMaxAge": 0}
+
             meta = await get_metadata_from_cinemeta(type, imdb_id)
             movie_name = meta.get("name")
+            if not movie_name and ov_matches:
+                movie_name = (ov_matches[0].get("title") or "").strip()
             year = None
             if meta.get("year"):
                 ym = _YEAR_ANY_RE.search(str(meta["year"]))
                 if ym:
                     year = int(ym.group(1))
+            if year is None and ov_matches and ov_matches[0].get("year"):
+                year = ov_matches[0]["year"]
 
             if movie_name:
-                matcher = VideoMatcher()
                 if type == "series" and season is not None and episode is not None:
                     queries = matcher.make_series_search_queries(movie_name, season, episode)
                 else:
@@ -1103,14 +1791,32 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                         first_msg = parts[0]
                         caption = first_msg.caption or ""
 
-                        score = matcher.calculate_match_score(
-                            filename=base_name,
-                            caption=caption,
-                            title=movie_name,
-                            year=year,
-                            season=season,
-                            episode=episode,
-                        )
+                        decision, ov = _override_matches_imdb(base_name, caption, imdb_id, season, episode)
+                        if decision == "reject":
+                            continue
+                        if decision == "match":
+                            score = 100
+                        else:
+                            score = matcher.calculate_match_score(
+                                filename=base_name,
+                                caption=caption,
+                                title=movie_name,
+                                year=year,
+                                season=season,
+                                episode=episode,
+                            )
+                            if ov.get("title"):
+                                score = max(
+                                    score,
+                                    matcher.calculate_match_score(
+                                        filename=ov["title"],
+                                        caption=caption,
+                                        title=movie_name,
+                                        year=ov.get("year") or year,
+                                        season=season,
+                                        episode=episode,
+                                    ),
+                                )
                         if score < matcher.score_threshold:
                             continue
 
@@ -1154,14 +1860,32 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                         if not is_video_file(file_name) and not file_name.lower().endswith(".zip"):
                             file_name = _ensure_video_ext_if_video_msg(msg, file_name or movie_name)
 
-                        score = matcher.calculate_match_score(
-                            filename=file_name,
-                            caption=caption,
-                            title=movie_name,
-                            year=year,
-                            season=season,
-                            episode=episode,
-                        )
+                        decision, ov = _override_matches_imdb(file_name, caption, imdb_id, season, episode)
+                        if decision == "reject":
+                            continue
+                        if decision == "match":
+                            score = 100
+                        else:
+                            score = matcher.calculate_match_score(
+                                filename=file_name,
+                                caption=caption,
+                                title=movie_name,
+                                year=year,
+                                season=season,
+                                episode=episode,
+                            )
+                            if ov.get("title"):
+                                score = max(
+                                    score,
+                                    matcher.calculate_match_score(
+                                        filename=ov["title"],
+                                        caption=caption,
+                                        title=movie_name,
+                                        year=ov.get("year") or year,
+                                        season=season,
+                                        episode=episode,
+                                    ),
+                                )
                         if score < matcher.score_threshold:
                             continue
 
@@ -1188,6 +1912,8 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                                         if entry_score < matcher.score_threshold:
                                             continue
                                         entry_res = parse_video_resolution(entry.filename)
+                                        entry_cb = get_container_badge(entry.filename)
+                                        entry_csuf = f" · {entry_cb}" if entry_cb else ""
                                         entry_sz = int(getattr(entry, "file_size", 0) or 0)
                                         stream_url = (
                                             f"{Config.ADDON_URL}/stream/zip/{chat_id}/{msg.id}/"
@@ -1198,7 +1924,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                                         )
                                         valid_streams.append({
                                             "name": f"▶ TG ZIP Play{_res_tag(entry_res)}",
-                                            "title": f"{entry.filename}\n💾 Stream ZIP entry | 📦 {format_size(entry_sz)}",
+                                            "title": f"{entry.filename}\n💾 Stream ZIP entry{entry_csuf} | 📦 {format_size(entry_sz)}",
                                             "url": stream_url,
                                             "subtitles": subs,
                                             "behaviorHints": _behavior_hints(entry.filename, entry_sz),
@@ -1213,26 +1939,15 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                         if not is_zip:
                             if not is_video_file(file_name):
                                 continue
-                            stream_url = (
-                                f"{Config.ADDON_URL}/stream/file/{chat_id}/{msg.id}/"
-                                f"{urllib.parse.quote(file_name, safe='')}{stream_qs(actual_key, type)}"
-                            )
                             subs = await find_subtitles_for_video(
                                 file_name, api_key=actual_key, cached_messages=tg_results_flat
                             )
-                            valid_streams.append({
-                                "name": f"▶ TG Play{_res_tag(resolution)}",
-                                "title": f"{file_name}\n💾 Telegram File | 📦 {format_size(file_size)}",
-                                "url": stream_url,
-                                "subtitles": subs,
-                                "behaviorHints": _behavior_hints(file_name, file_size),
-                                "_res_score": get_resolution_score(resolution),
-                                "_file_size": file_size,
-                                "_group_size": file_size,
-                                "_part_idx": 0,
-                            })
+                            _append_direct_and_optional_hls_streams(
+                                valid_streams, chat_id, msg, file_name, file_size, resolution, type, actual_key, subs,
+                                with_sort_keys=True,
+                            )
 
-                # Keep Full HLS / raw split first, then Part 1, Part 2, ..., Part 10 in strict numeric order
+                # Keep Full HLS / raw split first, then Multi-Audio HLS, then Part 1..N in strict numeric order
                 valid_streams.sort(
                     key=lambda s: (
                         s.get("_res_score", 0),
@@ -1302,21 +2017,35 @@ async def subtitles_handler(type: str, id: str, request: Request, extra: str = N
             if video_filename:
                 subtitles = await find_subtitles_for_video(video_filename, api_key=actual_key)
             else:
-                meta = await get_metadata_from_cinemeta(type, imdb_id)
-                movie_name = meta.get("name")
-                if movie_name:
-                    tg_results = await tg_client_manager.search_messages(query=movie_name, limit=50)
-                    for msg in tg_results:
-                        fn = get_message_filename(msg)
-                        if type == "series" and season is not None and episode is not None:
-                            if not matches_episode(fn, season, episode):
-                                continue
+                _, ov_local_msgs = _find_local_override_messages(imdb_id, type)
+                for msg in ov_local_msgs:
+                    fn = get_message_filename(msg)
+                    if type == "series" and season is not None and episode is not None:
+                        if not matches_episode(fn, season, episode):
+                            continue
+                    if is_video_file(fn):
                         video_filename = fn
                         break
-                    if video_filename:
-                        subtitles = await find_subtitles_for_video(
-                            video_filename, api_key=actual_key, cached_messages=tg_results
-                        )
+                if video_filename:
+                    subtitles = await find_subtitles_for_video(
+                        video_filename, api_key=actual_key, cached_messages=ov_local_msgs
+                    )
+                else:
+                    meta = await get_metadata_from_cinemeta(type, imdb_id)
+                    movie_name = meta.get("name")
+                    if movie_name:
+                        tg_results = await tg_client_manager.search_messages(query=movie_name, limit=50)
+                        for msg in tg_results:
+                            fn = get_message_filename(msg)
+                            if type == "series" and season is not None and episode is not None:
+                                if not matches_episode(fn, season, episode):
+                                    continue
+                            video_filename = fn
+                            break
+                        if video_filename:
+                            subtitles = await find_subtitles_for_video(
+                                video_filename, api_key=actual_key, cached_messages=tg_results
+                            )
         except Exception as e:
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"subtitles": []})

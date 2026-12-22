@@ -31,16 +31,17 @@ Found a bug, or something in this guide confusing? Please open an Issue. Pull re
 
 ## Key Features
 
-- **Web setup wizard** — deploy it, open `/configure` in your browser, set an owner password, fill in a form (including core anti-ban safety settings). Environment variables are optional when using persistent storage.
-- **Home screen catalogs with genre rows** — your channel shows up as organized video catalogs in Stremio, and the home page gets genre rows (Action, Drama, Sci-Fi, Documentary and so on) for easy browsing.
+- **Web setup wizard** — deploy it, open `/configure` in your browser, set an owner password, fill in a form (including anti-ban safety and tuning settings), inspect live index/cooldown/health telemetry, manage manual title/IMDb overrides, run cooldown-gated channel resync or non-destructive search-cache clearing, copy your manifest URL right after saving, and export/import secret-free tuning JSON.
+- **Recently Added, smart filters & channel-scoped catalogs** — your library includes a **Recently Added** row (`tg-recent`), genre rows, local quality/container filters (`4K`, `1080p`, `720p`, `480p`, `MKV`, `MP4`, `Split/HLS`, `Newest`, `By Size`), and neutral channel-scoped catalog rows (`Channel 1`, `Channel 2`, ...) when multiple channels are configured without exposing private channel IDs.
 - **Videos grouped the right way** — multi-part and episodic videos are grouped cleanly under one title card with numerically sorted part/episode lists (`Part 1` .. `Part 10`), instead of appearing as a pile of loose files.
+- **Fast local-first search (FTS5)** — indexed uploads live in SQLite FTS5 (`unicode61 remove_diacritics 2`) with prefix, multi-token, accent/apostrophe folding, conservative typo fallback, automatic fallback to `LIKE` when FTS5 is unavailable, and a configurable metadata budget (`FAST_SEARCH_BUDGET_S`) so cold external lookups never stall searches.
 - **Posters and titles in your language** — add a free TMDB key, set `TMDB_LANGUAGE` (say `hi-IN` or `es-ES`), and posters, titles and descriptions come back in that language, backed by rate-limited caching so TMDB/Cinemeta aren't hammered.
-- **Survives restarts** — searches, file details, negative-cached misses, posters, watch progress and wizard sessions live in a SQLite database file (with WAL mode and corruption recovery), so restarts don't wipe state or repeat lookups against Telegram.
+- **Survives restarts** — searches, file details, negative-cached misses, posters, watch progress, manual overrides, per-channel sync cursors and wizard sessions live in a SQLite database file (with WAL mode and corruption recovery), so restarts don't wipe state or repeat lookups against Telegram.
 - **Continue Watching** — pause a video halfway, come back tomorrow, and resume seamlessly right from the Continue Watching row on the home screen (deduplicated per series).
 - **Play logs in a Telegram channel (optional)** — every play, seek and stop can be posted to a log channel of your choice, with your local date, time, year and total play count.
 - **Rate limiting per visitor (optional)** — off by default. Sharing your addon link with friends or a group? Flip one switch so nobody can hog all the bandwidth (with proxy-header trust opt-in via `TRUST_PROXY_HEADERS`).
-- **Split files play as one (HLS stitching + individual parts)** — big videos uploaded in parts (Telegram caps uploads at 2GB for regular accounts, 4GB for Premium) are offered both as one continuous combined HLS stream (powered by `ffmpeg`/`ffprobe` with unified audio & monotonic timestamps) and as individual selectable parts.
-- **Hardened anti-ban protections** — always-on Telegram RPC pacing, concurrent media caps, global FloodWait/SlowmodeWait circuit breaker, fatal auth stop, singleflight deduplication, negative caching, and passive real-time channel indexing.
+- **Split files with multi-audio, subtitles & chapters (HLS)** — big videos uploaded in parts (Telegram caps uploads at 2GB for regular accounts, 4GB for Premium) are offered as both a stitched HLS stream (powered by `ffmpeg`/`ffprobe` with unified audio & monotonic timestamps, plus `master.m3u8` multi-audio switching, embedded WebVTT subtitle extraction, and `chapters.json` across parts) and individual selectable parts.
+- **Hardened anti-ban protections** — always-on Telegram RPC pacing, adaptive DC backoff on repeated floods, concurrent media caps, global FloodWait/SlowmodeWait circuit breaker, fatal auth stop, singleflight deduplication, negative caching, album (`media_group_id`) debouncing, passive real-time channel indexing, and one-shot cooldown-gated gap catch-up sync.
 
 ---
 
@@ -99,9 +100,11 @@ Grouped by the stuff you'd actually care about, not the order I wrote the code i
 
 ### Your library inside Stremio
 
-**Catalog rows on the home screen.** The addon registers dedicated catalogs for your video collections alongside Continue Watching rows. Only real video files are listed — subtitle and audio files that happen to sit in the channel are filtered out automatically, so you never get a stray `.srt` file cluttering your video catalogs.
+**Catalog rows on the home screen.** The addon registers dedicated catalogs for your video collections, a **Recently Added** row (`tg-recent`, newest-first from the local SQLite index with zero extra Telegram calls), and Continue Watching rows. When `ENABLE_CHANNEL_CATALOGS=true` and multiple channels are configured, neutral channel-scoped rows (`tg-ch-1`, `tg-ch-2`, ...) are added without exposing private channel IDs in `manifest.json`. Only real video files are listed — subtitle and audio files that happen to sit in the channel are filtered out automatically, so you never get a stray `.srt` file cluttering your video catalogs.
 
-**Genre rows.** The addon advertises the standard genres (Action, Adventure, Animation, Comedy, Crime, Documentary, Drama, Family, Fantasy, History, Horror, Music, Mystery, Romance, Science Fiction, Thriller, War, Western). Once your files are matched to their titles, Stremio's home page fills up with genre-filtered rows for your library.
+**Smart filters & genre rows.** Alongside standard genres, `tg-movies`, `tg-series`, `tg-recent`, and channel-scoped catalogs expose local smart filters (`4K`, `1080p`, `720p`, `480p`, `MKV`, `MP4`, `Split/HLS`, `Newest`, `By Size`) evaluated purely from parsed local metadata, container extensions, split counts, timestamps, and sizes (zero extra API calls).
+
+**Fast local-first search (FTS5) & manual overrides.** Indexed uploads are searchable via SQLite FTS5 (`unicode61 remove_diacritics 2`) with prefix matching, accent/apostrophe folding, conservative typo fallback, and automatic fallback to `LIKE` if FTS5 is unavailable. During catalog search, cached TMDB/Cinemeta hits return immediately while cold metadata fetches are capped by `FAST_SEARCH_BUDGET_S`. Manual title/IMDb overrides saved in `/configure` let you pin clean display titles, years, and IMDb IDs (`tt...`) for ambiguous personal uploads with zero Telegram RPCs.
 
 **Multi-part and episodic videos grouped properly.** Files like `Demo Series S01E01.mkv`, `Demo Series S01E02.mkv` or `My Video Part 1.mp4` become one entry with an organized episode and part list. If the same part exists in multiple copies or resolutions, the highest resolution file wins. Split parts are stitched together automatically.
 
@@ -109,23 +112,23 @@ Grouped by the stuff you'd actually care about, not the order I wrote the code i
 
 ### Playback
 
-**Split files become one continuous video.** Telegram caps uploads at 2GB (regular accounts) or 4GB (Premium), so long videos often get uploaded in chunks — `My_Video.mkv.001`, `My_Video.mkv.002`, `My_Video.part1.mkv`, `My_Video.Part.1.of.2.mp4`, `1of2`, `(1/2)` and friends. The addon recognizes these patterns, exposes **both** a combined HLS stream (stitched on the fly with `ffmpeg`/`ffprobe`, unified audio parameters, monotonic timestamps and discontinuity markers) and the individual parts sorted numerically (`Part 1/N` .. `Part N/N`). More detail [below](#split-file-playback).
+**Split files become one continuous video.** Telegram caps uploads at 2GB (regular accounts) or 4GB (Premium), so long videos often get uploaded in chunks — `My_Video.mkv.001`, `My_Video.mkv.002`, `My_Video.part1.mkv`, `My_Video.Part.1.of.2.mp4`, `1of2`, `(1/2)` and friends. The addon recognizes these patterns, exposes **both** a combined HLS stream (stitched on the fly with `ffmpeg`/`ffprobe`, unified audio parameters, monotonic timestamps, discontinuity markers, multi-audio `master.m3u8` switching when multiple tracks exist, embedded WebVTT subtitle extraction, and `chapters.json`) and the individual parts sorted numerically (`Part 1/N` .. `Part N/N`). More detail [below](#split-file-playback).
 
 **Instant seeking.** Full range request support end to end (HTTP 206) for direct streams and individual parts, plus segment-level seeking on stitched HLS playlists.
 
 **Stream links that don't die mid-video.** Telegram file references expire after a few hours. If a stream hits `FileReferenceExpired`, the addon refreshes it safely with a cooldown (`TG_FILE_REF_REFRESH_COOLDOWN`) so playback recovers without hammering Telegram.
 
-**Subtitles picked up automatically.** Drop `.srt`, `.vtt` or `.ass` files next to your videos in the channel and they appear in Stremio's subtitle menu. They're offered as subtitles only — never as playable items in your catalogs.
+**Companion & embedded subtitles.** Drop `.srt` or `.vtt` companion files next to your videos in the channel and they are discovered automatically from the local index with zero extra Telegram RPCs (matching both exact video stem and split-stripped stem), while `.ass` uploads are also supported via standard lookup. For HLS streams with embedded text subtitle tracks (`subrip`/`srt`/`webvtt`/`ass`/`ssa`/`mov_text`), the addon exposes offset-aligned WebVTT playlists (`subs/<idx>.m3u8`, `subs/<idx>.vtt`) on demand.
 
 **ZIP archives — possible, but I don't recommend it.** You can play videos stored inside a `.zip` (including split ones like `.zip.001` / `.zip.002`). The catch: seeking doesn't work, startup is slow, and it's heavy on the server. If you care about the details, read the [ZIP section](#zip-support-read-this-before-uploading) — otherwise, just upload files directly.
 
 ### Safety and control
 
-**The `/configure` wizard.** A password-protected web page where you set up everything — Telegram keys, channels, TMDB, timezone, rate limits, and core anti-ban settings — from a form, with a live connection test before saving. Set `DISABLE_WIZARD=true` to disable it entirely. It's described in full [in its own section](#the-configuration-wizard), because it's the part most people will use.
+**The `/configure` wizard.** A password-protected web page where you set up everything — Telegram keys, channels, TMDB, timezone, rate limits, anti-ban & tuning settings, manual overrides, live health telemetry, and secret-free tuning export/import — with a live connection test before saving. Set `DISABLE_WIZARD=true` to disable it entirely. It's described in full [in its own section](#the-configuration-wizard), because it's the part most people will use.
 
-**Always-on anti-ban protections.** Hammering Telegram's API is how accounts end up restricted. Regardless of `RATE_LIMIT_ENABLED`, the addon serves repeat lookups from SQLite first, negative-caches missing results (`NEGATIVE_CACHE_TTL`), coalesces duplicate concurrent lookups (singleflight), paces RPCs (`TG_MIN_RPC_GAP`) and chunk reads (`TG_MIN_CHUNK_GAP`), caps concurrent DC media downloads (`TG_MAX_CONCURRENT_MEDIA`), pauses all RPCs during a `FloodWait`/`SlowmodeWait` circuit breaker, halts cleanly on fatal auth/ban errors, and indexes new channel posts passively via event handlers rather than polling loops. TMDB and Cinemeta metadata lookups are also rate-limited, retried with `Retry-After` backoff, and negative-cached.
+**Always-on anti-ban protections.** Hammering Telegram's API is how accounts end up restricted. Regardless of `RATE_LIMIT_ENABLED`, the addon serves repeat lookups from SQLite first, negative-caches missing results (`NEGATIVE_CACHE_TTL`), coalesces duplicate concurrent lookups (singleflight), paces RPCs (`TG_MIN_RPC_GAP`) and chunk reads (`TG_MIN_CHUNK_GAP`), applies **adaptive DC backoff** (relaxing the effective RPC gap when repeated floods occur and decaying gradually after clean RPCs), caps concurrent DC media downloads (`TG_MAX_CONCURRENT_MEDIA`), pauses all RPCs during a `FloodWait`/`SlowmodeWait` circuit breaker, halts cleanly on fatal auth/ban errors, debounces `media_group_id` album bursts (`ALBUM_DEBOUNCE_S`, flushed automatically on search/recent/stop), indexes new channel posts passively via event handlers rather than polling loops, and schedules at most one cooldown-gated gap catch-up sync (`ENABLE_GAP_SYNC`) when message ID gaps appear. TMDB and Cinemeta metadata lookups are also rate-limited, retried with `Retry-After` backoff, and negative-cached.
 
-**Health & status endpoints.** `GET /health` exposes unauthenticated liveness/degraded status (with `Retry-After` during cooldowns — no secrets, paths, or channel contents) for Docker/Render healthchecks. `GET /status` exposes safe aggregate stats (protected by `API_KEY` when configured).
+**Health & status endpoints.** `GET /health` exposes unauthenticated liveness/degraded status (`ffmpeg_available`, `effective_rpc_gap`, `backoff_warning`, and `backoff_message`, plus `Retry-After` during cooldowns — no secrets, paths, filenames, or channel contents) for Docker/Render healthchecks. `GET /status` exposes safe aggregate stats (`hls`, `streaming`, `metadata`, sanitized per-channel cursor summaries, `fts_enabled`, and `overrides_count`, protected by `API_KEY` when configured).
 
 **Rate limiting you control.** Off by default — your personal instance, your call. If you ever share the addon link with a group, turn it on (one checkbox in the wizard or `RATE_LIMIT_ENABLED=true`) and each visitor gets their own budget: 120 API requests per minute and 600 media range / HLS segment requests per minute (generous so normal playback never trips it). Exceeding it returns HTTP 429 with CORS headers and `Retry-After`. Behind a reverse proxy (Traefik, Nginx, Render, Heroku), enable `TRUST_PROXY_HEADERS=true` so real visitor IPs are read from the rightmost proxy hop (`TRUST_PROXY_HOPS`).
 
@@ -156,14 +159,21 @@ This is the part designed for people who don't want to touch config files, and i
 1. Deploy the addon with no configuration at all (on platforms with persistent disk/volumes).
 2. Open `https://your-deployed-url/configure` in a browser.
 3. **On first visit** (only when no `data/config.json` and no credentials exist in env vars) the page asks you to *claim* it by setting an owner password (minimum 6 characters). From that moment on, only that password opens the page.
-4. Fill in the form: API ID and Hash, your session string (or bot token), your channel IDs, optional extras (TMDB key and language, log channel, timezone, manifest `API_KEY`, rate limit toggle, cache TTL), and **Section 6: Advanced & anti-ban safety** (`TG_MIN_RPC_GAP`, `TG_MAX_CONCURRENT_MEDIA`, `TG_SYNC_COOLDOWN`, `NEGATIVE_CACHE_TTL`, `TRUST_PROXY_HEADERS`).
+4. Fill in the form: API ID and Hash, your session string (or bot token), your channel IDs, optional extras (TMDB key and language, log channel, timezone, manifest `API_KEY`, rate limit toggle, cache TTL), and **Section 6: Advanced & anti-ban safety** (`TG_MIN_RPC_GAP`, `TG_MAX_CONCURRENT_MEDIA`, `TG_SYNC_COOLDOWN`, `NEGATIVE_CACHE_TTL`, `FAST_SEARCH_BUDGET_S`, `ALBUM_DEBOUNCE_S`, `ENABLE_CHANNEL_CATALOGS`, `ENABLE_GAP_SYNC`, `TRUST_PROXY_HEADERS`).
 5. Hit **Test Telegram connection**. It checks your credentials against Telegram (cooldown-protected and rate-limited against spam) and tells you who you're logged in as. Takes about 15 seconds.
-6. Hit **Save & apply**. The settings are validated, written atomically (`0600`) to `data/config.json`, and the Telegram client restarts with the new values — no redeploy, no rebuild, no waiting.
+6. Hit **Save & apply**. The settings are validated, written atomically (`0600`) to `data/config.json`, the Telegram client restarts with the new values, and a copyable **Addon Manifest URL** box appears right away (`/<api_key>/manifest.json` or `/manifest.json`, with clipboard fallback).
 
-The page also shows cache stats and has a **Clear persistent cache** button (preserves your active wizard login session), plus a logout button for shared computers.
+Built-in wizard tools (all auth-protected, with CSRF enforcement on every mutation):
+
+- **Live Index, Cooldown & Health card (`GET /configure/health`):** zero-RPC view of indexed messages, FTS5 status, per-channel cursor counts/timestamps (no private chat IDs), active FloodWait or adaptive backoff warnings, active HLS sessions, cache/temp byte usage, and `ffmpeg` availability.
+- **Manual Title & IMDb Overrides (`GET/POST/DELETE /configure/overrides`):** map ambiguous personal filenames or keywords to a clean title, year, media type (`movie`/`series`), notes, or IMDb ID (`tt...`).
+- **Cooldown-gated Resync (`POST /configure/resync`):** runs an incremental `sync_channels(force=False)` scan while strictly enforcing `TG_SYNC_COOLDOWN` and FloodWait breakers (returns HTTP 429 + `Retry-After` if on cooldown).
+- **Non-destructive Clear Search Cache (`POST /configure/clear-search-cache`):** clears only search and negative caches while preserving watch history, Continue Watching, manual overrides, indexed messages, and wizard sessions.
+- **Clear Persistent Cache (`POST /configure/clear-cache`):** full cache/history/index reset (still preserves active wizard login sessions).
+- **Secret-free Tuning Export/Import (`GET /configure/export`, `POST /configure/import`):** exports and imports strictly non-secret tuning keys (`EXPORTABLE_KEYS`); credentials, tokens, passwords, channel IDs, hostnames, and `DISABLE_WIZARD` are never exported and are silently ignored on import.
 
 > [!TIP]
-> **Uploaded new videos to your channel?** New channel posts are indexed automatically in real time, and Telegram search results are cached for 30 minutes (`CACHE_TTL=1800`) to keep requests fast and prevent rate limits. If you need to force a clean slate, click **Clear persistent cache** in the wizard.
+> **Uploaded new videos to your channel?** New channel posts are indexed automatically in real time (with album burst coalescing via `ALBUM_DEBOUNCE_S`), and Telegram search results are cached for 30 minutes (`CACHE_TTL=1800`) to keep requests fast and prevent rate limits. Use **Clear search cache** for a non-destructive refresh, **Resync channels** after offline gaps, or **Clear persistent cache** only for a full reset.
 
 > [!IMPORTANT]
 > **Claim the wizard yourself, right after deploying.** If you deploy without setting `CONFIG_PASSWORD` or any Telegram credentials, the *first person* who opens `/configure` gets to claim it. If you'd rather be safe from the start, set `CONFIG_PASSWORD` as an env var (skipping the claim step entirely) or set `DISABLE_WIZARD=true` to disable `/configure` completely.
@@ -189,7 +199,7 @@ If Telegram's 2GB/4GB upload cap forced you to upload a long video in parts, the
 
 What happens under the hood: distinct parts are deduplicated, grouped carefully (avoiding accidental merges across different resolutions/video MIME types), and sorted strictly numerically (`Part 1` .. `Part 10`). You get **both** stream choices in Stremio:
 
-1. **Combined HLS stream (`[HLS · N Parts]`):** uses a rolling `ffmpeg`/`ffprobe` HLS pipeline (`-f hls -muxdelay 0 -muxpreload 0`) with MP4 `ctts`/`elst` and MKV Cues/tail duration probing, `EXT-X-DISCONTINUITY` between parts, and unified cross-part audio (stream-copied only when all parts share identical TS-safe codec/sample-rate/channels, otherwise transcoded consistently to AAC 48 kHz stereo). Runaway/abandoned `ffmpeg` processes are killed and reaped automatically on disconnect or timeout, with bounded disk/runahead backpressure.
+1. **Combined HLS stream (`[HLS · N Parts]`):** uses a rolling `ffmpeg`/`ffprobe` HLS pipeline (`-f hls -muxdelay 0 -muxpreload 0`) with MP4 `ctts`/`elst` and MKV Cues/tail duration probing, `EXT-X-DISCONTINUITY` between parts, and unified cross-part audio (stream-copied only when all parts share identical TS-safe codec/sample-rate/channels, otherwise transcoded consistently to AAC 48 kHz stereo). The default `playlist.m3u8` endpoint also supports `?a=<idx>` audio-track selection; when multiple audio tracks exist, an extra Multi-Audio HLS stream pointing to `master.m3u8` (`#EXT-X-VERSION:4` with `#EXT-X-MEDIA` audio and subtitle renditions) is offered. Embedded text subtitles are served as offset-aligned WebVTT via `subs/<idx>.m3u8` and `subs/<idx>.vtt`, and chapter markers from MP4 `chpl`, MKV EBML `Chapters`, or `ffprobe` are served at `chapters.json`. Runaway/abandoned `ffmpeg` processes are killed and reaped automatically on disconnect or timeout, with bounded disk/runahead backpressure.
 2. **Individual part streams (`Part 1/N`, `Part 2/N`, ...):** direct HTTP 206 byte-range streams if you prefer playing one part directly without `ffmpeg`.
 
 > [!NOTE]
@@ -351,6 +361,10 @@ You can set core options through the [wizard](#the-configuration-wizard) or via 
 | `TG_SYNC_COOLDOWN` | No | `120` (`30–86400`) | Minimum interval between channel sync scans in seconds. |
 | `TG_INITIAL_SYNC_LIMIT` | No | `200` (`1–500`) | `(env only)` Max messages fetched during initial channel backfill. |
 | `TG_INCREMENTAL_SYNC_LIMIT` | No | `40` (`1–200`) | `(env only)` Max messages fetched during incremental channel sync. |
+| `FAST_SEARCH_BUDGET_S` | No | `1.5` (`0.2–15.0`) | Time cap in seconds for cold TMDB/Cinemeta enrichment during catalog search. |
+| `ENABLE_CHANNEL_CATALOGS` | No | `true` | Expose neutral channel-scoped catalog rows (`tg-ch-1`, `tg-ch-2`, ...) when multiple channels are configured. |
+| `ALBUM_DEBOUNCE_S` | No | `0.75` (`0.0–5.0`) | Debounce delay in seconds to coalesce `media_group_id` album writes (flushed on search/recent/stop). |
+| `ENABLE_GAP_SYNC` | No | `true` | Run one-shot cooldown-gated gap catch-up sync when message ID gaps are detected. |
 | `DATA_DIR` | No | `./data` | `(env only)` Where the SQLite cache and wizard config live. Mount it as a volume to survive restarts. |
 | `PORT` | No | `7860` (`1–65535`) | `(env only)` Server port. |
 | `AUTO_UPDATE` | No | `false` | `(env only, Docker/Spaces)` Optionally pulls latest code on container restart (fails open with a warning). |
@@ -454,8 +468,9 @@ Then add `- apps/stremio-telegram-debrid/compose.yaml` under the `include:` sect
 - **Check file names:** The addon matches files by reading captions and clean names. Check the [naming guide](#naming-and-matching-guide) — e.g. `My_Video_2025_1080p.mkv` or `Demo_Series_S01E01.mkv`.
 - **Check channel ID:** Private channels must start with `-100` (e.g. `-1001234567890`). See [how to find your channel ID](#one-time-setup-find-your-channel-id).
 - **Check bot permissions:** If using a bot token instead of a user session, the bot *must* be added as an administrator in the private channel.
-- **Check health:** Open `https://your-deployed-url/health` to verify whether the addon is healthy or currently in a Telegram FloodWait cooldown.
-- **Clear cache:** If you uploaded new files recently, click **Clear persistent cache** in `/configure` or wait for `CACHE_TTL` (default 30 mins) to expire.
+- **Check health:** Open `https://your-deployed-url/health` (or the live health card inside `/configure`) to verify whether FTS5, `ffmpeg`, or Telegram cooldown/adaptive backoff are active.
+- **Wrong title or missing IMDb match:** Add a rule under **Manual title & IMDb overrides** in `/configure` to map a filename/caption keyword to the right display title, year, or IMDb ID.
+- **Refresh search or missed uploads:** Click **Clear search cache** in `/configure` (preserves watch history, Continue Watching, overrides, and indexed messages), or click **Resync channels** after offline gaps (cooldown-gated). Use **Clear persistent cache** only for a full reset.
 - **Check connection:** Open `/configure` and click **Test Telegram connection** to verify your credentials are alive and responding.
 
 ---
