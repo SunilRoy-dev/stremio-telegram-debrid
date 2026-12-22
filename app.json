@@ -7,11 +7,12 @@
     "stremio",
     "telegram",
     "proxy",
-    "stream"
+    "stream",
+    "hls"
   ],
   "env": {
     "API_ID": {
-      "description": "Your Telegram API ID from my.telegram.org",
+      "description": "Your Telegram API ID from my.telegram.org (required on Heroku since dyno storage is ephemeral)",
       "required": true
     },
     "API_HASH": {
@@ -31,23 +32,31 @@
       "required": false
     },
     "API_KEY": {
-      "description": "Optional key to secure your manifest URL with ?api_key=...",
+      "description": "Optional key to secure your manifest URL at /<key>/manifest.json",
       "required": false
     },
     "ADDON_URL": {
-      "description": "The URL where this app is deployed (e.g. https://myapp.herokuapp.com)",
+      "description": "The public URL where this app is deployed (e.g. https://myapp.herokuapp.com)",
       "required": true
     },
     "LOG_CHANNEL_ID": {
-      "description": "Optional Telegram channel ID where play/seek/stop logs are recorded (with region time, date, year and play counts)",
+      "description": "Optional Telegram channel ID where play/seek/stop logs are recorded",
       "required": false
     },
     "TIMEZONE": {
       "description": "Timezone for play logs (e.g. Asia/Kolkata or UTC+05:30, default: UTC)",
       "required": false
     },
+    "WATCH_LOG_EVENTS": {
+      "description": "Log start/seek/stop events for Continue Watching and Telegram logs (true/false, default: true)",
+      "required": false
+    },
     "CONFIG_PASSWORD": {
-      "description": "Password that protects the /configure web setup wizard (set once, then configure everything from the browser)",
+      "description": "Password that protects the /configure web setup wizard",
+      "required": false
+    },
+    "DISABLE_WIZARD": {
+      "description": "Set to true to completely disable the /configure web wizard (default: false)",
       "required": false
     },
     "TMDB_API_KEY": {
@@ -58,20 +67,52 @@
       "description": "Language for TMDB posters/titles, e.g. hi-IN, es-ES (default: en-US)",
       "required": false
     },
+    "CACHE_TTL": {
+      "description": "Search cache TTL in seconds (min 60, max 604800, default: 1800)",
+      "required": false
+    },
+    "NEGATIVE_CACHE_TTL": {
+      "description": "Missing/404 lookup cache TTL in seconds (min 15, max 86400, default: 300)",
+      "required": false
+    },
     "RATE_LIMIT_ENABLED": {
-      "description": "Enable per-IP rate limiting (true/false). Turn on when sharing the addon publicly",
+      "description": "Enable per-IP rate limiting (true/false, default: false). Turn on when sharing publicly",
       "required": false
     },
     "RATE_LIMIT_REQUESTS": {
       "description": "API requests per window per IP when rate limiting is on (default: 120)",
       "required": false
     },
+    "RATE_LIMIT_WINDOW": {
+      "description": "Rate limit sliding window in seconds (default: 60)",
+      "required": false
+    },
     "RATE_LIMIT_STREAM_REQUESTS": {
-      "description": "Media range requests per window per IP (default: 600 - keep high for smooth playback)",
+      "description": "Media range and HLS segment requests per window per IP (default: 600)",
+      "required": false
+    },
+    "TRUST_PROXY_HEADERS": {
+      "description": "Trust X-Forwarded-For/X-Forwarded-Proto from Heroku router (true/false, default: true recommended on Heroku)",
+      "required": false,
+      "value": "true"
+    },
+    "TG_MIN_RPC_GAP": {
+      "description": "Minimum pacing gap between Telegram API calls in seconds (0.25-30.0, default: 1.0)",
+      "required": false
+    },
+    "TG_MAX_CONCURRENT_MEDIA": {
+      "description": "Maximum simultaneous Telegram media streams (1-4, default: 2)",
+      "required": false
+    },
+    "TG_SYNC_COOLDOWN": {
+      "description": "Minimum interval between channel sync scans in seconds (30-86400, default: 120)",
       "required": false
     }
   },
   "buildpacks": [
+    {
+      "url": "https://github.com/heroku/heroku-buildpack-activestorage-preview.git"
+    },
     {
       "url": "heroku/python"
     }

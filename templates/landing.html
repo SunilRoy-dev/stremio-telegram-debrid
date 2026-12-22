@@ -295,7 +295,7 @@
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
                     Configure
                 </a>
-                <a href="https://github.com/SunilRoy-dev/stremio-telegram-debrid" target="_blank" class="star-badge">
+                <a href="https://github.com/SunilRoy-dev/stremio-telegram-debrid" target="_blank" rel="noopener noreferrer" class="star-badge">
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none" style="margin-right: 4px;"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
                     Star on GitHub
                 </a>
@@ -324,7 +324,7 @@
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
                 Install on Stremio App
             </a>
-            <a class="btn btn-secondary" id="installWeb" href="${escaped_web_stremio_url}" target="_blank">
+            <a class="btn btn-secondary" id="installWeb" href="${escaped_web_stremio_url}" target="_blank" rel="noopener noreferrer">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
                 Install on Stremio Web
             </a>
@@ -357,7 +357,7 @@
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
                 </div>
                 <div class="feature-title">Segmented File Stitching</div>
-                <div class="feature-desc">Groups and stitches split file parts (.001, .part1, etc.) into a virtual continuous stream on the fly.</div>
+                <div class="feature-desc">Groups split parts (.001, .part1, 1of2) into a stitched HLS stream (via ffmpeg) plus numerically sorted individual parts.</div>
             </div>
             <div class="feature-card">
                 <div class="feature-icon">
@@ -404,7 +404,7 @@
         </div>
 
         <div class="footer">
-            Developed by <a href="https://github.com/SunilRoy-dev" target="_blank">SunilRoy-dev</a> | Licensed under MIT-NC
+            Developed by <a href="https://github.com/SunilRoy-dev" target="_blank" rel="noopener noreferrer">SunilRoy-dev</a> | Licensed under MIT-NC
             <em>For educational and personal testing only. Do not use for unauthorized hosting or distribution of copyrighted media.</em>
         </div>
     </div>
@@ -412,7 +412,6 @@
     <script>
         const addonBaseUrl = ${addon_url_js};
         const baseManifestUrl = addonBaseUrl + "/manifest.json";
-        const baseStremioUrl = baseManifestUrl.replace("http://", "").replace("https://", "");
 
         function updateManifestUrl() {
             const apiKeyInput = document.getElementById("apiKeyInput");
@@ -425,31 +424,24 @@
                 : (new URLSearchParams(window.location.search).get("api_key") || "");
 
             let manifestUrl = baseManifestUrl;
-            let stremioUrl = baseStremioUrl;
-
             if (apiKey) {
                 const encodedKey = encodeURIComponent(apiKey);
                 manifestUrl = addonBaseUrl + "/" + encodedKey + "/manifest.json";
-                stremioUrl = baseStremioUrl.replace("manifest.json", encodedKey + "/manifest.json");
             }
+            const stremioUrl = manifestUrl.replace(/^https?:\/\//, "");
 
             if (manifestUrlEl) manifestUrlEl.value = manifestUrl;
             if (installAppEl) installAppEl.href = "stremio://" + stremioUrl;
             if (installWebEl) installWebEl.href = "https://web.stremio.com/#/addons?addon=" + encodeURIComponent(manifestUrl);
         }
 
-        function copyManifestUrl() {
-            const copyText = document.getElementById("manifestUrl");
-            copyText.select();
-            copyText.setSelectionRange(0, 99999);
-            navigator.clipboard.writeText(copyText.value);
-
+        function showCopyFeedback(ok) {
             const btnText = document.getElementById("btnCopyText");
             const copyBtn = document.getElementById("btnCopy");
-            const originalText = btnText.textContent;
-            btnText.textContent = "Copied!";
-            copyBtn.style.background = "#22c55e";
-            copyBtn.style.borderColor = "#22c55e";
+            const originalText = "Copy";
+            btnText.textContent = ok ? "Copied!" : "Copy failed";
+            copyBtn.style.background = ok ? "#22c55e" : "#ef4444";
+            copyBtn.style.borderColor = ok ? "#22c55e" : "#ef4444";
             copyBtn.style.color = "#ffffff";
 
             setTimeout(() => {
@@ -458,6 +450,25 @@
                 copyBtn.style.borderColor = "";
                 copyBtn.style.color = "";
             }, 2000);
+        }
+
+        function copyManifestUrl() {
+            const copyText = document.getElementById("manifestUrl");
+            copyText.select();
+            copyText.setSelectionRange(0, 99999);
+            const fallbackCopy = () => {
+                try {
+                    const ok = document.execCommand("copy");
+                    showCopyFeedback(ok);
+                } catch (err) {
+                    showCopyFeedback(false);
+                }
+            };
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                navigator.clipboard.writeText(copyText.value).then(() => showCopyFeedback(true)).catch(fallbackCopy);
+            } else {
+                fallbackCopy();
+            }
         }
 
         window.addEventListener("load", updateManifestUrl);

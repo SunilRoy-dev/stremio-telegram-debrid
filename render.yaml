@@ -1,49 +1,65 @@
 services:
   - type: web
     name: tg-stremio-addon
-    env: docker
+    runtime: docker
     dockerContext: .
     dockerfilePath: Dockerfile
     plan: free
-    # Render automatically sets the PORT environment variable
-    # We will let the Dockerfile command run dynamically
+    healthCheckPath: /health
+    # Note: Render free tier has ephemeral disk (data/ resets on restart).
+    # On paid plans, uncomment below to persist SQLite cache and /configure settings:
+    # disk:
+    #   name: addon-data
+    #   mountPath: /app/data
+    #   sizeGB: 1
     envVars:
       - key: API_ID
-        sync: false
-        placeholder: "Your Telegram API ID (integer)"
+        sync: false # Telegram API ID (integer)
       - key: API_HASH
-        sync: false
-        placeholder: "Your Telegram API Hash"
+        sync: false # Telegram API Hash
       - key: BOT_TOKEN
-        sync: false
-        placeholder: "Your Telegram Bot Token (from BotFather)"
-      - key: TELEGRAM_CHANNEL_ID
-        sync: false
-        placeholder: "Your private channel ID (starts with -100)"
-      - key: API_KEY
-        sync: false
-        placeholder: "Create a secure key to lock your addon (optional)"
+        sync: false # Telegram Bot Token (from @BotFather)
       - key: USER_SESSION_STRING
-        sync: false
-        placeholder: "Optional Pyrogram Session String (recommended for files > 2GB)"
+        sync: false # Recommended Pyrogram Session String (required for files > 2GB)
+      - key: TELEGRAM_CHANNEL_ID
+        sync: false # Comma-separated channel IDs (e.g. -1001234567890)
       - key: ADDON_URL
-        sync: false
-        placeholder: "https://your-addon-name.onrender.com"
-      - key: LOG_CHANNEL_ID
-        sync: false
-        placeholder: "Optional Log Channel ID for streaming history (starts with -100)"
-      - key: TIMEZONE
-        sync: false
-        placeholder: "Optional timezone (e.g. Asia/Kolkata, UTC+05:30) (default: UTC)"
+        sync: false # https://your-addon-name.onrender.com
+      - key: API_KEY
+        sync: false # Optional key to lock manifest at /<key>/manifest.json
       - key: CONFIG_PASSWORD
-        sync: false
-        placeholder: "Password to unlock the /configure web setup wizard (recommended)"
+        sync: false # Password to unlock /configure web setup wizard (recommended)
+      - key: DISABLE_WIZARD
+        value: "false"
+      - key: LOG_CHANNEL_ID
+        sync: false # Optional log channel ID (starts with -100)
+      - key: TIMEZONE
+        value: "UTC"
+      - key: WATCH_LOG_EVENTS
+        value: "true"
       - key: TMDB_API_KEY
-        sync: false
-        placeholder: "Optional TMDB API key for posters, genres and localized titles"
+        sync: false # Optional TMDB API key for posters, genres and localized titles
       - key: TMDB_LANGUAGE
-        sync: false
-        placeholder: "Optional language for posters/titles (e.g. hi-IN, default: en-US)"
+        value: "en-US"
+      - key: CACHE_TTL
+        value: "1800"
+      - key: NEGATIVE_CACHE_TTL
+        value: "300"
       - key: RATE_LIMIT_ENABLED
-        sync: false
-        placeholder: "Enable per-IP rate limiting for public sharing (true/false, default: false)"
+        value: "false"
+      - key: RATE_LIMIT_REQUESTS
+        value: "120"
+      - key: RATE_LIMIT_WINDOW
+        value: "60"
+      - key: RATE_LIMIT_STREAM_REQUESTS
+        value: "600"
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: TG_MIN_RPC_GAP
+        value: "1.0"
+      - key: TG_MAX_CONCURRENT_MEDIA
+        value: "2"
+      - key: TG_SYNC_COOLDOWN
+        value: "120"
+      - key: DATA_DIR
+        value: "/app/data"

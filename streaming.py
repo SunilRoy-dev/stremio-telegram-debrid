@@ -1,4 +1,5 @@
 import re
+import hmac
 import math
 import time
 import asyncio
@@ -29,7 +30,10 @@ router = APIRouter()
 
 BLOCK_SIZE = 1024 * 1024
 _MAX_CACHED_BLOCKS = 32
+_MAX_SUBTITLE_BYTES = 20 * 1024 * 1024
+_PROBE_FAIL_BACKOFF_S = 60.0
 _block_cache: OrderedDict = OrderedDict()
+_probe_fail_until: dict = {}
 _background_tasks = set()
 
 
@@ -41,7 +45,7 @@ def _block_cache_get(key: tuple) -> Optional[bytes]:
 
 
 def _block_cache_put(key: tuple, data: bytes):
-    if not data:
+    if not data or len(data) > BLOCK_SIZE:
         return
     _block_cache[key] = data
     _block_cache.move_to_end(key)
@@ -58,9 +62,46 @@ def _to_int_chat(chat_id):
 
 def _check_api_key(request: Request, api_key: str = "") -> str:
     actual_key = api_key or request.query_params.get("api_key", "")
-    if Config.API_KEY and actual_key != Config.API_KEY:
+    if Config.API_KEY and not hmac.compare_digest(actual_key.encode("utf-8"), Config.API_KEY.encode("utf-8")):
         raise HTTPException(status_code=403, detail="Unauthorized")
     return actual_key
+
+
+def _media_size(media) -> int:
+    return max(0, int(getattr(media, "file_size", 0) or 0))
+
+
+def _raise_if_tg_unavailable(exc: Exception) -> None:
+    """Convert Telegram FloodWait/cooldown/fatal-auth errors into clean HTTP 503 responses."""
+    cls_name = type(exc).__name__
+    if isinstance(exc, FloodWait):
+        wait_s = max(1, int(getattr(exc, "value", 30) or 30) + 2)
+        raise HTTPException(
+            status_code=503,
+            detail="Telegram rate limit active; please retry shortly.",
+            headers={"Retry-After": str(wait_s)},
+        )
+    if cls_name == "TelegramCooldownError":
+        wait_s = max(1, int(math.ceil(float(getattr(exc, "retry_after", 30) or 30))))
+        raise HTTPException(
+            status_code=503,
+            detail="Telegram cooldown active; please retry shortly.",
+            headers={"Retry-After": str(wait_s)},
+        )
+    if cls_name == "TelegramFatalAuthError":
+        raise HTTPException(
+            status_code=503,
+            detail="Telegram session unavailable; check addon configuration.",
+        )
+
+
+def _notify_flood_wait(wait_s: int) -> None:
+    """Record a FloodWait in tg_client_manager if supported so parallel tasks back off too."""
+    safe_until = time.time() + max(1, int(wait_s)) + 2
+    if hasattr(tg_client_manager, "_flood_wait_until"):
+        current = getattr(tg_client_manager, "_flood_wait_until", 0.0) or 0.0
+        if safe_until > current:
+            tg_client_manager._flood_wait_until = safe_until
 
 
 def parse_http_range(range_header: Optional[str], total_size: int) -> Tuple[int, int, bool]:
@@ -123,6 +164,8 @@ def build_stream_headers(filename: str, start: int, end: int, total_size: int, i
         "Accept-Ranges": "bytes",
         "Content-Length": str(content_length),
         "Content-Disposition": content_disposition(filename),
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
         "Connection": "keep-alive",
         "Cache-Control": "no-cache",
         "X-Accel-Buffering": "no",
@@ -145,9 +188,12 @@ def _looks_like_container_header(head: bytes, filename: str = "") -> bool:
     # Matroska / WebM EBML header
     if head.startswith(b"\x1a\x45\xdf\xa3"):
         return True
-    # ISO BMFF / MP4 / MOV box header
+    # ISO BMFF / MP4 / MOV box header (allow 64-bit extended size==1 and large moov atoms)
     box_size = int.from_bytes(head[0:4], "big")
-    if head[4:8] in (b"ftyp", b"moov", b"free", b"wide") and 8 <= box_size < 1_000_000:
+    btype = head[4:8]
+    if btype == b"ftyp" and (box_size == 1 or 8 <= box_size < 10_000):
+        return True
+    if btype in (b"moov", b"free", b"wide") and (box_size == 1 or 8 <= box_size < 100_000_000):
         return True
     # AVI / RIFF
     if head[:4] == b"RIFF" and head[8:12] == b"AVI ":
@@ -161,6 +207,38 @@ def _looks_like_container_header(head: bytes, filename: str = "") -> bool:
     return False
 
 
+def _media_sig(msg) -> str:
+    media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)
+    if not media:
+        return ""
+    uid = getattr(media, "file_unique_id", None) or ""
+    if uid:
+        return uid
+    return f"{_media_size(media)}:{getattr(media, 'file_name', '') or ''}"
+
+
+def _block_cache_key(chat_val, msg, blk_idx: int) -> tuple:
+    return (str(chat_val), msg.id, _media_sig(msg), blk_idx)
+
+
+def invalidate_message_caches(chat_id, msg_id: int) -> None:
+    """Drop in-memory blocks, probe backoff, and split_probe cache for an edited/deleted message."""
+    chat_val = _to_int_chat(chat_id)
+    chat_str = str(chat_val)
+    for k in list(_block_cache.keys()):
+        if len(k) >= 2 and k[0] == chat_str and k[1] == msg_id:
+            _block_cache.pop(k, None)
+    prefix = f"{chat_val}:{msg_id}"
+    for k in list(_probe_fail_until.keys()):
+        if k == prefix or k.startswith(prefix + ":"):
+            _probe_fail_until.pop(k, None)
+    if hasattr(cache, "cache_delete"):
+        try:
+            cache.cache_delete("split_probe", prefix)
+        except Exception:
+            pass
+
+
 async def is_standalone_container_parts(chat_id, parts: list) -> bool:
     """
     Check whether the 2nd part of a split group is its own muxed video file
@@ -172,33 +250,76 @@ async def is_standalone_container_parts(chat_id, parts: list) -> bool:
     part2 = parts[1]
     chat_val = _to_int_chat(chat_id)
     cache_key = f"{chat_val}:{part2.id}"
+    cur_media = getattr(part2, "video", None) or getattr(part2, "document", None) or getattr(part2, "audio", None)
+    cur_size = _media_size(cur_media) if cur_media else 0
+    cur_uid = (getattr(cur_media, "file_unique_id", None) or "") if cur_media else ""
+
     cached = cache.cache_get("split_probe", cache_key)
     if cached is not None:
-        return bool(cached)
+        if isinstance(cached, dict) and "is_container" in cached:
+            same_size = int(cached.get("size", -1)) == cur_size
+            same_uid = not (cached.get("uid") and cur_uid and cached["uid"] != cur_uid)
+            if same_size and same_uid:
+                return bool(cached["is_container"])
+        else:
+            return bool(cached)
+
+    fail_key = f"{cache_key}:{cur_uid or cur_size}"
+    now = time.monotonic()
+    if _probe_fail_until.get(fail_key, 0.0) > now:
+        return False
 
     fn = get_message_filename(part2)
     # Numbered raw split extensions (.001, .002) are always raw binary splits
     if re.search(r"\.\d{3,4}$", fn):
-        cache.cache_set("split_probe", cache_key, False, ttl=7 * 86400)
+        cache.cache_set("split_probe", cache_key, {"is_container": False, "size": cur_size, "uid": cur_uid}, ttl=7 * 86400)
         return False
 
+    stream_gen = None
     try:
-        media = getattr(part2, "video", None) or getattr(part2, "document", None) or getattr(part2, "audio", None)
-        if not media or not hasattr(media, "file_id"):
+        if not cur_media or not hasattr(cur_media, "file_id"):
             part2 = await tg_client_manager.get_fresh_message(part2.id, chat_id=chat_val)
         if not part2:
+            _probe_fail_until[fail_key] = now + _PROBE_FAIL_BACKOFF_S
+            return False
+
+        media = getattr(part2, "video", None) or getattr(part2, "document", None) or getattr(part2, "audio", None)
+        part_size = _media_size(media)
+        part_uid = (getattr(media, "file_unique_id", None) or "") if media else ""
+        fn = get_message_filename(part2)
+        if re.search(r"\.\d{3,4}$", fn):
+            cache.cache_set("split_probe", cache_key, {"is_container": False, "size": part_size, "uid": part_uid}, ttl=7 * 86400)
+            _probe_fail_until.pop(fail_key, None)
             return False
 
         head = b""
-        async for chunk in tg_client_manager.client.stream_media(part2, offset=0, limit=1):
+        stream_gen = tg_client_manager.client.stream_media(part2, offset=0, limit=1)
+        async for chunk in stream_gen:
+            if chunk and (len(chunk) == BLOCK_SIZE or BLOCK_SIZE >= part_size):
+                _block_cache_put(_block_cache_key(chat_val, part2, 0), chunk)
             head = chunk[:32]
             break
         is_container = _looks_like_container_header(head, fn)
-        cache.cache_set("split_probe", cache_key, is_container, ttl=7 * 86400)
+        cache.cache_set("split_probe", cache_key, {"is_container": is_container, "size": part_size, "uid": part_uid}, ttl=7 * 86400)
+        _probe_fail_until.pop(fail_key, None)
         return is_container
     except Exception as e:
+        if isinstance(e, FloodWait):
+            _notify_flood_wait(int(getattr(e, "value", 30) or 30))
+        _probe_fail_until[fail_key] = time.monotonic() + _PROBE_FAIL_BACKOFF_S
+        if len(_probe_fail_until) > 512:
+            cutoff = time.monotonic()
+            _probe_fail_until_live = {k: v for k, v in _probe_fail_until.items() if v > cutoff}
+            _probe_fail_until.clear()
+            _probe_fail_until.update(_probe_fail_until_live)
         logger.debug(f"Split container probe failed for {cache_key}: {e}")
         return False
+    finally:
+        if stream_gen is not None and hasattr(stream_gen, "aclose"):
+            try:
+                await stream_gen.aclose()
+            except Exception:
+                pass
 
 
 def _cached_poster_for(filename: str):
@@ -272,6 +393,9 @@ async def stream_telegram_parts(chat_id_val, chunks: List[dict], start: int, end
     Yield bytes in [start, end] across one or more ordered Telegram message parts,
     refreshing expired file references automatically when crossing long part boundaries.
     """
+    if start > end:
+        return
+
     total_needed = end - start + 1
     bytes_sent = 0
 
@@ -285,10 +409,11 @@ async def stream_telegram_parts(chat_id_val, chunks: List[dict], start: int, end
         read_start = max(c_start, start)
         read_end = min(c_end, end)
         chunk_read_len = read_end - read_start + 1
+        chunk_size = max(0, int(chunk.get("size") or (c_end - c_start + 1)))
 
         chunk_bytes_sent = 0
-        retry_count = 0
-        max_retries = 2
+        refresh_count = 0
+        flood_retries = 0
         msg = chunk["msg"]
 
         while chunk_bytes_sent < chunk_read_len:
@@ -302,7 +427,7 @@ async def stream_telegram_parts(chat_id_val, chunks: List[dict], start: int, end
             while chunk_bytes_sent < chunk_read_len:
                 cur_offset = (read_start - c_start) + chunk_bytes_sent
                 blk_idx = cur_offset // BLOCK_SIZE
-                cached_blk = _block_cache_get((str(chat_id_val), msg.id, blk_idx))
+                cached_blk = _block_cache_get(_block_cache_key(chat_id_val, msg, blk_idx))
                 if cached_blk is None:
                     break
                 served_from_cache = True
@@ -322,12 +447,16 @@ async def stream_telegram_parts(chat_id_val, chunks: List[dict], start: int, end
 
             needed_blocks = math.ceil((bytes_to_skip + remaining) / BLOCK_SIZE)
             cur_blk_idx = offset_blocks
+            stream_gen = None
 
             try:
-                async for block in tg_client_manager.client.stream_media(
+                stream_gen = tg_client_manager.client.stream_media(
                     msg, offset=offset_blocks, limit=needed_blocks
-                ):
-                    _block_cache_put((str(chat_id_val), msg.id, cur_blk_idx), block)
+                )
+                async for block in stream_gen:
+                    is_eof_block = (cur_blk_idx + 1) * BLOCK_SIZE >= chunk_size
+                    if block and (len(block) == BLOCK_SIZE or is_eof_block):
+                        _block_cache_put(_block_cache_key(chat_id_val, msg, cur_blk_idx), block)
                     cur_blk_idx += 1
 
                     if bytes_to_skip > 0:
@@ -357,39 +486,61 @@ async def stream_telegram_parts(chat_id_val, chunks: List[dict], start: int, end
                 logger.info(f"Streaming cancelled by client (msg {msg.id})")
                 return
             except FloodWait as fw:
-                wait_s = int(getattr(fw, "value", 5) or 5)
-                if wait_s <= 15 and retry_count < max_retries:
-                    retry_count += 1
-                    logger.warning(f"FloodWait {wait_s}s while streaming msg {msg.id}, waiting...")
-                    await asyncio.sleep(wait_s)
+                wait_s = max(1, int(getattr(fw, "value", 5) or 5))
+                _notify_flood_wait(wait_s)
+                cd = 0.0
+                if hasattr(tg_client_manager, "cooldown_remaining"):
+                    try:
+                        cd = float(tg_client_manager.cooldown_remaining() or 0.0)
+                    except Exception:
+                        cd = 0.0
+                effective_wait = max(wait_s + 2.0, cd)
+                if effective_wait <= 15.0 and flood_retries < 1:
+                    flood_retries += 1
+                    logger.warning(f"FloodWait {wait_s}s while streaming msg {msg.id}, waiting {effective_wait:.1f}s...")
+                    await asyncio.sleep(effective_wait)
                     continue
-                logger.error(f"FloodWait {wait_s}s too long on msg {msg.id}")
+                logger.error(f"FloodWait {wait_s}s (cooldown {effective_wait:.1f}s) too long on msg {msg.id}")
                 return
             except Exception as e:
+                cls_name = type(e).__name__
+                if cls_name in ("TelegramCooldownError", "TelegramFatalAuthError"):
+                    logger.warning(f"Stopping stream on msg {msg.id}: {cls_name}")
+                    return
                 err_str = str(e).upper()
                 is_expired = (
                     isinstance(e, FileReferenceExpired)
-                    or "FILEREFERENCEEXPIRED" in type(e).__name__.upper()
+                    or "FILEREFERENCEEXPIRED" in cls_name.upper()
                     or "FILE_REFERENCE" in err_str
                 )
-                if is_expired and retry_count < max_retries:
-                    retry_count += 1
-                    logger.warning(
-                        f"File reference expired for msg {msg.id}, refreshing ({retry_count}/{max_retries})"
-                    )
+                if is_expired and refresh_count < 1:
+                    refresh_count += 1
+                    logger.warning(f"File reference expired for msg {msg.id}, refreshing once")
                     try:
                         refreshed = await tg_client_manager.get_fresh_message(
                             msg.id, chat_id=chat_id_val, force_refresh=True
                         )
                         if refreshed:
+                            old_media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)
+                            new_media = getattr(refreshed, "video", None) or getattr(refreshed, "document", None) or getattr(refreshed, "audio", None)
+                            old_fid = getattr(old_media, "file_id", None)
+                            new_fid = getattr(new_media, "file_id", None)
                             msg = refreshed
                             chunk["msg"] = refreshed
-                            continue
+                            if new_fid and new_fid != old_fid:
+                                continue
+                            logger.warning(f"Refreshed msg {msg.id} returned identical file_id; aborting retry")
                     except Exception as refresh_err:
                         logger.error(f"Failed refreshing msg {msg.id}: {refresh_err}")
                 else:
                     logger.error(f"Streaming error on msg {msg.id}: {e}")
                 return
+            finally:
+                if stream_gen is not None and hasattr(stream_gen, "aclose"):
+                    try:
+                        await stream_gen.aclose()
+                    except Exception:
+                        pass
 
         if bytes_sent >= total_needed:
             break
@@ -408,7 +559,10 @@ async def tg_subtitle_proxy(
 
     try:
         msg = await tg_client_manager.get_fresh_message(message_id, chat_id=chat_id_val)
+    except HTTPException:
+        raise
     except Exception as e:
+        _raise_if_tg_unavailable(e)
         logger.error(f"Proxy failed to fetch subtitle message {message_id}: {e}")
         raise HTTPException(status_code=404, detail="Subtitle file not found")
 
@@ -419,18 +573,23 @@ async def tg_subtitle_proxy(
     if not media:
         raise HTTPException(status_code=404, detail="No media found in subtitle message")
 
+    sub_size = _media_size(media)
+    if sub_size > _MAX_SUBTITLE_BYTES:
+        raise HTTPException(status_code=413, detail="Subtitle file exceeds maximum allowed size")
+
     lower = filename.lower()
     if lower.endswith(".srt"):
-        content_type = "application/x-subrip"
+        content_type = "application/x-subrip; charset=utf-8"
     elif lower.endswith(".vtt"):
-        content_type = "text/vtt"
+        content_type = "text/vtt; charset=utf-8"
     else:
-        content_type = "text/plain"
+        content_type = "text/plain; charset=utf-8"
 
     headers = {
         "Content-Disposition": content_disposition(filename),
         "Access-Control-Allow-Origin": "*",
-        "Content-Length": str(media.file_size),
+        "Cache-Control": "no-cache",
+        "Content-Length": str(sub_size),
     }
 
     if request.method == "HEAD":
@@ -439,8 +598,16 @@ async def tg_subtitle_proxy(
     try:
         logger.info(f"Downloading subtitle '{filename}' (msg {message_id})")
         file_buffer = await tg_client_manager.client.download_media(msg, in_memory=True)
+        if file_buffer is None:
+            raise HTTPException(status_code=502, detail="Failed to retrieve subtitle media")
         content = file_buffer.getvalue()
+        if len(content) > _MAX_SUBTITLE_BYTES:
+            raise HTTPException(status_code=413, detail="Subtitle file exceeds maximum allowed size")
+        headers["Content-Length"] = str(len(content))
+    except HTTPException:
+        raise
     except Exception as e:
+        _raise_if_tg_unavailable(e)
         logger.error(f"Failed to download subtitle file: {e}")
         raise HTTPException(status_code=500, detail="Failed to retrieve subtitle media")
 
@@ -460,7 +627,10 @@ async def tg_stream_proxy(
 
     try:
         msg = await tg_client_manager.get_fresh_message(message_id, chat_id=chat_id_val)
+    except HTTPException:
+        raise
     except Exception as e:
+        _raise_if_tg_unavailable(e)
         logger.error(f"Proxy failed to fetch message {message_id}: {e}")
         raise HTTPException(status_code=404, detail="Media file not found")
 
@@ -471,8 +641,8 @@ async def tg_stream_proxy(
     if not media:
         raise HTTPException(status_code=404, detail="No playable media found in message")
 
-    file_size = media.file_size
-    mime_type = infer_video_mime(filename, media.mime_type)
+    file_size = _media_size(media)
+    mime_type = infer_video_mime(filename, getattr(media, "mime_type", None))
     start, end, is_partial = parse_http_range(request.headers.get("Range"), file_size)
 
     record_play(
@@ -527,7 +697,10 @@ async def tg_split_stream_proxy(
 
     try:
         fetched = await tg_client_manager.get_fresh_messages(msg_id_list, chat_id=chat_id_val)
+    except HTTPException:
+        raise
     except Exception as e:
+        _raise_if_tg_unavailable(e)
         logger.error(f"Error fetching split metadata for {msg_id_list}: {e}")
         raise HTTPException(status_code=500, detail="Failed resolving split file metadata")
 
@@ -542,14 +715,15 @@ async def tg_split_stream_proxy(
         media = msg.video or msg.document or msg.audio
         if not media:
             raise HTTPException(status_code=400, detail=f"No media in message {mid}")
+        fsize = _media_size(media)
         chunks.append({
             "msg": msg,
             "media": media,
-            "size": media.file_size,
+            "size": fsize,
             "start_byte": total_size,
-            "end_byte": total_size + media.file_size - 1,
+            "end_byte": total_size + fsize - 1,
         })
-        total_size += media.file_size
+        total_size += fsize
 
     start, end, is_partial = parse_http_range(request.headers.get("Range"), total_size)
     record_play(
@@ -563,7 +737,7 @@ async def tg_split_stream_proxy(
         msg_id_list[0],
     )
 
-    mime_type = infer_video_mime(filename, chunks[0]["media"].mime_type)
+    mime_type = infer_video_mime(filename, getattr(chunks[0]["media"], "mime_type", None))
     headers = build_stream_headers(filename, start, end, total_size, is_partial)
     status_code = 206 if is_partial else 200
 
@@ -598,7 +772,10 @@ async def tg_zip_stream_proxy(
     chat_id_val = _to_int_chat(chat_id)
     try:
         fetched = await tg_client_manager.get_fresh_messages(msg_id_list, chat_id=chat_id_val)
+    except HTTPException:
+        raise
     except Exception as e:
+        _raise_if_tg_unavailable(e)
         logger.error(f"Error fetching ZIP messages {msg_id_list}: {e}")
         raise HTTPException(status_code=500, detail="Failed resolving ZIP messages")
 
@@ -607,12 +784,20 @@ async def tg_zip_stream_proxy(
     if not messages:
         raise HTTPException(status_code=404, detail="Messages not found")
 
-    zip_entries = await list_zip_files(tg_client_manager.client, messages)
+    try:
+        zip_entries = await list_zip_files(tg_client_manager.client, messages)
+    except HTTPException:
+        raise
+    except Exception as e:
+        _raise_if_tg_unavailable(e)
+        logger.error(f"Error listing ZIP archive {msg_id_list}: {e}")
+        raise HTTPException(status_code=500, detail="Failed inspecting ZIP archive")
+
     target_entry = next((e for e in zip_entries if e.filename == filename), None)
     if not target_entry:
         raise HTTPException(status_code=404, detail=f"File '{filename}' not found in ZIP archive")
 
-    file_size = target_entry.file_size
+    file_size = max(0, int(target_entry.file_size or 0))
     mime_type = infer_video_mime(filename)
     start, end, is_partial = parse_http_range(request.headers.get("Range"), file_size)
 
@@ -636,7 +821,12 @@ async def tg_zip_stream_proxy(
 
     reader = TelegramSeekableReader(tg_client_manager.client, messages)
     if target_entry.compress_type == zipfile.ZIP_STORED:
-        data_start = await get_zip_entry_data_offset(reader, target_entry.header_offset)
+        try:
+            data_start = await get_zip_entry_data_offset(reader, target_entry.header_offset)
+        except Exception as e:
+            _raise_if_tg_unavailable(e)
+            logger.error(f"Failed locating stored ZIP entry '{filename}': {e}")
+            raise HTTPException(status_code=500, detail="Failed reading ZIP entry header")
         stream_start = data_start + start
         stream_end = data_start + end
 
@@ -665,3 +855,4 @@ async def tg_zip_stream_proxy(
         media_type=mime_type,
         headers=headers,
     )
+

@@ -15,14 +15,14 @@ pinned: false
 [![GitHub Stars](https://img.shields.io/github/stars/SunilRoy-dev/stremio-telegram-debrid?style=for-the-badge&logo=github)](https://github.com/SunilRoy-dev/stremio-telegram-debrid/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/SunilRoy-dev/stremio-telegram-debrid?style=for-the-badge)](https://github.com/SunilRoy-dev/stremio-telegram-debrid/network/members)
 
-Turn your private Telegram channels into a personal streaming library for Stremio. You put your own video files on a channel, connect this addon once, and everything shows up inside Stremio with real posters, clean part lists and instant playback. Nothing gets downloaded first — when you press play, the addon pulls the file straight from Telegram and streams it to your player as you watch.
+Turn your private Telegram channels into a personal cloud media streaming library for Stremio. Upload your own video files to a channel, connect this addon once, and browse them inside Stremio with optional metadata posters, clean part lists and instant playback. Nothing gets downloaded first — when you press play, the addon pulls the file straight from Telegram and streams it to your player as you watch.
 
 ### Why I built this
 
-I keep my files on a private Telegram channel and wanted to watch them on my TV through Stremio without downloading every file first or running a media server at home. Everything I found either needed a paid subscription, a home server running around the clock, or an afternoon of configuration. So I wrote this. It started as a tiny weekend script and slowly grew into what you see here — a setup wizard, home screen catalogs, watch progress, the works.
+I keep my personal videos on a private Telegram channel and wanted to watch them on my TV through Stremio without downloading every file first or running a media server at home. Everything I found either needed a paid subscription, a home server running around the clock, or an afternoon of configuration. So I wrote this. It started as a tiny weekend script and slowly grew into what you see here — a setup wizard, home screen catalogs, watch progress, the works.
 
 Found a bug, or something in this guide confusing? Please open an Issue. Pull requests are welcome too.
-*Dont ask for piracy related questions*
+*This project is for self-hosted personal cloud media only — please do not open issues asking about external content or third-party media sources.*
 
 > [!NOTE]
 > If you like this Project, keeping a ⭐ on the repo helps more than you'd think. It keeps me motivated to maintain it.
@@ -31,16 +31,16 @@ Found a bug, or something in this guide confusing? Please open an Issue. Pull re
 
 ## Key Features
 
-- **Web setup wizard** — deploy it, open `/configure` in your browser, set an owner password, fill in a form. Done. Environment variables are now optional, not required.
+- **Web setup wizard** — deploy it, open `/configure` in your browser, set an owner password, fill in a form (including core anti-ban safety settings). Environment variables are optional when using persistent storage.
 - **Home screen catalogs with genre rows** — your channel shows up as organized video catalogs in Stremio, and the home page gets genre rows (Action, Drama, Sci-Fi, Documentary and so on) for easy browsing.
-- **Videos grouped the right way** — multi-part and episodic videos are grouped cleanly under one title card with an organized part list, instead of appearing as a pile of loose files.
-- **Posters and titles in your language** — add a free TMDB key, set `TMDB_LANGUAGE` (say `hi-IN` or `es-ES`), and posters, titles and descriptions come back in that language.
-- **Survives restarts** — searches, file details, posters and watch progress now live in a small SQLite database file, so your hosting platform restarting the app no longer wipes anything or repeats the same lookups against Telegram.
-- **Continue Watching** — pause a video halfway, come back tomorrow, and resume seamlessly right from the Continue Watching row on the home screen.
+- **Videos grouped the right way** — multi-part and episodic videos are grouped cleanly under one title card with numerically sorted part/episode lists (`Part 1` .. `Part 10`), instead of appearing as a pile of loose files.
+- **Posters and titles in your language** — add a free TMDB key, set `TMDB_LANGUAGE` (say `hi-IN` or `es-ES`), and posters, titles and descriptions come back in that language, backed by rate-limited caching so TMDB/Cinemeta aren't hammered.
+- **Survives restarts** — searches, file details, negative-cached misses, posters, watch progress and wizard sessions live in a SQLite database file (with WAL mode and corruption recovery), so restarts don't wipe state or repeat lookups against Telegram.
+- **Continue Watching** — pause a video halfway, come back tomorrow, and resume seamlessly right from the Continue Watching row on the home screen (deduplicated per series).
 - **Play logs in a Telegram channel (optional)** — every play, seek and stop can be posted to a log channel of your choice, with your local date, time, year and total play count.
-- **Rate limiting per visitor (optional)** — off by default. Sharing your addon link with friends or a group? Flip one switch so nobody can hog all the bandwidth.
-- **Split files play as one** — big videos that had to be uploaded in parts (Telegram caps uploads at 2GB for regular accounts, 4GB for Premium) get stitched back into a single continuous stream automatically.
-- **Clean catalog presentation** — subtitle and audio files won't clutter video rows, stream links recover automatically if interrupted, and persistent caching prevents hammering Telegram.
+- **Rate limiting per visitor (optional)** — off by default. Sharing your addon link with friends or a group? Flip one switch so nobody can hog all the bandwidth (with proxy-header trust opt-in via `TRUST_PROXY_HEADERS`).
+- **Split files play as one (HLS stitching + individual parts)** — big videos uploaded in parts (Telegram caps uploads at 2GB for regular accounts, 4GB for Premium) are offered both as one continuous combined HLS stream (powered by `ffmpeg`/`ffprobe` with unified audio & monotonic timestamps) and as individual selectable parts.
+- **Hardened anti-ban protections** — always-on Telegram RPC pacing, concurrent media caps, global FloodWait/SlowmodeWait circuit breaker, fatal auth stop, singleflight deduplication, negative caching, and passive real-time channel indexing.
 
 ---
 
@@ -89,7 +89,7 @@ Every service below works with the one-click buttons. None of them charge you at
 | **Railway** | Trial credits (roughly 500 hours of runtime), then it stops until you upgrade. | [![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/new/template?template=https://github.com/SunilRoy-dev/stremio-telegram-debrid) |
 | **Zeabur** | Trial credits, similar story to Railway. | [![Deploy on Zeabur](https://zeabur.com/button.svg)](https://zeabur.com/templates/deploy?template=https://github.com/SunilRoy-dev/stremio-telegram-debrid) |
 | **Heroku** | Paid from $5/month, but rock solid, fast, and always on. | [![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://www.heroku.com/deploy/?template=https://github.com/SunilRoy-dev/stremio-telegram-debrid) |
-| **Google Colab** | Free but temporary. Great for trying it out; shuts down after a few hours. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SunilRoy-dev/stremio-telegram-debrid/blob/beta/deployment/colab/deploy_colab.ipynb) |
+| **Google Colab** | Free but temporary. Great for trying it out; shuts down after a few hours. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SunilRoy-dev/stremio-telegram-debrid/blob/main/deployment/colab/deploy_colab.ipynb) |
 
 **Honest advice:** streaming is a bandwidth-hungry activity — one 1080p video uses roughly 1–2GB of outbound data. Free tiers with small monthly caps will run out quickly with regular watching. For a personal addon used by one or two people: start with Render (easiest, just know the 5GB cap), use Koyeb if you don't mind the card check (always on, no cap surprise), and go Heroku if you want zero drama and don't mind $5. More detail on each platform [further down](#deployment-platform-details).
 
@@ -103,17 +103,17 @@ Grouped by the stuff you'd actually care about, not the order I wrote the code i
 
 **Genre rows.** The addon advertises the standard genres (Action, Adventure, Animation, Comedy, Crime, Documentary, Drama, Family, Fantasy, History, Horror, Music, Mystery, Romance, Science Fiction, Thriller, War, Western). Once your files are matched to their titles, Stremio's home page fills up with genre-filtered rows for your library.
 
-**Multi-part and episodic videos grouped properly.** Files like `Video S01E01.mkv`, `Video S01E02.mkv` or `Video Part 1.mp4` become one entry with an organized episode and part list. If the same part exists in multiple releases or qualities, the highest quality file wins (usually the better one). Split parts are stitched together automatically.
+**Multi-part and episodic videos grouped properly.** Files like `Demo Series S01E01.mkv`, `Demo Series S01E02.mkv` or `My Video Part 1.mp4` become one entry with an organized episode and part list. If the same part exists in multiple copies or resolutions, the highest resolution file wins. Split parts are stitched together automatically.
 
 **Real posters and details.** Every item gets a poster, a description, a year and genres. With a free [TMDB API key](https://www.themoviedb.org/settings/api) you get the best results, including titles and posters in your own language via `TMDB_LANGUAGE` — for example `hi-IN` for Hindi or `es-ES` for Spanish. Without a key it falls back to Stremio's built-in Cinemeta, which works fine but stays in English. Either way, results are cached for 7 days so catalogs load fast and the metadata service isn't hammered.
 
 ### Playback
 
-**Split files become one continuous video.** Telegram caps uploads at 2GB (regular accounts) or 4GB (Premium), so long videos often get uploaded in chunks — `Video.mkv.001`, `Video.mkv.002`, `Video.part1.mkv`, `Video_part_1.mp4` and friends. The addon recognizes these patterns and stitches the parts back into a single continuous stream. Seeking works across part boundaries. It behaves well with standard formats in Stremio's player, and split detection is fully automatic. More detail [below](#split-file-playback).
+**Split files become one continuous video.** Telegram caps uploads at 2GB (regular accounts) or 4GB (Premium), so long videos often get uploaded in chunks — `My_Video.mkv.001`, `My_Video.mkv.002`, `My_Video.part1.mkv`, `My_Video.Part.1.of.2.mp4`, `1of2`, `(1/2)` and friends. The addon recognizes these patterns, exposes **both** a combined HLS stream (stitched on the fly with `ffmpeg`/`ffprobe`, unified audio parameters, monotonic timestamps and discontinuity markers) and the individual parts sorted numerically (`Part 1/N` .. `Part N/N`). More detail [below](#split-file-playback).
 
-**Instant seeking.** Full range request support end to end (HTTP 206). Scrub around in Stremio, VLC or MPV without waiting for anything to load.
+**Instant seeking.** Full range request support end to end (HTTP 206) for direct streams and individual parts, plus segment-level seeking on stitched HLS playlists.
 
-**Stream links that don't die mid-video.** Telegram links expire after a few hours. If your stream stalls because the link went stale, the addon quietly fetches a fresh one and playback continues.
+**Stream links that don't die mid-video.** Telegram file references expire after a few hours. If a stream hits `FileReferenceExpired`, the addon refreshes it safely with a cooldown (`TG_FILE_REF_REFRESH_COOLDOWN`) so playback recovers without hammering Telegram.
 
 **Subtitles picked up automatically.** Drop `.srt`, `.vtt` or `.ass` files next to your videos in the channel and they appear in Stremio's subtitle menu. They're offered as subtitles only — never as playable items in your catalogs.
 
@@ -121,19 +121,21 @@ Grouped by the stuff you'd actually care about, not the order I wrote the code i
 
 ### Safety and control
 
-**The `/configure` wizard.** A password-protected web page where you set up everything — Telegram keys, channels, TMDB, timezone, rate limits — from a form, with a live connection test before saving. It's described in full [in its own section](#the-configuration-wizard), because it's the part most people will use.
+**The `/configure` wizard.** A password-protected web page where you set up everything — Telegram keys, channels, TMDB, timezone, rate limits, and core anti-ban settings — from a form, with a live connection test before saving. Set `DISABLE_WIZARD=true` to disable it entirely. It's described in full [in its own section](#the-configuration-wizard), because it's the part most people will use.
 
-**A cache that keeps Telegram happy.** This matters more than people think: hammering Telegram's API is how accounts end up restricted. The addon serves repeat lookups from its cache first, runs at most 2 searches at a time with a small delay between them, and backs off automatically when Telegram says "slow down" (FloodWait). The cache lives in a SQLite file, so it survives restarts instead of starting cold every time.
+**Always-on anti-ban protections.** Hammering Telegram's API is how accounts end up restricted. Regardless of `RATE_LIMIT_ENABLED`, the addon serves repeat lookups from SQLite first, negative-caches missing results (`NEGATIVE_CACHE_TTL`), coalesces duplicate concurrent lookups (singleflight), paces RPCs (`TG_MIN_RPC_GAP`) and chunk reads (`TG_MIN_CHUNK_GAP`), caps concurrent DC media downloads (`TG_MAX_CONCURRENT_MEDIA`), pauses all RPCs during a `FloodWait`/`SlowmodeWait` circuit breaker, halts cleanly on fatal auth/ban errors, and indexes new channel posts passively via event handlers rather than polling loops. TMDB and Cinemeta metadata lookups are also rate-limited, retried with `Retry-After` backoff, and negative-cached.
 
-**Rate limiting you control.** Off by default — your personal instance, your call. If you ever share the addon link with a group, turn it on (one checkbox in the wizard or `RATE_LIMIT_ENABLED=true`) and each visitor gets their own budget: 120 API requests per minute and 600 media range requests per minute (deliberately generous so normal playback never trips it). Exceeding it returns a clean "slow down" response instead of choking the server.
+**Health & status endpoints.** `GET /health` exposes unauthenticated liveness/degraded status (with `Retry-After` during cooldowns — no secrets, paths, or channel contents) for Docker/Render healthchecks. `GET /status` exposes safe aggregate stats (protected by `API_KEY` when configured).
 
-**Watch history.** Every stream gets start, seek and stop events recorded. A session that sits idle for 10 minutes is treated as stopped. Anything between roughly 1% and 95% watched shows up in the Continue Watching rows, with progress and play counts. For episodic videos, the entry links back to the collection's part list with the last-watched item noted.
+**Rate limiting you control.** Off by default — your personal instance, your call. If you ever share the addon link with a group, turn it on (one checkbox in the wizard or `RATE_LIMIT_ENABLED=true`) and each visitor gets their own budget: 120 API requests per minute and 600 media range / HLS segment requests per minute (generous so normal playback never trips it). Exceeding it returns HTTP 429 with CORS headers and `Retry-After`. Behind a reverse proxy (Traefik, Nginx, Render, Heroku), enable `TRUST_PROXY_HEADERS=true` so real visitor IPs are read from the rightmost proxy hop (`TRUST_PROXY_HOPS`).
+
+**Watch history.** Every stream gets start, seek and stop events recorded. A session that sits idle for 10 minutes is treated as stopped. Anything between roughly 1% and 95% watched shows up in the Continue Watching rows (deduplicated per series), with progress and play counts. For episodic videos, the entry links back to the collection's part list with the last-watched item noted.
 
 **Play logs in Telegram (optional).** Set `LOG_CHANNEL_ID` (or fill it in the wizard) and a channel of your choice receives a message for every playback event — with the file name, your region's date and time (from `TIMEZONE`), the year, and how many times that file has been played in total. Example:
 
 ```text
 🟢 Playback Started
-📁 File: `Video.2023.1080p.mkv`
+📁 File: `My_Video_2025_1080p.mkv`
 📅 Date & Time: `2026-09-25 21:45:10` (Asia/Kolkata)
 📆 Year: `2026`
 🔁 Play Count: `1`
@@ -151,26 +153,29 @@ This is the part designed for people who don't want to touch config files, and i
 
 **How it works:**
 
-1. Deploy the addon with no configuration at all. Yes, really — nothing is required up front.
+1. Deploy the addon with no configuration at all (on platforms with persistent disk/volumes).
 2. Open `https://your-deployed-url/configure` in a browser.
-3. **On first visit** the page asks you to *claim* it by setting an owner password. From that moment on, only that password opens the page. Anyone else who stumbles on the URL sees a lock screen, nothing more.
-4. Fill in the form: API ID and Hash, your session string (or bot token), your channel IDs, and whatever optional extras you want — TMDB key and language, log channel, timezone, the manifest password (`API_KEY`), rate limit toggle, search cache duration.
-5. Hit **Test Telegram connection**. It checks your credentials against Telegram for real and tells you who you're logged in as. Takes about 15 seconds.
-6. Hit **Save & apply**. The settings are validated, written to `data/config.json`, and the Telegram client restarts with the new values — no redeploy, no rebuild, no waiting.
+3. **On first visit** (only when no `data/config.json` and no credentials exist in env vars) the page asks you to *claim* it by setting an owner password (minimum 6 characters). From that moment on, only that password opens the page.
+4. Fill in the form: API ID and Hash, your session string (or bot token), your channel IDs, optional extras (TMDB key and language, log channel, timezone, manifest `API_KEY`, rate limit toggle, cache TTL), and **Section 6: Advanced & anti-ban safety** (`TG_MIN_RPC_GAP`, `TG_MAX_CONCURRENT_MEDIA`, `TG_SYNC_COOLDOWN`, `NEGATIVE_CACHE_TTL`, `TRUST_PROXY_HEADERS`).
+5. Hit **Test Telegram connection**. It checks your credentials against Telegram (cooldown-protected and rate-limited against spam) and tells you who you're logged in as. Takes about 15 seconds.
+6. Hit **Save & apply**. The settings are validated, written atomically (`0600`) to `data/config.json`, and the Telegram client restarts with the new values — no redeploy, no rebuild, no waiting.
 
-The page also shows cache stats and has a **Clear persistent cache** button for when you want a clean slate, plus a logout button for shared computers.
+The page also shows cache stats and has a **Clear persistent cache** button (preserves your active wizard login session), plus a logout button for shared computers.
 
 > [!TIP]
-> **Uploaded new videos to your channel?** Telegram search results are cached for 30 minutes (`CACHE_TTL=1800`) to keep requests fast and prevent Telegram rate limits. If you uploaded new files and want them to appear in Stremio right away, simply click **Clear persistent cache** in the wizard.
+> **Uploaded new videos to your channel?** New channel posts are indexed automatically in real time, and Telegram search results are cached for 30 minutes (`CACHE_TTL=1800`) to keep requests fast and prevent rate limits. If you need to force a clean slate, click **Clear persistent cache** in the wizard.
 
 > [!IMPORTANT]
-> **Claim the wizard yourself, right after deploying.** If you deploy without setting `CONFIG_PASSWORD`, the *first person* who opens `/configure` gets to claim it. On a private instance that's you anyway — just don't leave a public URL unclaimed for hours. If you'd rather be safe from the start, set `CONFIG_PASSWORD` as an env var and the claim step is skipped entirely.
+> **Claim the wizard yourself, right after deploying.** If you deploy without setting `CONFIG_PASSWORD` or any Telegram credentials, the *first person* who opens `/configure` gets to claim it. If you'd rather be safe from the start, set `CONFIG_PASSWORD` as an env var (skipping the claim step entirely) or set `DISABLE_WIZARD=true` to disable `/configure` completely.
 
 A few things worth knowing:
 
-- Passwords are stored hashed, never in plain text.
+- Passwords are stored as versioned PBKDF2-HMAC-SHA256 hashes (`pbkdf2$120000$...`), never in plain text (including passwords containing `$`).
+- If `data/config.json` exists but is corrupted or unreadable, first-run claiming **fails closed** instead of reopening takeover access.
+- Wizard login cookies are `HttpOnly` and scoped to `/configure`; no session tokens are placed in URL query strings (iframe embeds like Hugging Face Spaces authenticate via `sessionStorage` + `x-wizard-token` header).
+- Login sessions are SHA-256 hashed, capped, stored in SQLite with a **12-hour TTL**, survive restarts, and are invalidated immediately on logout or when `CONFIG_PASSWORD` is changed.
+- Cross-site CSRF form posts are blocked, login/claim attempts are throttled per-IP and globally, and `X-Forwarded-For` is ignored unless `TRUST_PROXY_HEADERS=true`.
 - Anything saved in the wizard overrides the same setting from env vars. Env vars still work as fallback for anything the wizard hasn't set.
-- Wizard login sessions expire when the addon restarts. Annoying after a platform redeploys, but safer.
 
 ---
 
@@ -178,14 +183,17 @@ A few things worth knowing:
 
 If Telegram's 2GB/4GB upload cap forced you to upload a long video in parts, the addon puts it back together at play time. You don't configure anything — it recognizes the patterns on its own:
 
-- **Numbered extensions:** `Video.mkv.001`, `Video.mkv.002`, `Video.mkv.003`...
-- **Part indicators:** `Video.part1.mp4`, `Video.part2.mp4`... (also `.part01.mkv`, `.part02.mkv`...)
-- **Suffix separators:** `Video_part_1.mp4`, `Video_part_2.mp4`...
+- **Numbered extensions:** `My_Video.mkv.001`, `My_Video.mkv.002`, `My_Video.mkv.0001`, `My_Video.mkv.0002`...
+- **Part indicators:** `My_Video.part1.mp4`, `My_Video.part2.mp4`, `My_Video.Part.1.of.2.mkv`, `My_Video_part_1.mp4`...
+- **Compact markers:** `My_Video.1of2.mkv`, `My_Video (1/2).mp4`, `My_Video [1/2].mkv`...
 
-What happens under the hood: the parts are grouped into one item with their combined size (say, `6.2 GB`), and when you press play, the addon maps each byte range of your player's request onto the right part. It only downloads the segments needed at each moment and hands over from one part to the next in memory, so playback doesn't stop at the 2GB mark.
+What happens under the hood: distinct parts are deduplicated, grouped carefully (avoiding accidental merges across different resolutions/video MIME types), and sorted strictly numerically (`Part 1` .. `Part 10`). You get **both** stream choices in Stremio:
+
+1. **Combined HLS stream (`[HLS · N Parts]`):** uses a rolling `ffmpeg`/`ffprobe` HLS pipeline (`-f hls -muxdelay 0 -muxpreload 0`) with MP4 `ctts`/`elst` and MKV Cues/tail duration probing, `EXT-X-DISCONTINUITY` between parts, and unified cross-part audio (stream-copied only when all parts share identical TS-safe codec/sample-rate/channels, otherwise transcoded consistently to AAC 48 kHz stereo). Runaway/abandoned `ffmpeg` processes are killed and reaped automatically on disconnect or timeout, with bounded disk/runahead backpressure.
+2. **Individual part streams (`Part 1/N`, `Part 2/N`, ...):** direct HTTP 206 byte-range streams if you prefer playing one part directly without `ffmpeg`.
 
 > [!NOTE]
-> This one's an early-stage feature. It works well for typical `.mp4`/`.mkv` files, but if a player does something unusual with ranges, results can vary. If a split file misbehaves, tell me which player and which format — it genuinely helps.
+> Combined HLS stitching requires **`ffmpeg` and `ffprobe`** on `PATH`. Both are included automatically in the Docker image, `app.json` (Heroku buildpack), and Colab notebook. If running directly via `python addon.py`, install `ffmpeg` on your system.
 
 ---
 
@@ -211,7 +219,7 @@ The addon finds your files by reading file names and message captions. The clean
 1. **Title and part details can go in the file name, the caption, or both.** The addon reads all of them.
 2. **Numbering and part formats are flexible.** `S01E01`, `s1e1`, `1x01`, `Season 1 Episode 1`, `Part 1`, `Temporada 1 Capitulo 1` (Spanish and other languages work), `Ep 12`, `capitulo 12`, `[12]`, `- 12 -` — all work. Standalone part numbers are grouped together automatically.
 3. **Videos sent directly as Telegram video messages work too**, even without an extension in the name.
-4. **Put extras at the end:** resolution, audio tags and the like — e.g. `Video_Title_S01E02_[1080p]_[Dual-Audio].mkv`.
+4. **Put extras at the end:** resolution, audio tags and the like — e.g. `Demo_Series_S01E02_[1080p]_[Multi-Lang].mkv`.
 
 ## Telegram credentials: bot token vs. user session
 
@@ -241,7 +249,7 @@ from pyrogram import Client
 api_id = int(input('API ID: '))
 api_hash = input('API HASH: ')
 async def main():
-    async with Client('temp_session', api_id, api_hash) as app:
+    async with Client('session_gen', api_id=api_id, api_hash=api_hash, in_memory=True, no_updates=True) as app:
         print('\nYour USER_SESSION_STRING is:\n')
         print(await app.export_session_string())
         print('\nCopy the string completely.')
@@ -271,7 +279,7 @@ from pyrogram import Client
 api_id = int(input('API ID: '))
 api_hash = input('API HASH: ')
 async def main():
-    async with Client('temp_session', api_id, api_hash) as app:
+    async with Client('session_gen', api_id=api_id, api_hash=api_hash, in_memory=True, no_updates=True) as app:
         print('\nYour USER_SESSION_STRING is:\n')
         print(await app.export_session_string())
 asyncio.run(main())
@@ -282,7 +290,7 @@ asyncio.run(main())
 
 **Option B — any phone or PC, straight in the browser (Google Colab):**
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SunilRoy-dev/stremio-telegram-debrid/blob/beta/deployment/colab/generate_session.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SunilRoy-dev/stremio-telegram-debrid/blob/main/deployment/colab/generate_session.ipynb)
 
 Open the notebook, fill in your `API_ID` and `API_HASH`, run both steps, log in with the code Telegram sends, and copy the string. Nothing gets installed on your device.
 
@@ -304,34 +312,51 @@ Access rules: with a **bot token**, the bot must be an admin in each private cha
 
 ## All settings reference
 
-You can set everything through the [wizard](#the-configuration-wizard) and skip this table entirely. But if you prefer env vars (or want both), here's the full list:
+You can set core options through the [wizard](#the-configuration-wizard) or via environment variables. Env-only variables are marked `(env only)`.
 
-| Variable | Required | What it does |
-| :--- | :---: | :--- |
-| `API_ID` | Yes* | Telegram API ID from [my.telegram.org](https://my.telegram.org). |
-| `API_HASH` | Yes* | Telegram API Hash from the same place. |
-| `TELEGRAM_CHANNEL_ID` | Yes* | Channel IDs / usernames, comma-separated. |
-| `USER_SESSION_STRING` | — | User session string. Recommended over a bot token. |
-| `BOT_TOKEN` | — | Bot token from @BotFather. Use this *or* a session string (session wins). |
-| `ADDON_URL` | Yes* | Public URL of your deployed app, e.g. `https://myaddon.onrender.com`. |
-| `API_KEY` | No | Extra password for the manifest URL (`https://your-domain/YOUR_KEY/manifest.json`) so strangers can't use your addon. |
-| `CONFIG_PASSWORD` | No | Password for the `/configure` wizard. If unset, the first visitor claims it. |
-| `LOG_CHANNEL_ID` | No | Channel that receives play/seek/stop log messages. |
-| `TIMEZONE` | No | Timezone for log timestamps, e.g. `Asia/Kolkata`. Defaults to `UTC`. |
-| `WATCH_LOG_EVENTS` | No | Record watch events (default `true`). `false` disables logging and Continue Watching. |
-| `TMDB_API_KEY` | No | Free key from [themoviedb.org](https://www.themoviedb.org/settings/api) for posters, genres and localized titles. Falls back to Cinemeta. |
-| `TMDB_LANGUAGE` | No | Language code for TMDB results (`language=` param), e.g. `hi-IN`, `es-ES`. Defaults to `en-US`. |
-| `RATE_LIMIT_ENABLED` | No | `true`/`false`. Turn on when sharing the instance publicly. Defaults to `false`. |
-| `RATE_LIMIT_REQUESTS` | No | API requests per window per IP (default `120`). |
-| `RATE_LIMIT_WINDOW` | No | Rate limit window in seconds (default `60`). |
-| `RATE_LIMIT_STREAM_REQUESTS` | No | Media range requests per window per IP (default `600`). |
-| `CACHE_TTL` | No | Search cache duration in seconds (default `1800` = 30 minutes). |
-| `DATA_DIR` | No | Where the SQLite cache and wizard config live (default `./data`). Mount it as a volume to survive restarts. |
-| `PORT` | No | Server port (default `7860`). |
-| `AUTO_UPDATE` | No | `true`/`false` (Docker/Spaces). Automatically pulls the latest code on container restart. |
-| `GITHUB_REPO_URL` | No | Custom fork URL to pull from when `AUTO_UPDATE=true`. |
+| Variable | Required | Default / Range | What it does |
+| :--- | :---: | :--- | :--- |
+| `API_ID` | Yes* | — | Telegram API ID from [my.telegram.org](https://my.telegram.org). |
+| `API_HASH` | Yes* | — | Telegram API Hash from the same place. |
+| `TELEGRAM_CHANNEL_ID` | Yes* | — | Channel IDs / usernames, comma-separated. |
+| `USER_SESSION_STRING` | — | — | User session string. Recommended over a bot token (`>2 GB` files). |
+| `BOT_TOKEN` | — | — | Bot token from @BotFather. Use this *or* a session string (session wins). |
+| `ADDON_URL` | Yes* | `http://localhost:7860` | Public URL of your deployed app, e.g. `https://myaddon.onrender.com`. |
+| `API_KEY` | No | — | Extra key for the manifest URL (`https://your-domain/YOUR_KEY/manifest.json`) and `/status`. |
+| `CONFIG_PASSWORD` | No | — | Password for the `/configure` wizard. If unset and no credentials exist, the first visitor claims it. |
+| `DISABLE_WIZARD` | No | `false` | `(env only)` Set `true` to disable `/configure` completely (returns 404). |
+| `LOG_CHANNEL_ID` | No | — | Channel that receives play/seek/stop log messages. |
+| `TIMEZONE` | No | `UTC` | Timezone for log timestamps, e.g. `Asia/Kolkata` or `UTC+05:30`. |
+| `WATCH_LOG_EVENTS` | No | `true` | Record watch events. `false` disables logging and Continue Watching. |
+| `TMDB_API_KEY` | No | — | Free key from [themoviedb.org](https://www.themoviedb.org/settings/api) for posters, genres and localized titles. Falls back to Cinemeta. |
+| `TMDB_LANGUAGE` | No | `en-US` | Language code for TMDB results (`language=` param), e.g. `hi-IN`, `es-ES`. |
+| `CACHE_TTL` | No | `1800` (`60–604800`) | Search cache duration in seconds. |
+| `NEGATIVE_CACHE_TTL` | No | `300` (`15–86400`) | Cache duration for missing/404 lookups (prevents repeated hits). |
+| `CACHE_MAX_ENTRIES` | No | `5000` (`200–200000`) | `(env only)` Maximum rows kept in SQLite `kv_cache` (wizard sessions excluded from eviction). |
+| `RATE_LIMIT_ENABLED` | No | `false` | Enable per-IP rate limiting (recommended when sharing publicly). |
+| `RATE_LIMIT_REQUESTS` | No | `120` (`1–100000`) | API requests per window per IP. |
+| `RATE_LIMIT_WINDOW` | No | `60` (`1–86400`) | Rate limit sliding window in seconds. |
+| `RATE_LIMIT_STREAM_REQUESTS` | No | `600` (`1–200000`) | Media range & HLS segment requests per window per IP. |
+| `RATE_LIMIT_MAX_KEYS` | No | `10000` (`100–500000`) | `(env only)` Maximum tracked client IP buckets in memory (LRU evicted). |
+| `RATE_LIMIT_GLOBAL_API` | No | `0` (unlimited) | `(env only)` Optional global API request ceiling per window. |
+| `RATE_LIMIT_GLOBAL_STREAM` | No | `0` (unlimited) | `(env only)` Optional global stream request ceiling per window. |
+| `TRUST_PROXY_HEADERS` | No | `false` | Trust `X-Forwarded-For` / `X-Forwarded-Proto` (enable only behind Traefik, Nginx, Render or Heroku). |
+| `TRUST_PROXY_HOPS` | No | `1` (`1–10`) | `(env only)` Rightmost trusted proxy hop count when reading `X-Forwarded-For`. |
+| `TG_MIN_RPC_GAP` | No | `1.0` (`0.25–30.0`) | Minimum pacing delay in seconds between Telegram RPC calls. |
+| `TG_MAX_CONCURRENT_MEDIA` | No | `2` (`1–4`) | Maximum simultaneous Telegram DC media downloads. |
+| `TG_MIN_CHUNK_GAP` | No | `0.05` (`0.0–5.0`) | `(env only)` Minimum delay in seconds between media chunk reads. |
+| `TG_MAX_STREAM_MBPS` | No | `0.0` (unlimited) | `(env only)` Optional per-stream bandwidth ceiling (Mbps). |
+| `TG_FILE_REF_REFRESH_COOLDOWN` | No | `30` (`5–3600`) | `(env only)` Cooldown between forced `FileReferenceExpired` refreshes. |
+| `TG_MAX_FLOOD_WAIT_SLEEP` | No | `60` (`5–300`) | `(env only)` Maximum inline FloodWait sleep threshold in seconds. |
+| `TG_SYNC_COOLDOWN` | No | `120` (`30–86400`) | Minimum interval between channel sync scans in seconds. |
+| `TG_INITIAL_SYNC_LIMIT` | No | `200` (`1–500`) | `(env only)` Max messages fetched during initial channel backfill. |
+| `TG_INCREMENTAL_SYNC_LIMIT` | No | `40` (`1–200`) | `(env only)` Max messages fetched during incremental channel sync. |
+| `DATA_DIR` | No | `./data` | `(env only)` Where the SQLite cache and wizard config live. Mount it as a volume to survive restarts. |
+| `PORT` | No | `7860` (`1–65535`) | `(env only)` Server port. |
+| `AUTO_UPDATE` | No | `false` | `(env only, Docker/Spaces)` Optionally pulls latest code on container restart (fails open with a warning). |
+| `GITHUB_REPO_URL` | No | upstream URL | `(env only)` Custom fork URL to pull from when `AUTO_UPDATE=true`. |
 
-*\* — "required" only if you skip the wizard. Configure via `/configure` and none of these are needed.*
+*\* — "required" only if you skip the wizard or deploy on ephemeral storage (Heroku / Render free tier).*
 
 ---
 
@@ -341,7 +366,7 @@ The details behind the table above, so you can pick with open eyes.
 
 ### Render
 
-Free hobby tier, no card at signup. Two things to know: **sleep** and **bandwidth**. The container sleeps after 15 minutes idle and takes about a minute to wake — Stremio may show a connection error on that first play, just wait and retry. More importantly, free web services get a **5GB/month outbound cap**. When it's exhausted, the service pauses until the next month. For occasional personal use it works; for daily watching you'll hit the wall.
+`render.yaml` deploys via Docker (`runtime: docker`, with `ffmpeg` & `ffprobe` included) and configures `healthCheckPath: /health`. Free hobby tier has **sleep** (15 min idle), a **5GB/month outbound cap**, and **ephemeral disk** (SQLite cache and `/configure` edits reset on restart unless you attach a paid persistent disk on `/app/data`).
 
 ### Koyeb
 
@@ -364,17 +389,19 @@ Same idea as Railway — trial credits, then it stops. Fine for a short test.
 
 ### Heroku
 
-Paid (Eco dynos from $5/month), but the most "deploy and forget" option: always on, fast, no sleep, no caps to think about. Use the deploy button above, or the [Colab deployer notebook](https://colab.research.google.com/github/SunilRoy-dev/stremio-telegram-debrid/blob/beta/deployment/colab/deploy_heroku.ipynb) if you want to do it from a browser form.
+Paid (Eco dynos from $5/month), always on, fast, no sleep. `app.json` configures the official `heroku/heroku-buildpack-activestorage-preview` buildpack (for `ffmpeg`/`ffprobe`) ahead of `heroku/python` and sets `TRUST_PROXY_HEADERS=true`. Because Heroku dyno storage is ephemeral, pass credentials as Config Vars. Use the deploy button above, or the [Colab deployer notebook](https://colab.research.google.com/github/SunilRoy-dev/stremio-telegram-debrid/blob/main/deployment/colab/deploy_heroku.ipynb).
 
 ### Google Colab (temporary runs)
 
-Free and surprisingly useful for testing. Install dependencies and run the server in the notebook, expose it via an ngrok tunnel (free [ngrok](https://ngrok.com) account for a token), and paste the URL into Stremio. The container dies after a few hours or when you close the tab, so it's a demo environment, not a home.
+Free and useful for testing. The [Colab notebook](https://colab.research.google.com/github/SunilRoy-dev/stremio-telegram-debrid/blob/main/deployment/colab/deploy_colab.ipynb) clones `main`, installs `ffmpeg`, starts the server with an ngrok tunnel, and prints the manifest + `/configure` URLs. The container dies after a few hours or when you close the tab, so it's a demo environment, not a home.
 
 ---
 
 ## Run it on your own machine
 
-**With Python (3.10+):**
+**With Python (3.11+ recommended, 3.10+ supported):**
+
+Install **`ffmpeg`** (includes `ffprobe`) first if you want combined HLS multi-part stitching.
 
 ```bash
 git clone https://github.com/SunilRoy-dev/stremio-telegram-debrid.git
@@ -385,15 +412,15 @@ pip install -r requirements.txt
 python addon.py
 ```
 
-Then open `http://localhost:7860` (or better: `http://localhost:7860/configure`) and set things up. For Stremio to reach a local server from other devices, you'll need a tunnel (ngrok, cloudflared) or to keep everything on one device.
+Then open `http://localhost:7860` (or `http://localhost:7860/configure`) and set things up. For Stremio to reach a local server from other devices, you'll need a tunnel (ngrok, cloudflared) or to keep everything on one device.
 
 **With Docker Compose:**
 
 ```bash
-docker-compose up --build
+docker compose up --build
 ```
 
-The `data/` folder is mounted as a volume, so your cache and wizard config survive container rebuilds.
+The `data/` folder is mounted as a volume at `/app/data` (ensure UID `1000` can write to it), `.env` is optional for wizard-first runs, `init: true` reaps child `ffmpeg` processes, and the container includes a `/health` healthcheck.
 
 **On a VPS with Traefik (Viren070's template):** if you run [Viren070/docker-compose-template](https://github.com/Viren070/docker-compose-template), drop in the pre-made compose file:
 
@@ -402,7 +429,7 @@ mkdir -p apps/stremio-telegram-debrid
 curl -s https://raw.githubusercontent.com/SunilRoy-dev/stremio-telegram-debrid/main/deployment/vps/compose.yaml -o apps/stremio-telegram-debrid/compose.yaml
 ```
 
-Then add `- apps/stremio-telegram-debrid/compose.yaml` under the `include:` section of the template's root compose file, make sure `addon` is in your `COMPOSE_PROFILES`, and run `docker compose up -d`. If you already run a global Watchtower container, delete the `stremio-telegram-debrid-updater` block from the compose file to avoid running two of them.
+Then add `- apps/stremio-telegram-debrid/compose.yaml` under the `include:` section of the template's root compose file, make sure `addon` is in your `COMPOSE_PROFILES`, set `TRUST_PROXY_HEADERS=true` in `.env` (since Traefik sits in front), and run `docker compose up -d`. The compose file mounts `./data:/app/data` so config and cache survive Watchtower updates. If you already run a global Watchtower container, delete the `stremio-telegram-debrid-updater` block from the compose file to avoid running two of them.
 
 ---
 
@@ -411,7 +438,7 @@ Then add `- apps/stremio-telegram-debrid/compose.yaml` under the `include:` sect
 ### Method A — 1-Click Install via Landing Page (Easiest)
 1. Open your deployed URL `https://your-deployed-url` in any web browser.
 2. If you set an `API_KEY`, type it into the input box on the landing page.
-3. Click **Install on Stremio** to open the Stremio desktop or mobile app directly, or click **Open in Web Stremio** if you watch from your browser.
+3. Click **Install on Stremio App** to open the Stremio desktop or mobile app directly, or click **Install on Stremio Web** if you watch from your browser.
 
 ### Method B — Manual Install
 1. Open **Stremio** (desktop, mobile or web).
@@ -421,12 +448,13 @@ Then add `- apps/stremio-telegram-debrid/compose.yaml` under the `include:` sect
    - With API key: `https://your-deployed-url/YOUR_API_KEY/manifest.json` (or `https://your-deployed-url/manifest.json?api_key=YOUR_API_KEY`)
 4. Click **Install** when prompted.
 5. In Stremio, open your Discover or Home screen. Your Telegram video catalogs and Continue Watching rows will appear automatically.
-6. When playing a video matching your channel files, you'll see stream options labeled `▶ TG Play` or `▶ TG Channel` at the top of the streams panel.
+6. When playing split videos, you'll see `[HLS · N Parts]` for combined playback followed by `Part 1/N` .. `Part N/N` in numeric order.
 
 ### Troubleshooting: Nothing shows up?
-- **Check file names:** The addon matches files by reading captions and clean names. Check the [naming guide](#naming-and-matching-guide) — e.g. `Video_Title_2023.1080p.mkv` or `Video_Title_S01E01.mkv`.
+- **Check file names:** The addon matches files by reading captions and clean names. Check the [naming guide](#naming-and-matching-guide) — e.g. `My_Video_2025_1080p.mkv` or `Demo_Series_S01E01.mkv`.
 - **Check channel ID:** Private channels must start with `-100` (e.g. `-1001234567890`). See [how to find your channel ID](#one-time-setup-find-your-channel-id).
 - **Check bot permissions:** If using a bot token instead of a user session, the bot *must* be added as an administrator in the private channel.
+- **Check health:** Open `https://your-deployed-url/health` to verify whether the addon is healthy or currently in a Telegram FloodWait cooldown.
 - **Clear cache:** If you uploaded new files recently, click **Clear persistent cache** in `/configure` or wait for `CACHE_TTL` (default 30 mins) to expire.
 - **Check connection:** Open `/configure` and click **Test Telegram connection** to verify your credentials are alive and responding.
 
@@ -442,6 +470,7 @@ Built on top of some great open source:
 
 - **[FastAPI](https://fastapi.tiangolo.com/)** and **[Uvicorn](https://www.uvicorn.org/)** — the web server doing the proxying.
 - **[Pyrogram](https://github.com/pyrogram/pyrogram)** + **[tgcrypto](https://github.com/pyrogram/tgcrypto)** — the Telegram connection and its speed.
+- **[FFmpeg](https://ffmpeg.org/)** — multi-part HLS stitching and audio normalization.
 - **[Cinemeta](https://github.com/Stremio/stremio-cinemeta)** — Stremio's own metadata service, used as fallback.
 - **[TMDB](https://www.themoviedb.org/)** — posters, titles and genre data. This product uses the TMDB API but is not endorsed or certified by TMDB.
 

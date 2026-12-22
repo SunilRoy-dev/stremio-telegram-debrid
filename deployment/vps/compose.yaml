@@ -2,11 +2,32 @@ services:
   stremio-telegram-debrid:
     container_name: stremio-telegram-debrid
     image: ghcr.io/sunilroy-dev/stremio-telegram-debrid:latest
+    init: true
     restart: unless-stopped
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - PORT=7860
+      - DATA_DIR=/app/data
+      # Set TRUST_PROXY_HEADERS=true in .env if Traefik is the single reverse proxy in front
+    volumes:
+      # Persistent SQLite cache + wizard config (survives Watchtower updates; ensure UID 1000 can write)
+      - ./data:/app/data
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; port = os.getenv('PORT', '7860'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=4).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     profiles:
       - stremio-telegram-debrid
       - debrid
@@ -15,7 +36,7 @@ services:
       - traefik
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.stremio-telegram-debrid.rule=Host('stremio-tg.${DOMAIN}')"
+      - "traefik.http.routers.stremio-telegram-debrid.rule=Host(`stremio-tg.${DOMAIN}`)"
       - "traefik.http.routers.stremio-telegram-debrid.entrypoints=websecure"
       - "traefik.http.routers.stremio-telegram-debrid.tls.certresolver=letsencrypt"
       - "traefik.http.services.stremio-telegram-debrid.loadbalancer.server.port=7860"
@@ -26,7 +47,7 @@ services:
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-    command: stremio-telegram-debrid --cleanup --interval 300
+    command: stremio-telegram-debrid --cleanup --interval 3600
     profiles:
       - stremio-telegram-debrid
       - debrid

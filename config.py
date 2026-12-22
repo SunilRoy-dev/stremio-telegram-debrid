@@ -1,3 +1,4 @@
+import math
 import os
 
 try:
@@ -9,32 +10,108 @@ except ImportError:
 import config_store
 
 
+def _to_bool(val, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return bool(val)
+    if val is None:
+        return default
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _to_int(val, default: int, min_val: int = None, max_val: int = None) -> int:
+    if isinstance(val, bool) or val is None:
+        parsed = default
+    else:
+        try:
+            s = str(val).strip()
+            parsed = int(s) if s != "" else default
+        except (ValueError, TypeError):
+            parsed = default
+    if min_val is not None:
+        parsed = max(min_val, parsed)
+    if max_val is not None:
+        parsed = min(max_val, parsed)
+    return parsed
+
+
+def _to_float(val, default: float, min_val: float = None, max_val: float = None) -> float:
+    if isinstance(val, bool) or val is None:
+        parsed = default
+    else:
+        try:
+            s = str(val).strip()
+            parsed = float(s) if s != "" else default
+            if not math.isfinite(parsed):
+                parsed = default
+        except (ValueError, TypeError):
+            parsed = default
+    if min_val is not None:
+        parsed = max(min_val, parsed)
+    if max_val is not None:
+        parsed = min(max_val, parsed)
+    return parsed
+
+
 def _env_bool(name: str, default: str = "false") -> bool:
-    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+    return _to_bool(os.getenv(name, default), _to_bool(default, False))
+
+
+def _env_int(name: str, default: int, min_val: int = None, max_val: int = None) -> int:
+    return _to_int(os.getenv(name), default, min_val=min_val, max_val=max_val)
+
+
+def _env_float(name: str, default: float, min_val: float = None, max_val: float = None) -> float:
+    return _to_float(os.getenv(name), default, min_val=min_val, max_val=max_val)
 
 
 class Config:
-    PORT = int(os.getenv("PORT", 7860))
-    ADDON_URL = os.getenv("ADDON_URL", f"http://localhost:{PORT}").rstrip("/")
-    API_KEY = os.getenv("API_KEY", "")
-    CACHE_TTL = int(os.getenv("CACHE_TTL", 1800))
-    TIMEZONE = os.getenv("TIMEZONE", "UTC")
+    PORT = _env_int("PORT", 7860, min_val=1, max_val=65535)
+    ADDON_URL = (os.getenv("ADDON_URL") or f"http://localhost:{PORT}").strip().rstrip("/")
+    API_KEY = (os.getenv("API_KEY") or "").strip()
+    CACHE_TTL = _env_int("CACHE_TTL", 1800, min_val=60, max_val=7 * 86400)
+    NEGATIVE_CACHE_TTL = _env_int("NEGATIVE_CACHE_TTL", 300, min_val=15, max_val=86400)
+    CACHE_MAX_ENTRIES = _env_int("CACHE_MAX_ENTRIES", 5000, min_val=200, max_val=200000)
+    TIMEZONE = (os.getenv("TIMEZONE") or "UTC").strip() or "UTC"
 
     API_ID = os.getenv("API_ID")
-    API_HASH = os.getenv("API_HASH")
-    BOT_TOKEN = os.getenv("BOT_TOKEN")
-    USER_SESSION_STRING = os.getenv("USER_SESSION_STRING", "")
+    API_HASH = (os.getenv("API_HASH") or "").strip() or None
+    BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip() or None
+    USER_SESSION_STRING = (os.getenv("USER_SESSION_STRING") or "").strip()
 
     TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID")
     LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID")
 
-    TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
-    TMDB_LANGUAGE = os.getenv("TMDB_LANGUAGE", "en-US")
+    TMDB_API_KEY = (os.getenv("TMDB_API_KEY") or "").strip()
+    TMDB_LANGUAGE = (os.getenv("TMDB_LANGUAGE") or "en-US").strip() or "en-US"
 
     RATE_LIMIT_ENABLED = _env_bool("RATE_LIMIT_ENABLED", "false")
-    RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", 120))
-    RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", 60))
-    RATE_LIMIT_STREAM_REQUESTS = int(os.getenv("RATE_LIMIT_STREAM_REQUESTS", 600))
+    RATE_LIMIT_REQUESTS = _env_int("RATE_LIMIT_REQUESTS", 120, min_val=1, max_val=100000)
+    RATE_LIMIT_WINDOW = _env_int("RATE_LIMIT_WINDOW", 60, min_val=1, max_val=86400)
+    RATE_LIMIT_STREAM_REQUESTS = _env_int("RATE_LIMIT_STREAM_REQUESTS", 600, min_val=1, max_val=200000)
+    RATE_LIMIT_MAX_KEYS = _env_int("RATE_LIMIT_MAX_KEYS", 10000, min_val=100, max_val=500000)
+    RATE_LIMIT_GLOBAL_API = _env_int("RATE_LIMIT_GLOBAL_API", 0, min_val=0, max_val=1000000)
+    RATE_LIMIT_GLOBAL_STREAM = _env_int("RATE_LIMIT_GLOBAL_STREAM", 0, min_val=0, max_val=1000000)
+
+    TRUST_PROXY_HEADERS = _env_bool("TRUST_PROXY_HEADERS", "false")
+    TRUST_PROXY_HOPS = _env_int("TRUST_PROXY_HOPS", 1, min_val=1, max_val=10)
+
+    # Anti-ban Telegram client pacing & concurrency defaults
+    TG_MIN_RPC_GAP = _env_float("TG_MIN_RPC_GAP", 1.0, min_val=0.25, max_val=30.0)
+    TG_MAX_CONCURRENT_MEDIA = _env_int("TG_MAX_CONCURRENT_MEDIA", 2, min_val=1, max_val=4)
+    TG_MIN_CHUNK_GAP = _env_float("TG_MIN_CHUNK_GAP", 0.05, min_val=0.0, max_val=5.0)
+    TG_MAX_STREAM_MBPS = _env_float("TG_MAX_STREAM_MBPS", 0.0, min_val=0.0, max_val=1000.0)
+    TG_FILE_REF_REFRESH_COOLDOWN = _env_int("TG_FILE_REF_REFRESH_COOLDOWN", 30, min_val=5, max_val=3600)
+    TG_MAX_FLOOD_WAIT_SLEEP = _env_int("TG_MAX_FLOOD_WAIT_SLEEP", 60, min_val=5, max_val=300)
+    TG_SYNC_COOLDOWN = _env_int("TG_SYNC_COOLDOWN", 120, min_val=30, max_val=86400)
+    TG_INITIAL_SYNC_LIMIT = _env_int("TG_INITIAL_SYNC_LIMIT", 200, min_val=1, max_val=500)
+    TG_INCREMENTAL_SYNC_LIMIT = _env_int("TG_INCREMENTAL_SYNC_LIMIT", 40, min_val=1, max_val=200)
 
     WATCH_LOG_EVENTS = _env_bool("WATCH_LOG_EVENTS", "true")
 
@@ -56,13 +133,47 @@ class Config:
 
     @classmethod
     def normalize(cls):
-        try:
-            cls.API_ID = int(cls.API_ID)
-        except (ValueError, TypeError):
-            pass
+        cls.PORT = _to_int(cls.PORT, 7860, min_val=1, max_val=65535)
+        cls.CACHE_TTL = _to_int(cls.CACHE_TTL, 1800, min_val=60, max_val=7 * 86400)
+        cls.NEGATIVE_CACHE_TTL = _to_int(cls.NEGATIVE_CACHE_TTL, 300, min_val=15, max_val=86400)
+        cls.CACHE_MAX_ENTRIES = _to_int(cls.CACHE_MAX_ENTRIES, 5000, min_val=200, max_val=200000)
 
-        if isinstance(cls.ADDON_URL, str):
-            cls.ADDON_URL = cls.ADDON_URL.strip().rstrip("/")
+        cls.RATE_LIMIT_REQUESTS = _to_int(cls.RATE_LIMIT_REQUESTS, 120, min_val=1, max_val=100000)
+        cls.RATE_LIMIT_WINDOW = _to_int(cls.RATE_LIMIT_WINDOW, 60, min_val=1, max_val=86400)
+        cls.RATE_LIMIT_STREAM_REQUESTS = _to_int(cls.RATE_LIMIT_STREAM_REQUESTS, 600, min_val=1, max_val=200000)
+        cls.RATE_LIMIT_MAX_KEYS = _to_int(cls.RATE_LIMIT_MAX_KEYS, 10000, min_val=100, max_val=500000)
+        cls.RATE_LIMIT_GLOBAL_API = _to_int(cls.RATE_LIMIT_GLOBAL_API, 0, min_val=0, max_val=1000000)
+        cls.RATE_LIMIT_GLOBAL_STREAM = _to_int(cls.RATE_LIMIT_GLOBAL_STREAM, 0, min_val=0, max_val=1000000)
+        cls.TRUST_PROXY_HOPS = _to_int(cls.TRUST_PROXY_HOPS, 1, min_val=1, max_val=10)
+
+        cls.TG_MIN_RPC_GAP = _to_float(cls.TG_MIN_RPC_GAP, 1.0, min_val=0.25, max_val=30.0)
+        cls.TG_MAX_CONCURRENT_MEDIA = _to_int(cls.TG_MAX_CONCURRENT_MEDIA, 2, min_val=1, max_val=4)
+        cls.TG_MIN_CHUNK_GAP = _to_float(cls.TG_MIN_CHUNK_GAP, 0.05, min_val=0.0, max_val=5.0)
+        cls.TG_MAX_STREAM_MBPS = _to_float(cls.TG_MAX_STREAM_MBPS, 0.0, min_val=0.0, max_val=1000.0)
+        cls.TG_FILE_REF_REFRESH_COOLDOWN = _to_int(cls.TG_FILE_REF_REFRESH_COOLDOWN, 30, min_val=5, max_val=3600)
+        cls.TG_MAX_FLOOD_WAIT_SLEEP = _to_int(cls.TG_MAX_FLOOD_WAIT_SLEEP, 60, min_val=5, max_val=300)
+        cls.TG_SYNC_COOLDOWN = _to_int(cls.TG_SYNC_COOLDOWN, 120, min_val=30, max_val=86400)
+        cls.TG_INITIAL_SYNC_LIMIT = _to_int(cls.TG_INITIAL_SYNC_LIMIT, 200, min_val=1, max_val=500)
+        cls.TG_INCREMENTAL_SYNC_LIMIT = _to_int(cls.TG_INCREMENTAL_SYNC_LIMIT, 40, min_val=1, max_val=200)
+
+        if not isinstance(cls.API_ID, bool):
+            try:
+                if cls.API_ID is not None and str(cls.API_ID).strip() != "":
+                    cls.API_ID = int(str(cls.API_ID).strip())
+            except (ValueError, TypeError):
+                pass
+
+        for attr in ("ADDON_URL", "API_KEY", "API_HASH", "BOT_TOKEN", "USER_SESSION_STRING", "TMDB_API_KEY", "TMDB_LANGUAGE", "TIMEZONE"):
+            val = getattr(cls, attr, None)
+            if isinstance(val, str):
+                stripped = val.strip()
+                if attr == "ADDON_URL":
+                    stripped = stripped.rstrip("/")
+                elif attr == "TIMEZONE" and not stripped:
+                    stripped = "UTC"
+                elif attr == "TMDB_LANGUAGE" and not stripped:
+                    stripped = "en-US"
+                setattr(cls, attr, stripped)
 
         for attr in ("TELEGRAM_CHANNEL_ID", "LOG_CHANNEL_ID"):
             val = getattr(cls, attr, None)
@@ -72,10 +183,14 @@ class Config:
                     try:
                         setattr(cls, attr, int(stripped))
                     except ValueError:
-                        pass
+                        setattr(cls, attr, stripped)
+                else:
+                    setattr(cls, attr, stripped)
 
-        cls.RATE_LIMIT_ENABLED = bool(cls.RATE_LIMIT_ENABLED)
-        cls.WATCH_LOG_EVENTS = bool(cls.WATCH_LOG_EVENTS)
+        cls.RATE_LIMIT_ENABLED = _to_bool(cls.RATE_LIMIT_ENABLED, False)
+        cls.TRUST_PROXY_HEADERS = _to_bool(cls.TRUST_PROXY_HEADERS, False)
+        cls.WATCH_LOG_EVENTS = _to_bool(cls.WATCH_LOG_EVENTS, True)
+        cls.DISABLE_WIZARD = _to_bool(cls.DISABLE_WIZARD, False)
 
     @classmethod
     def validate(cls):
@@ -95,9 +210,14 @@ class Config:
                 "Complete setup at /configure or set environment variables."
             )
 
+        if isinstance(cls.API_ID, bool):
+            raise ValueError("API_ID must be a positive integer.")
         try:
             cls.API_ID = int(cls.API_ID)
         except (ValueError, TypeError):
             raise ValueError("API_ID must be a valid integer.")
+        if cls.API_ID <= 0:
+            raise ValueError("API_ID must be a positive integer.")
 
         cls.normalize()
+

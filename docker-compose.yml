@@ -1,13 +1,30 @@
-version: '3.8'
-
 services:
   addon:
     build: .
     container_name: tg-stremio-addon
+    init: true
     ports:
       - "7860:7860"
     env_file:
-      - .env
+      - path: .env
+        required: false
+    environment:
+      - DATA_DIR=/app/data
     volumes:
-      - ./data:/app/data   # persistent SQLite cache + wizard config (survives restarts)
+      # Persistent SQLite cache + wizard config (survives restarts; ensure UID 1000 can write)
+      - ./data:/app/data
+    stop_grace_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; port = os.getenv('PORT', '7860'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=4).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
