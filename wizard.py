@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import threading
 import time
 from typing import Callable, Optional
 from urllib.parse import quote, urlparse
@@ -52,6 +53,8 @@ _save_lock = asyncio.Lock()
 _test_lock = asyncio.Lock()
 _resync_lock = asyncio.Lock()
 _last_test_at = 0.0
+_setup_token_log_lock = threading.Lock()
+_logged_setup_token_id: Optional[tuple[str, str]] = None
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _OVERRIDE_IMDB_RE = re.compile(r"^tt\d{4,12}$")
@@ -60,6 +63,28 @@ _OVERRIDE_IMDB_RE = re.compile(r"^tt\d{4,12}$")
 def set_on_reconfigure(cb: Callable):
     global _on_reconfigure
     _on_reconfigure = cb
+
+
+def log_setup_token_if_needed() -> bool:
+    """Create and log the one-time first-run setup token once per token/process."""
+    global _logged_setup_token_id
+    if getattr(Config, "DISABLE_WIZARD", False) or not config_store.is_first_run():
+        return False
+    token = config_store.get_or_create_setup_token()
+    if not token:
+        return False
+    token_id = (config_store.DATA_DIR, _hash_token(token))
+    with _setup_token_log_lock:
+        if _logged_setup_token_id == token_id:
+            return False
+        _logged_setup_token_id = token_id
+    logger.warning("=" * 64)
+    logger.warning("FIRST-RUN SETUP TOKEN (one-time, required to claim /configure):")
+    logger.warning("  %s", token)
+    logger.warning("Paste this token at /configure to set your owner password,")
+    logger.warning("or set CONFIG_PASSWORD in your environment variables and restart.")
+    logger.warning("=" * 64)
+    return True
 
 
 def _apply_security_headers(resp):
@@ -712,16 +737,18 @@ def _render_password_page(error: str = "", first_run: bool = False) -> str:
     if first_run:
         notice = """
         <div class="alert info">
-            <strong>First-run setup:</strong> no owner password is configured yet.
-            You can claim this wizard now by setting an owner password below &mdash;
-            after that, only the password will unlock this page.
+            <strong>First-run setup:</strong> For your safety, only the owner can claim this server.
+            Paste the one-time Setup Token from your hosting platform logs, or set
+            <code>CONFIG_PASSWORD</code> in your environment variables and restart.
         </div>
         <form id="claimForm" class="login-box">
             <h2>Claim this addon</h2>
+            <div class="field"><label for="setupToken">Setup Token</label>
+            <input id="setupToken" type="password" placeholder="Paste the one-time Setup Token from logs" autocomplete="off" spellcheck="false" required></div>
             <div class="field"><label for="newPass">Set owner password</label>
-            <input id="newPass" type="password" placeholder="Choose a strong password (min 6 chars)" autocomplete="new-password"></div>
+            <input id="newPass" type="password" placeholder="Choose a strong password (min 6 chars)" autocomplete="new-password" required></div>
             <div class="field"><label for="newPass2">Repeat password</label>
-            <input id="newPass2" type="password" placeholder="Repeat the password" autocomplete="new-password"></div>
+            <input id="newPass2" type="password" placeholder="Repeat the password" autocomplete="new-password" required></div>
             <button type="submit" class="btn primary">Claim &amp; open wizard</button>
         </form>"""
         return _wrap_page("Setup", notice, page_mode="claim")
@@ -1464,8 +1491,13 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         });
         document.getElementById('claimForm')?.addEventListener('submit', async (e) => {
             e.preventDefault();
+            const setupToken = (document.getElementById('setupToken')?.value || '').trim();
             const p1 = document.getElementById('newPass').value;
             const p2 = document.getElementById('newPass2').value;
+            if (!setupToken) {
+                alert('Enter the one-time Setup Token from your server logs.');
+                return;
+            }
             if (!p1.trim() || p1.trim().length < 6 || p1 !== p2) {
                 alert('Passwords must match and be at least 6 characters.');
                 return;
@@ -1476,7 +1508,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 const res = await fetch('/configure/claim', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({password: p1})
+                    body: JSON.stringify({password: p1, setup_token: setupToken})
                 });
                 const j = await res.json().catch(() => ({}));
                 if (res.ok && j.token) {
@@ -1580,12 +1612,18 @@ h1 {{ font-family:'Plus Jakarta Sans',sans-serif; font-size:1.7rem; letter-spaci
 .test-result {{ font-size:.82rem; margin-left:10px; }}
 .foot-note {{ color:var(--text2); font-size:.78rem; line-height:1.6; }}
 .foot-note code {{ background:#27272a; padding:2px 6px; border-radius:4px; }}
+.site-footer {{ margin-top:26px; padding-top:16px; border-top:1px solid var(--border); text-align:center; font-size:.78rem; color:var(--text2); }}
+.site-footer a {{ color:#c4b5fd; text-decoration:none; }}
+.site-footer a:hover {{ text-decoration:underline; }}
 .btn:disabled {{ opacity:.6; cursor:wait; }}
 </style>
 </head>
 <body data-mode="{safe_mode}">
 <div class="wrap">
 {body}
+<div class="site-footer">
+  Developed by <a href="https://github.com/SunilRoy-dev" target="_blank" rel="noopener noreferrer">SunilRoy-dev</a> &middot; <a href="https://github.com/SunilRoy-dev/stremio-telegram-debrid" target="_blank" rel="noopener noreferrer">GitHub</a> &middot; Licensed under PolyForm NC 1.0.0
+</div>
 </div>
 <script>{script}</script>
 </body>
@@ -1623,6 +1661,7 @@ async def configure_page(request: Request):
         if _authorized(request):
             values = await _current_values()
             return _apply_security_headers(HTMLResponse(_render_wizard_for_request(values, request)))
+        log_setup_token_if_needed()
         return _apply_security_headers(HTMLResponse(_render_password_page(first_run=True)))
     if not _authorized(request):
         return _apply_security_headers(HTMLResponse(_render_password_page()))
@@ -1687,19 +1726,38 @@ async def configure_claim(request: Request):
         return _apply_security_headers(JSONResponse({"detail": "Invalid request"}, status_code=400))
     if not isinstance(body, dict):
         return _apply_security_headers(JSONResponse({"detail": "Invalid request"}, status_code=400))
+    raw_setup_token = body.get("setup_token", "")
+    if not isinstance(raw_setup_token, str):
+        raw_setup_token = ""
     password = body.get("password", "")
     if not isinstance(password, str):
-        return _apply_security_headers(JSONResponse({"detail": "Invalid password"}, status_code=400))
+        password = ""
 
-    ok, reason = config_store.claim_wizard(password)
+    ok, reason = config_store.claim_wizard(password, setup_token=raw_setup_token)
     if not ok:
         if reason == "already_claimed":
             _record_failed_login(client_ip)
+            logger.warning(f"Rejected wizard claim on already-claimed instance from {client_ip}")
             return _apply_security_headers(JSONResponse({"detail": "Already claimed"}, status_code=403))
+        if reason == "invalid_setup_token":
+            _record_failed_login(client_ip)
+            logger.warning(f"Failed wizard claim attempt from {client_ip}")
+            return _apply_security_headers(
+                JSONResponse(
+                    {
+                        "detail": (
+                            "Invalid setup token. Check your server logs for the one-time "
+                            "Setup Token or set CONFIG_PASSWORD."
+                        )
+                    },
+                    status_code=403,
+                )
+            )
         if reason == "save_failed":
             return _apply_security_headers(JSONResponse({"detail": "Failed to persist config"}, status_code=500))
         return _apply_security_headers(JSONResponse({"detail": reason}, status_code=400))
 
+    _clear_failed_logins(client_ip)
     Config.apply_file_overrides()
     token = _issue_session()
     resp = _apply_security_headers(JSONResponse({"ok": True, "token": token}))

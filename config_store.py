@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import tempfile
 import threading
 from urllib.parse import urlparse
@@ -80,18 +81,26 @@ _BOOL_KEYS = {
     "ENABLE_CHANNEL_CATALOGS",
     "ENABLE_GAP_SYNC",
 }
-_SECRET_KEYS = {"API_HASH", "BOT_TOKEN", "USER_SESSION_STRING", "API_KEY", "TMDB_API_KEY", "CONFIG_PASSWORD"}
+_SECRET_KEYS = {
+    "API_HASH", "BOT_TOKEN", "USER_SESSION_STRING", "API_KEY", "TMDB_API_KEY", "CONFIG_PASSWORD", "SETUP_TOKEN",
+}
 
 PBKDF2_PREFIX = "pbkdf2$"
 PBKDF2_ITERATIONS = 120_000
 MIN_PASSWORD_LEN = 6
 MAX_PASSWORD_LEN = 256
+SETUP_TOKEN_ENV = "SETUP_TOKEN"
+SETUP_TOKEN_FILENAME = ".setup_token"
+MIN_ENV_SETUP_TOKEN_LEN = 8
+MIN_STORED_SETUP_TOKEN_LEN = 16
+MAX_SETUP_TOKEN_LEN = 256
 
 _VERSIONED_HASH_RE = re.compile(r"^pbkdf2\$(\d+)\$([A-Za-z0-9+/=]{12,64})\$([A-Za-z0-9+/=]{43,44})$")
 _LEGACY_HASH_RE = re.compile(r"^([A-Za-z0-9+/]{22}==)\$([A-Za-z0-9+/]{43}=)$")
 _BOT_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]+$")
 _CHANNEL_RE = re.compile(r"^(?:-?\d+|@?[A-Za-z][A-Za-z0-9_]{3,63})$")
 _CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _file_lock = threading.RLock()
 
@@ -326,8 +335,128 @@ def can_unlock_wizard() -> bool:
     return False
 
 
+def _setup_token_file() -> str:
+    return os.path.join(DATA_DIR, SETUP_TOKEN_FILENAME)
+
+
+def _read_env_setup_token() -> tuple[str, bool]:
+    """Return (valid_env_token, had_invalid_env_value)."""
+    raw = os.getenv(SETUP_TOKEN_ENV, "").strip()
+    if not raw:
+        return "", False
+    if MIN_ENV_SETUP_TOKEN_LEN <= len(raw) <= MAX_SETUP_TOKEN_LEN and not _CTRL_RE.search(raw):
+        return raw, False
+    return "", True
+
+
+def _read_setup_token_file() -> str:
+    path = _setup_token_file()
+    if not os.path.exists(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+        if MIN_STORED_SETUP_TOKEN_LEN <= len(tok) <= MAX_SETUP_TOKEN_LEN and not _CTRL_RE.search(tok):
+            return tok
+    except Exception:
+        pass
+    return ""
+
+
+def _write_setup_token_file(token: str) -> bool:
+    tmp_path = None
+    path = _setup_token_file()
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=DATA_DIR, prefix=".setup_token.", suffix=".tmp")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(token + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        try:
+            dir_fd = os.open(DATA_DIR, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+        return True
+    except Exception as e:
+        logger.error(f"Failed to save setup token file: {e}")
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return False
+
+
+def get_or_create_setup_token() -> str:
+    """Return the active first-run setup token, creating .setup_token only on first run."""
+    with _file_lock:
+        if not is_first_run():
+            return ""
+        env_tok, env_invalid = _read_env_setup_token()
+        if env_tok:
+            return env_tok
+        if env_invalid:
+            logger.warning(
+                "SETUP_TOKEN env var must be %d-%d characters without control characters; "
+                "generating a random one-time setup token instead.",
+                MIN_ENV_SETUP_TOKEN_LEN,
+                MAX_SETUP_TOKEN_LEN,
+            )
+        existing = _read_setup_token_file()
+        if existing:
+            return existing
+        token = secrets.token_urlsafe(24)
+        if not _write_setup_token_file(token):
+            return ""
+        return token
+
+
+def verify_setup_token(candidate: str) -> bool:
+    """Fail-closed constant-time check against the active first-run setup token."""
+    if not isinstance(candidate, str) or not candidate or len(candidate) > MAX_SETUP_TOKEN_LEN:
+        return False
+    cand = candidate.strip()
+    if not cand:
+        return False
+    with _file_lock:
+        if not is_first_run():
+            return False
+        env_tok, _ = _read_env_setup_token()
+        expected = env_tok or _read_setup_token_file()
+        if not expected:
+            return False
+        return _safe_compare(cand, expected)
+
+
+def clear_setup_token() -> None:
+    """Remove the persisted .setup_token file if present."""
+    with _file_lock:
+        path = _setup_token_file()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning(f"Failed to remove setup token file: {e}")
+
+
 def is_first_run() -> bool:
-    """Allow open claim only on a brand-new instance with no config file or credentials."""
+    """True only on a brand-new instance with no config file or credentials."""
     with _file_lock:
         # Fail closed if config.json exists (even if corrupt or empty) to prevent takeover.
         if _config_file_state() != "missing":
@@ -350,18 +479,21 @@ def wizard_locked() -> bool:
     return not is_first_run()
 
 
-def claim_wizard(password: str) -> tuple[bool, str]:
-    """Atomically claim an unclaimed first-run instance with an owner password."""
-    if not isinstance(password, str) or len(password.strip()) < MIN_PASSWORD_LEN:
-        return False, f"Password must be at least {MIN_PASSWORD_LEN} characters."
-    if len(password) > MAX_PASSWORD_LEN:
-        return False, f"Password must be at most {MAX_PASSWORD_LEN} characters."
+def claim_wizard(password: str, setup_token: str = "") -> tuple[bool, str]:
+    """Atomically claim a first-run instance after verifying the one-time setup token."""
     with _file_lock:
         if not is_first_run():
             return False, "already_claimed"
+        if not verify_setup_token(setup_token):
+            return False, "invalid_setup_token"
+        if not isinstance(password, str) or len(password.strip()) < MIN_PASSWORD_LEN:
+            return False, f"Password must be at least {MIN_PASSWORD_LEN} characters."
+        if len(password) > MAX_PASSWORD_LEN:
+            return False, f"Password must be at most {MAX_PASSWORD_LEN} characters."
         cfg = {"CONFIG_PASSWORD": password}
         if not save_file_config(cfg):
             return False, "save_failed"
+        clear_setup_token()
         return True, ""
 
 
@@ -370,7 +502,7 @@ def mask_value(key: str, value) -> str:
         return ""
     s = str(value)
     if key in _SECRET_KEYS:
-        if key == "CONFIG_PASSWORD" or len(s) <= 12:
+        if key in ("CONFIG_PASSWORD", "SETUP_TOKEN") or len(s) <= 12:
             return "••••••••••"
         return "••••••••" + s[-3:]
     return s

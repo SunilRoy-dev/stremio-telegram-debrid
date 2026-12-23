@@ -517,6 +517,7 @@ async def lifespan(app: FastAPI):
             logger.warning(f"CONFIG INCOMPLETE: {e}")
             logger.warning("Open /configure in your browser to set up the addon.")
             logger.warning("=" * 60)
+            wizard.log_setup_token_if_needed()
         yield
     finally:
         global _finalizer_task

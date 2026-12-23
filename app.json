@@ -52,7 +52,11 @@
       "required": false
     },
     "CONFIG_PASSWORD": {
-      "description": "Password that protects the /configure web setup wizard",
+      "description": "Strongly recommended: locks /configure from first boot. If left unset, claiming /configure requires a one-time Setup Token printed only in server logs.",
+      "required": false
+    },
+    "SETUP_TOKEN": {
+      "description": "Optional custom one-time Setup Token for first-run /configure claiming when CONFIG_PASSWORD is unset (otherwise auto-generated and printed only in server logs).",
       "required": false
     },
     "DISABLE_WIZARD": {

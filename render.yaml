@@ -28,7 +28,9 @@ services:
       - key: API_KEY
         sync: false # Optional key to lock manifest at /<key>/manifest.json
       - key: CONFIG_PASSWORD
-        sync: false # Password to unlock /configure web setup wizard (recommended)
+        sync: false # Strongly recommended: locks /configure from first boot (otherwise a one-time Setup Token printed only in server logs is required to claim)
+      - key: SETUP_TOKEN
+        sync: false # Optional custom one-time Setup Token for first-run /configure claiming when CONFIG_PASSWORD is unset (else auto-generated in server logs)
       - key: DISABLE_WIZARD
         value: "false"
       - key: LOG_CHANNEL_ID

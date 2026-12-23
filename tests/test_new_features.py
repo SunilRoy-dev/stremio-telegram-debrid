@@ -62,7 +62,7 @@ _RESTRICTED_REPO_PATTERNS = [
 
 _SECRET_EXPORT_KEYS = {
     "API_ID", "API_HASH", "STRING_SESSION", "USER_SESSION_STRING", "BOT_TOKEN",
-    "API_KEY", "CONFIG_PASSWORD", "TMDB_API_KEY",
+    "API_KEY", "CONFIG_PASSWORD", "SETUP_TOKEN", "TMDB_API_KEY",
     "TELEGRAM_CHANNEL_ID", "TELEGRAM_LOG_CHANNEL_ID", "LOG_CHANNEL_ID",
     "ADDON_URL", "DISABLE_WIZARD",
 }
@@ -163,7 +163,10 @@ def isolated_wizard(tmp_path, monkeypatch, isolated_cache):
     monkeypatch.setattr(config_store, "DATA_DIR", str(data_dir))
     monkeypatch.setattr(config_store, "CONFIG_FILE", str(cfg_file))
 
-    for env_key in ("CONFIG_PASSWORD", "API_ID", "API_KEY", "BOT_TOKEN", "USER_SESSION_STRING"):
+    for env_key in (
+        "CONFIG_PASSWORD", "API_ID", "API_HASH", "API_KEY", "BOT_TOKEN",
+        "USER_SESSION_STRING", "TELEGRAM_CHANNEL_ID", "SETUP_TOKEN",
+    ):
         monkeypatch.delenv(env_key, raising=False)
 
     orig = {
@@ -179,15 +182,20 @@ def isolated_wizard(tmp_path, monkeypatch, isolated_cache):
     Config.DISABLE_WIZARD = False
     Config.CONFIG_PASSWORD = ""
     wizard._sessions.clear()
-    for attr in ("_failed_logins", "_login_attempts"):
+    for attr in ("_failed_logins", "_global_failed_logins", "_login_attempts"):
         if hasattr(wizard, attr):
             getattr(wizard, attr).clear()
+    wizard._logged_setup_token_id = None
 
     yield data_dir, cfg_file
 
     for k, v in orig.items():
         setattr(Config, k, v)
     wizard._sessions.clear()
+    for attr in ("_failed_logins", "_global_failed_logins", "_login_attempts"):
+        if hasattr(wizard, attr):
+            getattr(wizard, attr).clear()
+    wizard._logged_setup_token_id = None
 
 
 # ---------------------------------------------------------------------------
@@ -1049,7 +1057,12 @@ def test_wizard_health_cache_resync_overrides_export_import(isolated_wizard, mon
     async def _run():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
-            r_claim = await ac.post("/configure/claim", json={"password": "strongpassword1!"})
+            setup_token = config_store.get_or_create_setup_token()
+            assert setup_token
+            r_claim = await ac.post(
+                "/configure/claim",
+                json={"password": "strongpassword1!", "setup_token": setup_token},
+            )
             assert r_claim.status_code == 200
             token = r_claim.json()["token"]
             hdr = {"x-wizard-token": token}
