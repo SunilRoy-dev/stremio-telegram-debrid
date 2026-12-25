@@ -2241,13 +2241,14 @@ class _PartSession:
         disk_limit = _session_disk_limit_bytes()
         while True:
             self.last_access = time.monotonic()
-            # Resume POSIX-paused ffmpeg if backpressure had stopped it
+            # Resume POSIX-paused ffmpeg if idle reaper backpressure had stopped it
             if getattr(self, "_sigstopped", False) and self.proc is not None and self.proc.returncode is None:
                 import signal
                 sigcont = getattr(signal, "SIGCONT", None)
-                if sigcont is not None:
+                pid = getattr(self.proc, "pid", None)
+                if sigcont is not None and isinstance(pid, int) and pid > 0:
                     try:
-                        os.kill(self.proc.pid, sigcont)
+                        os.kill(pid, sigcont)
                     except OSError:
                         pass
                 self._sigstopped = False
@@ -2283,19 +2284,12 @@ class _PartSession:
             if self.proc is not None and self.proc.returncode is None:
                 disk_bytes, unconsumed_after = _dir_size_and_unconsumed(self.temp_dir, s_idx)
                 if unconsumed_after > 0 and (unconsumed_after >= _MAX_SESSION_AHEAD_SEGS or disk_bytes >= disk_limit):
-                    import signal
-                    sigstop = getattr(signal, "SIGSTOP", None)
-                    if sigstop is not None and not getattr(self, "_sigstopped", False):
-                        try:
-                            os.kill(self.proc.pid, sigstop)
-                            self._sigstopped = True
-                        except OSError:
-                            await _kill_and_reap(self.proc)
-                    else:
-                        logger.debug(
-                            f"Backpressure pausing session {self.key}: unconsumed={unconsumed_after}, disk={disk_bytes}"
-                        )
-                        await _kill_and_reap(self.proc)
+                    # Active reader is waiting for s_idx while ffmpeg already emitted ahead segments;
+                    # SIGSTOP would deadlock this loop, so kill and reap the session.
+                    logger.debug(
+                        f"Backpressure stopping session {self.key}: unconsumed={unconsumed_after}, disk={disk_bytes}"
+                    )
+                    await _kill_and_reap(self.proc)
 
             if self.proc is not None and self.proc.returncode is not None:
                 if self._is_seg_ready(s_idx):
@@ -2381,14 +2375,15 @@ async def _session_reaper():
                         if unconsumed_after >= _MAX_SESSION_AHEAD_SEGS or disk_bytes >= disk_limit:
                             import signal
                             sigstop = getattr(signal, "SIGSTOP", None)
-                            if sigstop is not None and not getattr(sess, "_sigstopped", False):
+                            pid = getattr(sess.proc, "pid", None)
+                            if sigstop is not None and isinstance(pid, int) and pid > 0 and not getattr(sess, "_sigstopped", False):
                                 try:
-                                    os.kill(sess.proc.pid, sigstop)
+                                    os.kill(pid, sigstop)
                                     sess._sigstopped = True
                                 except OSError:
                                     _sessions.pop(skey, None)
                                     to_close.append(sess)
-                            elif sigstop is None:
+                            elif sigstop is None or not (isinstance(pid, int) and pid > 0):
                                 _sessions.pop(skey, None)
                                 to_close.append(sess)
                 if not _sessions:
