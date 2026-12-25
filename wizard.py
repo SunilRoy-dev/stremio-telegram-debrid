@@ -60,7 +60,15 @@ _ENV_SECRET_KEYS = frozenset({
     "USER_SESSION_STRING",
     "API_KEY",
     "TMDB_API_KEY",
+    "TVDB_API_KEY",
+    "TVDB_PIN",
+    "CF_STREAM_SECRET",
     "CONFIG_PASSWORD",
+})
+_BLANK_PRESERVE_KEYS = frozenset({
+    "TVDB_API_KEY",
+    "TVDB_PIN",
+    "CF_STREAM_SECRET",
 })
 _TG_RECONFIGURE_KEYS = (
     "API_ID",
@@ -484,7 +492,7 @@ def _safe_stats() -> dict:
         return {}
 
 
-def _build_manifest_url(request: Optional[Request] = None) -> str:
+def _build_base_url(request: Optional[Request] = None) -> str:
     base = str(getattr(Config, "ADDON_URL", "") or "").strip().rstrip("/")
     if not base and request is not None:
         scheme = "https" if _is_https(request) else request.url.scheme
@@ -493,6 +501,11 @@ def _build_manifest_url(request: Optional[Request] = None) -> str:
             base = f"{scheme}://{host}"
     if not base:
         base = f"http://localhost:{getattr(Config, 'PORT', 7860)}"
+    return base
+
+
+def _build_manifest_url(request: Optional[Request] = None) -> str:
+    base = _build_base_url(request)
     api_key = str(getattr(Config, "API_KEY", "") or "").strip()
     if api_key:
         return f"{base}/{quote(api_key, safe='')}/manifest.json"
@@ -514,7 +527,7 @@ def _safe_int(val, default: int = 0) -> int:
     return default if parsed is None else parsed
 
 
-def _collect_health_snapshot() -> dict:
+def _collect_health_snapshot(request: Optional[Request] = None) -> dict:
     """Aggregate safe non-secret health telemetry with zero Telegram RPCs."""
     # Telegram status (allowlisted fields only; never leak private chat IDs/secrets/paths).
     tg_raw = {}
@@ -680,6 +693,7 @@ def _collect_health_snapshot() -> dict:
 
     bandwidth_info = _collect_bandwidth_snapshot()
     status_alert = _build_status_alert(tg_raw, telegram_info, bandwidth_info)
+    config_warnings = _build_config_warnings(request=request)
 
     return {
         "ok": True,
@@ -694,6 +708,7 @@ def _collect_health_snapshot() -> dict:
         "backoff_warning_message": telegram_info["backoff_warning_message"],
         "effective_rpc_gap": telegram_info["effective_rpc_gap"],
         "alert": status_alert,
+        "config_warnings": config_warnings,
         "bandwidth": bandwidth_info,
         "telegram": telegram_info,
         "cache": cache_info,
@@ -859,6 +874,132 @@ def _build_status_alert(tg_raw: dict, telegram_info: dict, bandwidth_info: dict)
             "next_step": "Normal playback keeps working; pacing relaxes back to your configured gap automatically after clean requests.",
         }
     return bw_alert
+
+
+def _parse_bool_loose(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return bool(val)
+    if val is None:
+        return False
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _extract_request_hostname(request: Optional[Request]) -> str:
+    if request is None:
+        return ""
+    for hdr in ("x-forwarded-host", "host"):
+        raw = (request.headers.get(hdr) or "").split(",")[0].strip()
+        if not raw:
+            continue
+        parsed = urlparse(f"//{raw}")
+        host = (parsed.hostname or "").strip().lower()
+        if host:
+            return host
+    return (getattr(getattr(request, "url", None), "hostname", None) or "").strip().lower()
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower().strip("[]")
+    return h in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or h.startswith("127.")
+
+
+def _build_config_warnings(cfg=None, request: Optional[Request] = None) -> list[dict]:
+    """Return non-secret configuration sanity warnings/tips for /configure."""
+    source = Config if cfg is None else cfg
+
+    def _get(key: str, default=None):
+        if isinstance(source, dict):
+            return source.get(key, default)
+        return getattr(source, key, default)
+
+    warnings: list[dict] = []
+
+    bot_token = str(_get("BOT_TOKEN", "") or "").strip()
+    user_session = str(_get("USER_SESSION_STRING", "") or "").strip()
+    if bot_token and not user_session:
+        warnings.append({
+            "level": "warn",
+            "title": "Bot token only (2 GB limit)",
+            "message": (
+                "BOT_TOKEN is configured without USER_SESSION_STRING. "
+                "Telegram limits bots to 2 GB files and disables channel history sync."
+            ),
+        })
+
+    warn_gb = max(0.0, _safe_float(_get("MONTHLY_BANDWIDTH_WARN_GB", 0.0), 0.0))
+    cap_gb = max(0.0, _safe_float(_get("MONTHLY_BANDWIDTH_CAP_GB", 0.0), 0.0))
+    if warn_gb > 0 and cap_gb > 0 and warn_gb >= cap_gb:
+        warnings.append({
+            "level": "warn",
+            "title": "Bandwidth warning threshold is at or above the cap",
+            "message": (
+                f"MONTHLY_BANDWIDTH_WARN_GB ({warn_gb:.2f} GB) is at or above "
+                f"MONTHLY_BANDWIDTH_CAP_GB ({cap_gb:.2f} GB). Lower the warning threshold in Section 6 "
+                "to get an early heads-up before streaming pauses."
+            ),
+        })
+
+    if _parse_bool_loose(_get("ENABLE_ANIME_KITSU", False)):
+        warnings.append({
+            "level": "info",
+            "title": "Anime lookup enabled",
+            "message": (
+                "Refresh or reinstall the addon once in Stremio so kitsu:, anilist:, "
+                "and mal: ID prefixes are picked up."
+            ),
+        })
+
+    addon_url = str(_get("ADDON_URL", "") or "").strip()
+    if addon_url:
+        parsed_addon = urlparse(addon_url)
+        addon_is_local = (
+            parsed_addon.scheme.lower() == "http"
+            and (parsed_addon.hostname or "").strip().lower() in ("localhost", "127.0.0.1")
+        )
+        if addon_is_local:
+            req_host = _extract_request_hostname(request)
+            if req_host and not _is_loopback_host(req_host):
+                warnings.append({
+                    "level": "warn",
+                    "title": "ADDON_URL still points to localhost",
+                    "message": (
+                        "ADDON_URL is set to a local address (localhost / 127.0.0.1), so install "
+                        "and stream links will not open on phones or TVs. Update ADDON_URL in Section 2 "
+                        "to your public server address."
+                    ),
+                })
+
+    meta_provider = str(_get("META_PROVIDER", "auto") or "auto").strip().lower()
+    meta_fallback = str(_get("META_FALLBACK_PROVIDER", "cinemeta") or "cinemeta").strip().lower()
+    enable_tvdb = _parse_bool_loose(_get("ENABLE_TVDB", False))
+    tvdb_api_key = str(_get("TVDB_API_KEY", "") or "").strip()
+    if (meta_provider == "tvdb" or meta_fallback == "tvdb") and (not enable_tvdb or not tvdb_api_key):
+        warnings.append({
+            "level": "warn",
+            "title": "TVDB selected without active credentials",
+            "message": (
+                "TVDB is selected as a metadata provider or fallback, but it requires both "
+                "ENABLE_TVDB enabled and your own TVDB_API_KEY set in Section 6. "
+                "Lookups will fall back automatically until both are configured."
+            ),
+        })
+
+    cf_mode = str(_get("CF_STREAM_MODE", "off") or "off").strip().lower()
+    cf_url = str(_get("CF_STREAM_URL", "") or "").strip()
+    cf_secret = str(_get("CF_STREAM_SECRET", "") or "").strip()
+    if cf_mode and cf_mode != "off" and (not cf_url or len(cf_secret) < 16):
+        warnings.append({
+            "level": "warn",
+            "title": "Cloudflare streaming proxy is incomplete",
+            "message": (
+                "Cloudflare proxy mode is enabled, but Cloudflare stream links stay disabled "
+                "until CF_STREAM_URL is set and CF_STREAM_SECRET is at least 16 characters in Section 6."
+            ),
+        })
+
+    return warnings
 
 
 def _validate_episode_map_fallback(parsed_map: dict) -> tuple[Optional[dict], Optional[str]]:
@@ -1121,6 +1262,15 @@ _TUNING_DEFAULTS = {
     "PREFERRED_SUB_LANG": "",
     "MONTHLY_BANDWIDTH_WARN_GB": "0",
     "MONTHLY_BANDWIDTH_CAP_GB": "0",
+    "META_PROVIDER": "auto",
+    "META_FALLBACK_PROVIDER": "cinemeta",
+    "ENABLE_TVDB": "false",
+    "TVDB_API_KEY": "",
+    "TVDB_PIN": "",
+    "CF_STREAM_MODE": "off",
+    "CF_STREAM_URL": "",
+    "CF_STREAM_SECRET": "",
+    "CF_STREAM_TTL_HOURS": "24",
 }
 
 
@@ -1156,10 +1306,17 @@ def _field(
     min_val: str = None,
     max_val: str = None,
     step: str = None,
+    no_echo: bool = False,
 ) -> str:
     v = values.get(key, "")
-    shown = markupsafe.escape(config_store.mask_value(key, v) if secret else v)
-    had_value = "1" if v else "0"
+    if no_echo:
+        shown = ""
+        had_value = "0"
+        eff_placeholder = "Saved — leave blank to keep current" if v else placeholder
+    else:
+        shown = markupsafe.escape(config_store.mask_value(key, v) if secret else v)
+        had_value = "1" if v else "0"
+        eff_placeholder = placeholder
     hint_html = f'<div class="hint">{hint}</div>' if hint else ""
     fid = markupsafe.escape(input_id or key)
     esc_key = markupsafe.escape(key)
@@ -1175,7 +1332,7 @@ def _field(
     return f"""
     <div class="field" data-key="{esc_key}">
         <label for="f_{fid}">{esc_label}</label>
-        <input id="f_{fid}" data-key="{esc_key}" data-had-value="{had_value}" type="{esc_type}" value="{shown}" placeholder="{markupsafe.escape(placeholder)}" autocomplete="off" spellcheck="false"{extra_attrs}>
+        <input id="f_{fid}" data-key="{esc_key}" data-had-value="{had_value}" type="{esc_type}" value="{shown}" placeholder="{markupsafe.escape(eff_placeholder)}" autocomplete="off" spellcheck="false"{extra_attrs}>
         {hint_html}
     </div>"""
 
@@ -1247,6 +1404,9 @@ def _render_wizard(
     enable_anime_kitsu: bool = False,
     health: Optional[dict] = None,
     manifest_url: str = "",
+    base_url: str = "",
+    channels: Optional[list[dict]] = None,
+    enable_tvdb: bool = False,
 ) -> str:
     cur_lang = str(values.get("TMDB_LANGUAGE") or "en-US").strip() or "en-US"
     lang_choices = list(LANGUAGES)
@@ -1268,6 +1428,53 @@ def _render_wizard(
     mem_options = "".join(
         f'<option value="{code}" {"selected" if cur_mem == code else ""}>{markupsafe.escape(label)}</option>'
         for code, label in mem_choices
+    )
+
+    meta_provider_choices = (
+        ("auto", "Auto (TMDB if key set, else Cinemeta)"),
+        ("tmdb", "TMDB"),
+        ("cinemeta", "Cinemeta (IMDb)"),
+        ("tvdb", "TheTVDB (requires API key & toggle)"),
+        ("kitsu", "Kitsu (anime)"),
+        ("anilist", "AniList (anime)"),
+        ("mal", "MyAnimeList (anime)"),
+    )
+    cur_meta_provider = str(values.get("META_PROVIDER") or "auto").strip().lower()
+    if cur_meta_provider not in {code for code, _ in meta_provider_choices}:
+        cur_meta_provider = "auto"
+    meta_provider_options = "".join(
+        f'<option value="{code}" {"selected" if cur_meta_provider == code else ""}>{markupsafe.escape(label)}</option>'
+        for code, label in meta_provider_choices
+    )
+
+    meta_fallback_choices = (
+        ("cinemeta", "Cinemeta (IMDb)"),
+        ("tmdb", "TMDB"),
+        ("tvdb", "TheTVDB (requires API key & toggle)"),
+        ("kitsu", "Kitsu (anime)"),
+        ("anilist", "AniList (anime)"),
+        ("mal", "MyAnimeList (anime)"),
+        ("none", "None (no fallback)"),
+    )
+    cur_meta_fallback = str(values.get("META_FALLBACK_PROVIDER") or "cinemeta").strip().lower()
+    if cur_meta_fallback not in {code for code, _ in meta_fallback_choices}:
+        cur_meta_fallback = "cinemeta"
+    meta_fallback_options = "".join(
+        f'<option value="{code}" {"selected" if cur_meta_fallback == code else ""}>{markupsafe.escape(label)}</option>'
+        for code, label in meta_fallback_choices
+    )
+
+    cf_mode_choices = (
+        ("off", "Off (stream directly from this server)"),
+        ("cloudflare", "Cloudflare Worker only"),
+        ("both", "Both (Cloudflare Worker + direct backup)"),
+    )
+    cur_cf_mode = str(values.get("CF_STREAM_MODE") or "off").strip().lower()
+    if cur_cf_mode not in {code for code, _ in cf_mode_choices}:
+        cur_cf_mode = "off"
+    cf_mode_options = "".join(
+        f'<option value="{code}" {"selected" if cur_cf_mode == code else ""}>{markupsafe.escape(label)}</option>'
+        for code, label in cf_mode_choices
     )
 
     h = health if isinstance(health, dict) else _collect_health_snapshot()
@@ -1341,6 +1548,37 @@ def _render_wizard(
 
     esc_manifest = markupsafe.escape(manifest_url)
     manifest_display = "" if manifest_url else "display:none;"
+    safe_base_url = str(base_url or _build_base_url()).strip().rstrip("/")
+    esc_base_url = markupsafe.escape(safe_base_url)
+
+    cfg_warnings = h.get("config_warnings") if isinstance(h.get("config_warnings"), list) else []
+    cfg_warn_parts = []
+    for cw in cfg_warnings:
+        if not isinstance(cw, dict):
+            continue
+        cw_lvl = str(cw.get("level") or "warn").strip().lower()
+        cw_cls = "error" if cw_lvl == "error" else ("info" if cw_lvl == "info" else "warn")
+        cw_title = markupsafe.escape(str(cw.get("title") or ""))
+        cw_msg = markupsafe.escape(str(cw.get("message") or ""))
+        if cw_title or cw_msg:
+            cfg_warn_parts.append(
+                f'<div class="alert {cw_cls}" role="note"><strong>{cw_title}</strong><div>{cw_msg}</div></div>'
+            )
+    config_warnings_html = "".join(cfg_warn_parts)
+
+    ch_list = channels if isinstance(channels, list) else _get_channel_display_items()
+    ch_option_tags = []
+    for entry in ch_list:
+        if not isinstance(entry, dict):
+            continue
+        cidx = max(1, _safe_int(entry.get("index"), 0))
+        if cidx <= 0:
+            continue
+        clbl = markupsafe.escape(f"Channel {cidx}")
+        ch_option_tags.append(f'<option value="{cidx}">{clbl}</option>')
+    ch_options_html = "".join(ch_option_tags)
+    us_channel_options = '<option value="0">All channels</option>' + ch_options_html
+    qt_channel_options = ch_options_html or '<option value="1">Channel 1</option>'
 
     html = f"""
     <div class="wizard-header">
@@ -1359,6 +1597,8 @@ def _render_wizard(
         <div id="statusAlertNext" class="hint" style="color:inherit;opacity:0.9;">{markupsafe.escape(alert_next)}</div>
     </div>
 
+    <div id="configWarnings" class="config-warnings">{config_warnings_html}</div>
+
     <div id="alerts"></div>
 
     <div id="manifestBox" class="manifest-card" style="{manifest_display}">
@@ -1368,6 +1608,35 @@ def _render_wizard(
             <button type="button" class="btn secondary" id="btnCopyManifest">Copy URL</button>
         </div>
         <div class="hint">Paste this URL into Stremio &rarr; Add-ons to install your addon. Keep API-keyed URLs private.</div>
+    </div>
+
+    <div id="profileLinksBox" class="manifest-card profile-links-card" data-base-url="{esc_base_url}">
+        <div class="manifest-title">Family Profile &amp; Playlist Links</div>
+        <div class="hint" style="margin-top:4px;">Generate separate watch-history links for Stremio or Nuvio (<code>/p/&lt;name&gt;/manifest.json</code>) and an M3U playlist link for VLC, MPV, or Kodi (<code>/playlist.m3u</code>).</div>
+        <div class="grid" style="margin:12px 0 8px;">
+            <div class="field">
+                <label for="pfName">Profile name (optional, a-z, 0-9, _ or -)</label>
+                <input id="pfName" type="text" maxlength="32" placeholder="e.g. alex or living-room" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field">
+                <label for="pfApiKey">API key (optional, only if enabled)</label>
+                <input id="pfApiKey" type="password" value="" placeholder="Type API key to include it in links" autocomplete="off" spellcheck="false">
+            </div>
+        </div>
+        <div class="field">
+            <label for="pfManifestUrl">Stremio / Nuvio Profile Manifest URL</label>
+            <div class="copy-row" style="margin-top:4px;">
+                <input id="pfManifestUrl" type="text" readonly value="">
+                <button type="button" class="btn secondary btn-sm" id="btnCopyProfileManifest">Copy</button>
+            </div>
+        </div>
+        <div class="field" style="margin-top:10px;">
+            <label for="pfPlaylistUrl">VLC / MPV / Kodi M3U Playlist URL</label>
+            <div class="copy-row" style="margin-top:4px;">
+                <input id="pfPlaylistUrl" type="text" readonly value="">
+                <button type="button" class="btn secondary btn-sm" id="btnCopyPlaylistM3u">Copy</button>
+            </div>
+        </div>
     </div>
 
     <div class="health-card" id="healthCard">
@@ -1528,6 +1797,50 @@ def _render_wizard(
             <input type="checkbox" id="f_TRUST_PROXY_HEADERS" data-key="TRUST_PROXY_HEADERS" {"checked" if trust_proxy else ""}>
             <span>Trust reverse-proxy headers (X-Forwarded-For / X-Forwarded-Proto) — enable only behind Traefik, Nginx, Render or Heroku</span>
         </label>
+
+        <h3 class="us-subhead">Metadata Provider &amp; Optional TVDB</h3>
+        <div class="grid">
+            <div class="field">
+                <label for="f_META_PROVIDER">Primary metadata provider</label>
+                <select id="f_META_PROVIDER" data-key="META_PROVIDER">{meta_provider_options}</select>
+                <div class="hint">Used first for posters, titles, and details. Auto picks TMDB if a key is set, else Cinemeta.</div>
+            </div>
+            <div class="field">
+                <label for="f_META_FALLBACK_PROVIDER">Fallback metadata provider</label>
+                <select id="f_META_FALLBACK_PROVIDER" data-key="META_FALLBACK_PROVIDER">{meta_fallback_options}</select>
+                <div class="hint">Used automatically when the primary provider is unconfigured or returns no match.</div>
+            </div>
+        </div>
+        <label class="toggle">
+            <input type="checkbox" id="f_ENABLE_TVDB" data-key="ENABLE_TVDB" {"checked" if enable_tvdb else ""}>
+            <span>Enable optional TheTVDB v4 metadata lookup (off by default; requires your own TVDB v4 API key)</span>
+        </label>
+        <div class="grid">
+            {_field("TVDB_API_KEY", "TVDB API Key (optional)", values, "Your TVDB v4 API key", secret=True, input_type="password", no_echo=True,
+                    hint="Secret — never shown again after saving. Leave blank to keep the current value.")}
+            {_field("TVDB_PIN", "TVDB PIN (optional)", values, "Optional TVDB subscriber PIN", secret=True, input_type="password", no_echo=True,
+                    hint="Optional subscriber PIN (secret — never shown again after saving. Leave blank to keep current).")}
+        </div>
+
+        <h3 class="us-subhead">Self-Hosted Cloudflare Streaming Proxy (Optional)</h3>
+        <div class="alert info" style="margin-top:8px;">
+            Deploy our own <code>deployment/cloudflare/worker.js</code> to your Cloudflare account for faster edge routing and HMAC-signed expiring links. Never send your Telegram session string or bot token to any third-party Worker.
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="f_CF_STREAM_MODE">Cloudflare stream mode</label>
+                <select id="f_CF_STREAM_MODE" data-key="CF_STREAM_MODE">{cf_mode_options}</select>
+                <div class="hint">Off streams directly from this server; Both returns Cloudflare plus a direct backup link.</div>
+            </div>
+            {_field("CF_STREAM_URL", "Cloudflare Worker URL (optional)", values, "https://your-worker.workers.dev", input_type="url",
+                    hint="HTTPS base URL of your own self-hosted Worker.")}
+        </div>
+        <div class="grid">
+            {_field("CF_STREAM_SECRET", "Cloudflare signing secret (optional)", values, "Min 16 characters (HMAC signing secret)", secret=True, input_type="password", no_echo=True,
+                    hint="Shared HMAC secret (min 16 chars when enabled; never shown again after saving. Leave blank to keep current).")}
+            {_field("CF_STREAM_TTL_HOURS", "Signed link TTL (hours)", values, "24", input_type="number", min_val="1", max_val="168", step="1",
+                    hint="How long signed Cloudflare proxy links stay valid (1–168 hours, default 24).")}
+        </div>
     </details>
 
     <details class="sec" id="secOverrides">
@@ -1688,12 +2001,180 @@ def _render_wizard(
 
     <details class="sec">
         <summary>12. Unmatched / no-poster files</summary>
-        <p class="hint" style="margin-top:10px;">Lists local indexed video files that have no match or poster yet (zero Telegram RPCs). Click <strong>Add Override</strong> to pre-fill Section 7.</p>
+        <p class="hint" style="margin-top:10px;">Lists local indexed video files that have no match or poster yet (zero Telegram RPCs). Click <strong>Add Override</strong> to pre-fill Section 7 or <strong>Tag File</strong> to pre-fill Section 13.</p>
         <div class="actions" style="margin-top:12px;">
             <button type="button" class="btn secondary" id="btnLoadUnmatched">Refresh list</button>
         </div>
         <div id="unmatchedSummary" class="hint"></div>
         <div id="unmatchedList" class="overrides-list"></div>
+    </details>
+
+    <details class="sec" id="secUploadSession">
+        <summary>13. Manual upload tagging session &amp; quick-tag</summary>
+        <p class="hint" style="margin-top:10px;">Start a timed tagging session before uploading files to Telegram so new uploads are tagged in your local library without editing Telegram messages. You can undo the last tag anytime or quick-tag older uploads below.</p>
+
+        <div id="uploadSessionCard" class="us-idle" style="margin-top:12px;">
+            <div id="usIdleText" class="hint" style="margin-top:0;">No active upload tagging session.</div>
+            <div id="usActiveBody" style="display:none;">
+                <div class="us-head">
+                    <div>
+                        <strong id="usActiveTitle">Active session</strong>
+                        <span class="badge badge-ok" id="usCountdown" style="margin-left:8px;">00:00</span>
+                    </div>
+                    <div class="btn-row">
+                        <button type="button" class="btn secondary btn-sm" id="btnUsUndo">Undo Last</button>
+                        <button type="button" class="btn danger btn-sm" id="btnUsStop">Stop Session</button>
+                    </div>
+                </div>
+                <div class="us-meta" id="usActiveMeta"></div>
+                <div class="health-grid" style="margin-top:10px;">
+                    <div class="h-item"><span class="h-label">Tagged files</span><span class="h-val" id="usTaggedCount">0</span></div>
+                    <div class="h-item"><span class="h-label">Next episode</span><span class="h-val" id="usNextEpisode">-</span></div>
+                    <div class="h-item"><span class="h-label">Channel scope</span><span class="h-val" id="usChannelLabel">All channels</span></div>
+                </div>
+            </div>
+        </div>
+
+        <h3 class="us-subhead">Start tagging session</h3>
+        <div class="grid">
+            <div class="field">
+                <label for="us_title">Title</label>
+                <input id="us_title" type="text" maxlength="200" placeholder="e.g. Sample Series">
+            </div>
+            <div class="field">
+                <label for="us_type">Media type</label>
+                <select id="us_type">
+                    <option value="series" selected>Series</option>
+                    <option value="movie">Movie</option>
+                </select>
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="us_imdb">IMDb ID (optional)</label>
+                <input id="us_imdb" type="text" maxlength="16" placeholder="tt1234567">
+            </div>
+            <div class="field">
+                <label for="us_anime_id">Anime ID (optional)</label>
+                <input id="us_anime_id" type="text" maxlength="32" placeholder="kitsu:123 / anilist:123 / mal:123">
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="us_year">Year (optional)</label>
+                <input id="us_year" type="number" min="1900" max="2100" placeholder="2025">
+            </div>
+            <div class="field">
+                <label for="us_channel">Channel selector</label>
+                <select id="us_channel">{us_channel_options}</select>
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="us_season">Season (optional)</label>
+                <input id="us_season" type="number" min="0" max="99" placeholder="1">
+            </div>
+            <div class="field">
+                <label for="us_start_ep">Start episode (optional)</label>
+                <input id="us_start_ep" type="number" min="0" max="9999" placeholder="1">
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="us_duration">Duration (minutes)</label>
+                <input id="us_duration" type="number" min="1" max="1440" value="30">
+            </div>
+            <div class="field">
+                <label for="us_poster">Poster URL (optional, https:// only)</label>
+                <input id="us_poster" type="url" maxlength="500" placeholder="https://example.com/poster.jpg">
+            </div>
+        </div>
+        <div class="field" style="margin-top:10px;">
+            <label for="us_description">Description (optional, max 1000 chars)</label>
+            <textarea id="us_description" rows="2" maxlength="1000" placeholder="Short custom description shown in Stremio"></textarea>
+        </div>
+        <div class="field" style="margin-top:10px;">
+            <label for="us_notes">Notes (optional, max 200 chars)</label>
+            <input id="us_notes" type="text" maxlength="200" placeholder="Short note">
+        </div>
+        <label class="toggle">
+            <input type="checkbox" id="us_auto_inc" checked>
+            <span>Auto-increment episode number after each uploaded file</span>
+        </label>
+        <div class="actions" style="margin-top:12px;">
+            <button type="button" class="btn primary" id="btnUsStart">Start Session</button>
+            <button type="button" class="btn secondary" id="btnUsRefresh">Refresh status</button>
+        </div>
+
+        <h3 class="us-subhead">Quick-tag an existing indexed file</h3>
+        <div class="grid">
+            <div class="field">
+                <label for="qt_channel">Channel</label>
+                <select id="qt_channel">{qt_channel_options}</select>
+            </div>
+            <div class="field">
+                <label for="qt_msg_id">Message ID</label>
+                <input id="qt_msg_id" type="number" min="1" placeholder="42">
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="qt_title">Title</label>
+                <input id="qt_title" type="text" maxlength="200" placeholder="e.g. Demo Clip">
+            </div>
+            <div class="field">
+                <label for="qt_type">Media type</label>
+                <select id="qt_type">
+                    <option value="movie" selected>Movie</option>
+                    <option value="series">Series</option>
+                </select>
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="qt_imdb">IMDb ID (optional)</label>
+                <input id="qt_imdb" type="text" maxlength="16" placeholder="tt1234567">
+            </div>
+            <div class="field">
+                <label for="qt_anime_id">Anime ID (optional)</label>
+                <input id="qt_anime_id" type="text" maxlength="32" placeholder="kitsu:123 / anilist:123 / mal:123">
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="qt_year">Year (optional)</label>
+                <input id="qt_year" type="number" min="1900" max="2100" placeholder="2025">
+            </div>
+            <div class="field">
+                <label for="qt_notes">Notes (optional)</label>
+                <input id="qt_notes" type="text" maxlength="200" placeholder="Short note">
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="qt_season">Season (optional)</label>
+                <input id="qt_season" type="number" min="0" max="99" placeholder="1">
+            </div>
+            <div class="field">
+                <label for="qt_episode">Episode (optional)</label>
+                <input id="qt_episode" type="number" min="0" max="9999" placeholder="1">
+            </div>
+        </div>
+        <div class="field" style="margin-top:10px;">
+            <label for="qt_poster">Poster URL (optional, https:// only)</label>
+            <input id="qt_poster" type="url" maxlength="500" placeholder="https://example.com/poster.jpg">
+        </div>
+        <div class="field" style="margin-top:10px;">
+            <label for="qt_description">Description (optional, max 1000 chars)</label>
+            <textarea id="qt_description" rows="2" maxlength="1000" placeholder="Short custom description"></textarea>
+        </div>
+        <div class="actions" style="margin-top:12px;">
+            <button type="button" class="btn secondary" id="btnQtSave">Save Tag</button>
+            <button type="button" class="btn secondary" id="btnReloadTags">Reload tags</button>
+        </div>
+
+        <h3 class="us-subhead">Existing tags</h3>
+        <div id="uploadTagsList" class="overrides-list"></div>
     </details>
 
     <div class="actions">
@@ -1788,6 +2269,309 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             fallback();
         }
     }
+    let usTimerId = null;
+    function stopUsTimer() {
+        if (usTimerId !== null) {
+            clearInterval(usTimerId);
+            usTimerId = null;
+        }
+    }
+    function formatCountdown(totalSec) {
+        const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const rem = s % 60;
+        const pad = (n) => String(n).padStart(2, '0');
+        return h > 0 ? (pad(h) + ':' + pad(m) + ':' + pad(rem)) : (pad(m) + ':' + pad(rem));
+    }
+    function startUsTimer(expiresAtSec) {
+        stopUsTimer();
+        const el = document.getElementById('usCountdown');
+        const tick = () => {
+            const rem = expiresAtSec - (Date.now() / 1000);
+            if (el) el.textContent = formatCountdown(rem);
+            if (rem <= 0) {
+                stopUsTimer();
+                loadUploadSession();
+            }
+        };
+        tick();
+        if ((expiresAtSec - (Date.now() / 1000)) > 0) {
+            usTimerId = setInterval(tick, 1000);
+        }
+    }
+    function renderConfigWarnings(warnings) {
+        const box = document.getElementById('configWarnings');
+        if (!box) return;
+        box.innerHTML = '';
+        if (!Array.isArray(warnings) || warnings.length === 0) return;
+        warnings.forEach(w => {
+            if (!w || (!w.title && !w.message)) return;
+            const lvl = String(w.level || 'warn').toLowerCase();
+            const div = document.createElement('div');
+            div.className = 'alert ' + (lvl === 'error' ? 'error' : (lvl === 'info' ? 'info' : 'warn'));
+            div.setAttribute('role', 'note');
+            if (w.title) {
+                const strong = document.createElement('strong');
+                strong.textContent = String(w.title);
+                div.appendChild(strong);
+            }
+            if (w.message) {
+                const msg = document.createElement('div');
+                msg.textContent = String(w.message);
+                div.appendChild(msg);
+            }
+            box.appendChild(div);
+        });
+    }
+    function sanitizeProfileName(raw) {
+        return String(raw || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32);
+    }
+    function getSafeBaseUrl() {
+        const box = document.getElementById('profileLinksBox');
+        const raw = (box?.dataset?.baseUrl || '').trim().replace(/\/+$/, '');
+        if (raw) return raw;
+        try { return String(window.location.origin || '').replace(/\/+$/, ''); } catch (e) { return ''; }
+    }
+    function updateProfileLinks() {
+        const nameEl = document.getElementById('pfName');
+        const keyEl = document.getElementById('pfApiKey');
+        const manEl = document.getElementById('pfManifestUrl');
+        const m3uEl = document.getElementById('pfPlaylistUrl');
+        if (!manEl || !m3uEl) return;
+        let profile = '';
+        if (nameEl) {
+            profile = sanitizeProfileName(nameEl.value);
+            if (nameEl.value !== profile) nameEl.value = profile;
+        }
+        const key = (keyEl?.value || '').trim();
+        const base = getSafeBaseUrl();
+        const prefix = key ? ('/' + encodeURIComponent(key)) : '';
+        manEl.value = base + prefix + (profile ? ('/p/' + profile + '/manifest.json') : '/manifest.json');
+        m3uEl.value = base + prefix + '/playlist.m3u';
+    }
+    function populateChannelSelects(channels) {
+        if (!Array.isArray(channels)) return;
+        const usSel = document.getElementById('us_channel');
+        const qtSel = document.getElementById('qt_channel');
+        if (usSel) {
+            const prev = usSel.value || '0';
+            usSel.innerHTML = '';
+            const allOpt = document.createElement('option');
+            allOpt.value = '0';
+            allOpt.textContent = 'All channels';
+            usSel.appendChild(allOpt);
+            channels.forEach(ch => {
+                const idx = Number(ch?.index || 0);
+                if (idx <= 0) return;
+                const opt = document.createElement('option');
+                opt.value = String(idx);
+                opt.textContent = ch.label ? String(ch.label) : ('Channel ' + idx);
+                usSel.appendChild(opt);
+            });
+            usSel.value = Array.from(usSel.options).some(o => o.value === prev) ? prev : '0';
+        }
+        if (qtSel) {
+            const prev = qtSel.value || '1';
+            qtSel.innerHTML = '';
+            channels.forEach(ch => {
+                const idx = Number(ch?.index || 0);
+                if (idx <= 0) return;
+                const opt = document.createElement('option');
+                opt.value = String(idx);
+                opt.textContent = ch.label ? String(ch.label) : ('Channel ' + idx);
+                qtSel.appendChild(opt);
+            });
+            if (qtSel.options.length === 0) {
+                const fallbackOpt = document.createElement('option');
+                fallbackOpt.value = '1';
+                fallbackOpt.textContent = 'Channel 1';
+                qtSel.appendChild(fallbackOpt);
+            }
+            qtSel.value = Array.from(qtSel.options).some(o => o.value === prev) ? prev : qtSel.options[0].value;
+        }
+    }
+    function renderUploadSession(session) {
+        const card = document.getElementById('uploadSessionCard');
+        const idle = document.getElementById('usIdleText');
+        const body = document.getElementById('usActiveBody');
+        if (!card || !idle || !body) return;
+        const isActive = Boolean(session && typeof session === 'object' && session.active !== false);
+        if (!isActive) {
+            stopUsTimer();
+            card.className = 'us-idle';
+            idle.style.display = '';
+            body.style.display = 'none';
+            return;
+        }
+        card.className = 'us-active-card';
+        idle.style.display = 'none';
+        body.style.display = '';
+        const titleEl = document.getElementById('usActiveTitle');
+        const metaEl = document.getElementById('usActiveMeta');
+        const countEl = document.getElementById('usTaggedCount');
+        const nextEl = document.getElementById('usNextEpisode');
+        const chEl = document.getElementById('usChannelLabel');
+        if (titleEl) titleEl.textContent = String(session.title || session.imdb_id || session.anime_id || 'Active session');
+        if (metaEl) {
+            const parts = [];
+            if (session.media_type) parts.push(String(session.media_type));
+            if (session.year) parts.push(String(session.year));
+            if (session.imdb_id) parts.push(String(session.imdb_id));
+            if (session.anime_id) parts.push(String(session.anime_id));
+            if (session.season !== null && session.season !== undefined && session.season !== '') {
+                parts.push('Season ' + String(session.season));
+            }
+            if (session.auto_increment === false) parts.push('Auto-increment off');
+            else parts.push('Auto-increment on');
+            if (session.notes) parts.push(String(session.notes));
+            metaEl.textContent = parts.join(' · ');
+        }
+        if (countEl) countEl.textContent = String(session.tagged_count ?? session.count ?? 0);
+        if (nextEl) {
+            const nep = session.next_episode;
+            nextEl.textContent = (nep !== null && nep !== undefined && nep !== '') ? String(nep) : '-';
+        }
+        if (chEl) chEl.textContent = String(session.channel_label || 'All channels');
+
+        const expRaw = Number(session.expires_at);
+        const remRaw = Number(session.remaining_s);
+        let expiresAt = 0;
+        if (Number.isFinite(expRaw) && expRaw > 0) {
+            expiresAt = expRaw;
+        } else if (Number.isFinite(remRaw) && remRaw > 0) {
+            expiresAt = (Date.now() / 1000) + remRaw;
+        }
+        if (expiresAt > 0) {
+            startUsTimer(expiresAt);
+        } else {
+            stopUsTimer();
+            const cd = document.getElementById('usCountdown');
+            if (cd) cd.textContent = 'active';
+        }
+    }
+    async function loadUploadSession() {
+        try {
+            const res = await fetch('/configure/upload-session', {headers: authOnlyHeaders(), cache: 'no-store'});
+            if (!res.ok) return;
+            const j = await res.json().catch(() => null);
+            if (!j) return;
+            if (Array.isArray(j.channels)) populateChannelSelects(j.channels);
+            renderUploadSession(j.session || null);
+        } catch (e) {}
+    }
+    function renderUploadTags(tags) {
+        const container = document.getElementById('uploadTagsList');
+        if (!container) return;
+        container.innerHTML = '';
+        if (!Array.isArray(tags) || tags.length === 0) {
+            const p = document.createElement('p');
+            p.className = 'hint';
+            p.textContent = 'No manual upload tags saved yet.';
+            container.appendChild(p);
+            return;
+        }
+        const tbl = document.createElement('table');
+        tbl.className = 'mini-table';
+        const thead = document.createElement('thead');
+        const hr = document.createElement('tr');
+        ['Location', 'Title', 'IDs', 'Year', 'Type', 'S/E', 'Action'].forEach(lbl => {
+            const th = document.createElement('th');
+            th.textContent = lbl;
+            hr.appendChild(th);
+        });
+        thead.appendChild(hr);
+        tbl.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        tags.forEach(tag => {
+            const tr = document.createElement('tr');
+            const cidx = Number(tag.channel_index || 0);
+            const msgId = Number(tag.msg_id || 0);
+            const chLabel = tag.channel_label ? String(tag.channel_label) : (cidx > 0 ? ('Channel ' + cidx) : 'Channel ?');
+            const loc = msgId > 0 ? (chLabel + ' #' + msgId) : chLabel;
+            const idParts = [];
+            if (tag.imdb_id) idParts.push(String(tag.imdb_id));
+            if (tag.anime_id) idParts.push(String(tag.anime_id));
+            let se = '';
+            if (tag.season !== null && tag.season !== undefined && tag.season !== '') {
+                se += 'S' + String(tag.season).padStart(2, '0');
+            }
+            if (tag.episode !== null && tag.episode !== undefined && tag.episode !== '') {
+                se += 'E' + String(tag.episode).padStart(2, '0');
+            }
+            [
+                loc,
+                String(tag.title || ''),
+                idParts.join(' · '),
+                tag.year ? String(tag.year) : '',
+                String(tag.media_type || ''),
+                se,
+            ].forEach(val => {
+                const td = document.createElement('td');
+                td.textContent = val;
+                tr.appendChild(td);
+            });
+            const act = document.createElement('td');
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'btn danger btn-sm';
+            delBtn.textContent = 'Delete';
+            if (cidx <= 0 || msgId <= 0) {
+                delBtn.disabled = true;
+            } else {
+                delBtn.addEventListener('click', async () => {
+                    if (!confirm('Delete tag for ' + loc + '?')) return;
+                    const res = await fetch(
+                        '/configure/upload-tags/' + encodeURIComponent(String(cidx)) + '/' + encodeURIComponent(String(msgId)),
+                        {method: 'DELETE', headers: authOnlyHeaders()}
+                    );
+                    const j = await res.json().catch(() => ({}));
+                    alertBox(res.ok ? 'Upload tag deleted.' : ('Delete failed: ' + (j.detail || 'unknown')), res.ok);
+                    if (res.ok) { loadUploadTags(); loadUploadSession(); }
+                });
+            }
+            act.appendChild(delBtn);
+            tr.appendChild(act);
+            tbody.appendChild(tr);
+        });
+        tbl.appendChild(tbody);
+        container.appendChild(tbl);
+    }
+    async function loadUploadTags() {
+        try {
+            const res = await fetch('/configure/upload-tags', {headers: authOnlyHeaders(), cache: 'no-store'});
+            if (!res.ok) return;
+            const j = await res.json().catch(() => ({}));
+            renderUploadTags(j.tags || []);
+        } catch (e) {}
+    }
+    function prefillQuickTagForm(item) {
+        if (!item) return;
+        const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+        const qtCh = document.getElementById('qt_channel');
+        const cidx = Number(item.channel_index || 0);
+        if (qtCh && cidx > 0) {
+            if (!Array.from(qtCh.options).some(o => o.value === String(cidx))) {
+                const opt = document.createElement('option');
+                opt.value = String(cidx);
+                opt.textContent = 'Channel ' + cidx;
+                qtCh.appendChild(opt);
+            }
+            qtCh.value = String(cidx);
+        }
+        setVal('qt_msg_id', item.msg_id ? String(item.msg_id) : '');
+        setVal('qt_title', String(item.title || item.suggested_title || ''));
+        setVal('qt_year', item.year ? String(item.year) : '');
+        const mt = String(item.media_type || '').toLowerCase();
+        setVal('qt_type', (mt === 'series' || mt === 'movie') ? mt : 'movie');
+        const det = document.getElementById('secUploadSession');
+        if (det) det.open = true;
+        const targetEl = document.getElementById('qt_title') || document.getElementById('qt_msg_id');
+        if (targetEl) {
+            targetEl.scrollIntoView({behavior: 'smooth', block: 'center'});
+            setTimeout(() => { try { targetEl.focus(); } catch (e) {} }, 200);
+        }
+    }
     function renderStatusAlert(alertObj) {
         const box = document.getElementById('statusAlertBanner');
         const tEl = document.getElementById('statusAlertTitle');
@@ -1867,6 +2651,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         setText('hFfmpeg', h.ffmpeg_available ? 'Ready' : 'Missing');
 
         renderStatusAlert(data.alert || null);
+        renderConfigWarnings(data.config_warnings || []);
         renderBandwidth(data.bandwidth || null);
 
         const warn = document.getElementById('healthWarning');
@@ -2150,6 +2935,8 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 tr.appendChild(td);
             });
             const act = document.createElement('td');
+            const actWrap = document.createElement('div');
+            actWrap.className = 'btn-row';
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'btn secondary btn-sm';
@@ -2162,7 +2949,22 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                     media_type: String(item.media_type || ''),
                 });
             });
-            act.appendChild(btn);
+            const tagBtn = document.createElement('button');
+            tagBtn.type = 'button';
+            tagBtn.className = 'btn secondary btn-sm';
+            tagBtn.textContent = 'Tag File';
+            tagBtn.addEventListener('click', () => {
+                prefillQuickTagForm({
+                    channel_index: item.channel_index || 0,
+                    msg_id: item.msg_id || 0,
+                    title: String(item.suggested_title || ''),
+                    year: item.year || '',
+                    media_type: String(item.media_type || ''),
+                });
+            });
+            actWrap.appendChild(btn);
+            actWrap.appendChild(tagBtn);
+            act.appendChild(actWrap);
             tr.appendChild(act);
             tbody.appendChild(tr);
         });
@@ -2259,6 +3061,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         a.click();
         setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
     }
+    const BLANK_KEEP_SECRETS = new Set(['CONFIG_PASSWORD', 'TVDB_API_KEY', 'TVDB_PIN', 'CF_STREAM_SECRET']);
     function collect() {
         const data = {};
         document.querySelectorAll('[data-key]').forEach(el => {
@@ -2268,7 +3071,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             const rawVal = k === 'CONFIG_PASSWORD' ? el.value : el.value.trim();
             if (rawVal.includes('••••')) return;
             if (rawVal === '') {
-                if (k !== 'CONFIG_PASSWORD' && el.dataset.hadValue === '1') {
+                if (!BLANK_KEEP_SECRETS.has(k) && el.dataset.hadValue === '1') {
                     data[k] = '';
                 }
                 return;
@@ -2281,9 +3084,14 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         document.querySelectorAll('[data-key]').forEach(el => {
             const k = el.dataset.key;
             if (!k || el.type === 'checkbox' || (el.tagName !== 'INPUT' && el.tagName !== 'SELECT')) return;
-            if (k === 'CONFIG_PASSWORD') {
+            if (BLANK_KEEP_SECRETS.has(k)) {
                 if (el.value !== '' && !el.value.includes('••••')) {
-                    el.dataset.hadValue = '1';
+                    if (k === 'CONFIG_PASSWORD') {
+                        el.dataset.hadValue = '1';
+                    } else {
+                        el.dataset.hadValue = '0';
+                        el.placeholder = 'Saved — leave blank to keep current';
+                    }
                     el.value = '';
                 }
                 return;
@@ -2334,6 +3142,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                     if (j.manifest_url) showManifestUrl(j.manifest_url);
                     alertBox('Saved & applied! ' + (j.note || ''), true);
                     refreshHealth();
+                    loadUploadSession();
                 } else {
                     alertBox('Error: ' + (j.errors ? j.errors.join(' | ') : (j.detail || 'unknown')), false);
                 }
@@ -2548,7 +3357,145 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 if (btn) { btn.disabled = false; btn.textContent = 'Refresh list'; }
             }
         });
+        document.getElementById('pfName')?.addEventListener('input', () => updateProfileLinks());
+        document.getElementById('pfApiKey')?.addEventListener('input', () => updateProfileLinks());
+        document.getElementById('btnCopyProfileManifest')?.addEventListener('click', () => {
+            const input = document.getElementById('pfManifestUrl');
+            const btn = document.getElementById('btnCopyProfileManifest');
+            if (!input || !input.value) return;
+            copyTextWithFallback(input.value, (ok) => {
+                if (btn) {
+                    const prev = btn.textContent;
+                    btn.textContent = ok ? 'Copied!' : 'Copy failed';
+                    setTimeout(() => { btn.textContent = prev; }, 2000);
+                }
+            });
+        });
+        document.getElementById('btnCopyPlaylistM3u')?.addEventListener('click', () => {
+            const input = document.getElementById('pfPlaylistUrl');
+            const btn = document.getElementById('btnCopyPlaylistM3u');
+            if (!input || !input.value) return;
+            copyTextWithFallback(input.value, (ok) => {
+                if (btn) {
+                    const prev = btn.textContent;
+                    btn.textContent = ok ? 'Copied!' : 'Copy failed';
+                    setTimeout(() => { btn.textContent = prev; }, 2000);
+                }
+            });
+        });
+        document.getElementById('btnUsStart')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnUsStart');
+            if (btn) { btn.disabled = true; btn.textContent = 'Starting...'; }
+            try {
+                const payload = {
+                    title: (document.getElementById('us_title')?.value || '').trim(),
+                    imdb_id: (document.getElementById('us_imdb')?.value || '').trim(),
+                    anime_id: (document.getElementById('us_anime_id')?.value || '').trim(),
+                    year: (document.getElementById('us_year')?.value || '').trim(),
+                    media_type: (document.getElementById('us_type')?.value || 'series').trim(),
+                    season: (document.getElementById('us_season')?.value || '').trim(),
+                    next_episode: (document.getElementById('us_start_ep')?.value || '').trim(),
+                    auto_increment: Boolean(document.getElementById('us_auto_inc')?.checked),
+                    channel_index: Number(document.getElementById('us_channel')?.value || '0'),
+                    duration_minutes: (document.getElementById('us_duration')?.value || '30').trim(),
+                    poster_url: (document.getElementById('us_poster')?.value || '').trim(),
+                    description: (document.getElementById('us_description')?.value || '').trim(),
+                    notes: (document.getElementById('us_notes')?.value || '').trim(),
+                };
+                const res = await fetch('/configure/upload-session/start', {
+                    method: 'POST', headers: authHeaders(), body: JSON.stringify(payload),
+                });
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.ok) {
+                    renderUploadSession(j.session || null);
+                    alertBox('Upload tagging session started.', true);
+                } else {
+                    alertBox('Error: ' + (j.errors ? j.errors.join(' | ') : (j.detail || 'Failed to start session')), false);
+                }
+            } catch (err) {
+                alertBox('Request failed: ' + err, false);
+            }
+            if (btn) { btn.disabled = false; btn.textContent = 'Start Session'; }
+        });
+        document.getElementById('btnUsStop')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnUsStop');
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch('/configure/upload-session/stop', {
+                    method: 'POST', headers: authHeaders(), body: '{}',
+                });
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.ok) {
+                    renderUploadSession(null);
+                    alertBox('Upload tagging session stopped.', true);
+                } else {
+                    alertBox(j.detail || 'Failed to stop session.', false);
+                }
+            } catch (err) {
+                alertBox('Request failed: ' + err, false);
+            }
+            if (btn) btn.disabled = false;
+        });
+        document.getElementById('btnUsUndo')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnUsUndo');
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch('/configure/upload-session/undo', {
+                    method: 'POST', headers: authHeaders(), body: '{}',
+                });
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.ok) {
+                    renderUploadSession(j.session || null);
+                    loadUploadTags();
+                    alertBox(j.undone ? 'Last tagged upload removed.' : 'Nothing to undo in this session.', Boolean(j.undone));
+                } else {
+                    alertBox(j.detail || 'Undo failed.', false);
+                }
+            } catch (err) {
+                alertBox('Request failed: ' + err, false);
+            }
+            if (btn) btn.disabled = false;
+        });
+        document.getElementById('btnUsRefresh')?.addEventListener('click', () => loadUploadSession());
+        document.getElementById('btnQtSave')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnQtSave');
+            if (btn) { btn.disabled = true; btn.textContent = 'Saving...'; }
+            try {
+                const payload = {
+                    channel_index: (document.getElementById('qt_channel')?.value || '').trim(),
+                    msg_id: (document.getElementById('qt_msg_id')?.value || '').trim(),
+                    title: (document.getElementById('qt_title')?.value || '').trim(),
+                    imdb_id: (document.getElementById('qt_imdb')?.value || '').trim(),
+                    anime_id: (document.getElementById('qt_anime_id')?.value || '').trim(),
+                    year: (document.getElementById('qt_year')?.value || '').trim(),
+                    media_type: (document.getElementById('qt_type')?.value || 'movie').trim(),
+                    season: (document.getElementById('qt_season')?.value || '').trim(),
+                    episode: (document.getElementById('qt_episode')?.value || '').trim(),
+                    poster_url: (document.getElementById('qt_poster')?.value || '').trim(),
+                    description: (document.getElementById('qt_description')?.value || '').trim(),
+                    notes: (document.getElementById('qt_notes')?.value || '').trim(),
+                };
+                const res = await fetch('/configure/upload-tags', {
+                    method: 'POST', headers: authHeaders(), body: JSON.stringify(payload),
+                });
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.ok) {
+                    alertBox('Upload tag saved.', true);
+                    ['qt_msg_id', 'qt_title', 'qt_imdb', 'qt_anime_id', 'qt_year', 'qt_season', 'qt_episode', 'qt_poster', 'qt_description', 'qt_notes'].forEach(id => {
+                        const el = document.getElementById(id); if (el) el.value = '';
+                    });
+                    loadUploadTags();
+                } else {
+                    alertBox('Error: ' + (j.errors ? j.errors.join(' | ') : (j.detail || 'Failed to save tag')), false);
+                }
+            } catch (err) {
+                alertBox('Request failed: ' + err, false);
+            }
+            if (btn) { btn.disabled = false; btn.textContent = 'Save Tag'; }
+        });
+        document.getElementById('btnReloadTags')?.addEventListener('click', () => loadUploadTags());
         document.getElementById('btnLogout')?.addEventListener('click', async () => {
+            stopUsTimer();
             try {
                 await fetch('/configure/logout', {method:'POST', headers: authHeaders(), body: '{}'});
             } catch(e) {}
@@ -2558,6 +3505,9 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         refreshHealth();
         loadOverrides();
         loadUnmatched();
+        loadUploadSession();
+        loadUploadTags();
+        updateProfileLinks();
     }
     function bindAuthHandlers() {
         document.getElementById('loginForm')?.addEventListener('submit', async (e) => {
@@ -2722,6 +3672,14 @@ h1 {{ font-family:'Plus Jakarta Sans',sans-serif; font-size:1.7rem; letter-spaci
 .badge-err {{ background:rgba(239,68,68,.12); color:#fca5a5; border-color:rgba(239,68,68,.4); }}
 .badge-info {{ background:rgba(96,165,250,.12); color:#93c5fd; border-color:rgba(96,165,250,.4); }}
 .btn-row {{ display:flex; gap:6px; flex-wrap:nowrap; }}
+.config-warnings:empty {{ display:none; }}
+.profile-links-card .grid {{ margin:12px 0 6px; }}
+.profile-links-card code {{ background:#27272a; padding:1px 5px; border-radius:4px; font-size:.74rem; }}
+.us-idle {{ background:#09090b; border:1px dashed var(--border); border-radius:8px; padding:12px 14px; }}
+.us-active-card {{ background:rgba(34,197,94,.08); border:1px solid rgba(34,197,94,.4); border-radius:10px; padding:14px 16px; }}
+.us-head {{ display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }}
+.us-meta {{ font-size:.78rem; color:var(--text2); margin-top:6px; line-height:1.45; }}
+.us-subhead {{ font-family:'Plus Jakarta Sans',sans-serif; font-size:.88rem; font-weight:600; color:var(--text); margin-top:20px; padding-top:14px; border-top:1px solid var(--border); }}
 .site-footer {{ margin-top:26px; padding-top:16px; border-top:1px solid var(--border); text-align:center; font-size:.78rem; color:var(--text2); }}
 .site-footer a {{ color:#c4b5fd; text-decoration:none; }}
 .site-footer a:hover {{ text-decoration:underline; }}
@@ -3104,7 +4062,7 @@ def _render_wizard_for_request(values: dict, request: Request) -> str:
         and (values.get("BOT_TOKEN") or values.get("USER_SESSION_STRING"))
         and values.get("TELEGRAM_CHANNEL_ID")
     )
-    health = _collect_health_snapshot()
+    health = _collect_health_snapshot(request=request)
     return _render_wizard(
         values,
         stats=health.get("cache", {}),
@@ -3116,6 +4074,9 @@ def _render_wizard_for_request(values: dict, request: Request) -> str:
         enable_anime_kitsu=bool(getattr(Config, "ENABLE_ANIME_KITSU", False)),
         health=health,
         manifest_url=_build_manifest_url(request) if has_creds else "",
+        base_url=_build_base_url(request),
+        channels=_get_channel_display_items(),
+        enable_tvdb=bool(getattr(Config, "ENABLE_TVDB", False)),
     )
 
 
@@ -3273,6 +4234,8 @@ async def configure_save(request: Request):
             if k not in config_store.WIZARD_KEYS or k == "CONFIG_PASSWORD":
                 continue
             if isinstance(v, str) and "••••" in v:
+                continue
+            if k in _BLANK_PRESERVE_KEYS and isinstance(v, str) and v.strip() == "":
                 continue
             # Do not copy untouched env-only secrets into data/config.json.
             if k in _ENV_SECRET_KEYS and k not in existing:
@@ -3706,7 +4669,7 @@ async def configure_health(request: Request):
     _check_wizard_enabled()
     if not _authorized(request):
         return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
-    return _apply_security_headers(JSONResponse(_collect_health_snapshot()))
+    return _apply_security_headers(JSONResponse(_collect_health_snapshot(request=request)))
 
 
 @router.get("/configure/duplicates")
@@ -4666,4 +5629,590 @@ async def configure_import(request: Request):
             "ignored_count": ignored_count,
         })
     )
+
+
+def _get_channel_display_items() -> list[dict]:
+    """Return neutral channel metadata [{'id': str, 'index': int, 'label': 'Channel N'}]."""
+    items: list[dict] = []
+    try:
+        from tg_client import tg_client_manager
+        fn = getattr(tg_client_manager, "get_channel_display_list", None)
+        if callable(fn):
+            raw = fn()
+            if isinstance(raw, list):
+                for idx, entry in enumerate(raw, start=1):
+                    if isinstance(entry, dict) and entry.get("id") not in (None, ""):
+                        cidx = max(1, _safe_int(entry.get("index"), idx))
+                        items.append({
+                            "id": str(entry["id"]).strip(),
+                            "index": cidx,
+                            "label": f"Channel {cidx}",
+                        })
+    except Exception:
+        items = []
+    if not items:
+        raw_cfg = str(getattr(Config, "TELEGRAM_CHANNEL_ID", "") or "")
+        for idx, part in enumerate((p.strip() for p in raw_cfg.split(",") if p.strip()), start=1):
+            items.append({"id": part, "index": idx, "label": f"Channel {idx}"})
+    return items
+
+
+def _public_channel_list(items: Optional[list[dict]] = None) -> list[dict]:
+    src = items if isinstance(items, list) else _get_channel_display_items()
+    return [
+        {"index": max(1, _safe_int(it.get("index"), idx)), "label": f"Channel {max(1, _safe_int(it.get('index'), idx))}"}
+        for idx, it in enumerate(src, start=1)
+        if isinstance(it, dict)
+    ]
+
+
+def _resolve_channel_index(channel_index: int) -> Optional[str]:
+    if isinstance(channel_index, bool) or not isinstance(channel_index, int) or channel_index <= 0:
+        return None
+    items = _get_channel_display_items()
+    configured_ids = [it["id"] for it in items]
+    res_fn = getattr(cache, "resolve_channel_index_to_chat_id", None)
+    if callable(res_fn):
+        try:
+            resolved = res_fn(channel_index, configured_chat_ids=configured_ids)
+            return str(resolved).strip() if resolved not in (None, "") else None
+        except Exception:
+            return None
+    for it in items:
+        if it["index"] == channel_index:
+            return it["id"]
+    return None
+
+
+def _channel_index_for_chat_id(chat_id_raw) -> tuple[int, str]:
+    key = str(chat_id_raw or "").strip()
+    if not key:
+        return 0, "All channels"
+    items = _get_channel_display_items()
+    for it in items:
+        if it["id"] == key:
+            return it["index"], it["label"]
+    key_l = key.lower()
+    for it in items:
+        if it["id"].lower() == key_l:
+            return it["index"], it["label"]
+    return 0, "Selected channel"
+
+
+def _is_unsafe_channel_label(lbl: str) -> bool:
+    s = (lbl or "").strip()
+    return not s or s.startswith("-100") or s.lstrip("-").isdigit() or s.startswith("@")
+
+
+def _mask_tag_dict(tag: Optional[dict]) -> Optional[dict]:
+    if not isinstance(tag, dict):
+        return None
+    out = dict(tag)
+    raw_cid = out.pop("chat_id", None)
+    raw_cf = out.pop("channel_filter", None)
+    raw_cidx = out.get("channel_index")
+    cidx = _safe_int(raw_cidx, 0) if raw_cidx not in (None, "") else 0
+    lbl = str(out.get("channel_label") or "").strip()
+    if cidx > 0:
+        lbl = f"Channel {cidx}"
+    elif raw_cid not in (None, ""):
+        cidx, lbl = _channel_index_for_chat_id(raw_cid)
+    elif raw_cf not in (None, ""):
+        cidx, lbl = _channel_index_for_chat_id(raw_cf)
+    elif _is_unsafe_channel_label(lbl):
+        lbl = "Channel ?"
+    out["channel_index"] = cidx
+    out["channel_label"] = lbl
+    return out
+
+
+def _mask_upload_session(session: Optional[dict]) -> Optional[dict]:
+    if not isinstance(session, dict):
+        return None
+    out = dict(session)
+    raw_cf = out.pop("channel_filter", "")
+    out.pop("chat_id", None)
+    out.pop("last_split_key", None)
+    raw_cidx = out.get("channel_index")
+    cidx = _safe_int(raw_cidx, 0) if raw_cidx not in (None, "") else 0
+    if cidx > 0:
+        out["channel_index"] = cidx
+        out["channel_label"] = f"Channel {cidx}"
+    elif raw_cf not in (None, ""):
+        cf_idx, cf_lbl = _channel_index_for_chat_id(raw_cf)
+        out["channel_index"] = cf_idx
+        out["channel_label"] = cf_lbl
+    else:
+        out["channel_index"] = 0
+        out["channel_label"] = "All channels"
+    if isinstance(out.get("last_tag"), dict):
+        out["last_tag"] = _mask_tag_dict(out["last_tag"])
+    if isinstance(out.get("last_tagged"), dict):
+        out["last_tagged"] = _mask_tag_dict(out["last_tagged"])
+    if isinstance(out.get("tagged_items"), list):
+        out["tagged_items"] = [_mask_tag_dict(t) for t in out["tagged_items"] if isinstance(t, dict)]
+    return out
+
+
+def _validate_upload_meta_fields(body: dict, default_media_type: str = "series") -> tuple[dict, list[str]]:
+    errors: list[str] = []
+
+    def _clean_str(key: str, max_len: int, replace_ctrl: str = "") -> str:
+        raw = body.get(key, "")
+        if raw is None:
+            return ""
+        if not isinstance(raw, str):
+            errors.append(f"{key} must be a string.")
+            return ""
+        val = _CTRL_RE.sub(replace_ctrl, raw).strip()
+        if len(val) > max_len:
+            errors.append(f"{key} must be at most {max_len} characters.")
+            return ""
+        return val
+
+    title = _clean_str("title", 200)
+    imdb_id = _clean_str("imdb_id", 16).lower()
+    if imdb_id and not _OVERRIDE_IMDB_RE.match(imdb_id):
+        errors.append("imdb_id must match tt followed by 4 to 12 digits.")
+    anime_id = _clean_str("anime_id", 32).lower()
+    if anime_id and not _OVERRIDE_ANIME_ID_RE.match(anime_id):
+        errors.append("anime_id must match kitsu:123, anilist:123, or mal:123.")
+
+    raw_year = body.get("year")
+    year = None
+    if raw_year not in (None, ""):
+        parsed_year = config_store._parse_strict_int(raw_year)
+        if parsed_year is None or parsed_year < 1900 or parsed_year > 2100:
+            errors.append("year must be an integer between 1900 and 2100.")
+        else:
+            year = parsed_year
+
+    raw_mt = body.get("media_type", default_media_type)
+    if raw_mt in (None, ""):
+        media_type = default_media_type
+    elif not isinstance(raw_mt, str):
+        errors.append("media_type must be 'movie' or 'series'.")
+        media_type = default_media_type
+    else:
+        media_type = raw_mt.strip().lower()
+        if media_type not in ("movie", "series"):
+            errors.append("media_type must be 'movie' or 'series'.")
+
+    raw_season = body.get("season")
+    season = None
+    if raw_season not in (None, ""):
+        parsed_s = config_store._parse_strict_int(raw_season)
+        if parsed_s is None or parsed_s < 0 or parsed_s > 99:
+            errors.append("season must be an integer between 0 and 99.")
+        else:
+            season = parsed_s
+
+    raw_poster = body.get("poster_url", "")
+    poster_url = ""
+    if raw_poster is None:
+        poster_url = ""
+    elif not isinstance(raw_poster, str):
+        errors.append("poster_url must be a string.")
+    else:
+        poster_url = raw_poster.strip()
+        if poster_url:
+            if len(poster_url) > 500:
+                errors.append("poster_url must be at most 500 characters.")
+            elif _CTRL_OR_WS_RE.search(poster_url):
+                errors.append("poster_url must not contain whitespace or control characters.")
+            else:
+                parsed_url = urlparse(poster_url)
+                if parsed_url.scheme.lower() != "https" or not parsed_url.netloc:
+                    errors.append("poster_url must start with https:// and include a valid host.")
+
+    description = _clean_str("description", 1000, replace_ctrl=" ")
+    notes = _clean_str("notes", 200, replace_ctrl=" ")
+
+    return {
+        "title": title,
+        "imdb_id": imdb_id,
+        "anime_id": anime_id,
+        "year": year,
+        "media_type": media_type,
+        "season": season,
+        "poster_url": poster_url,
+        "description": description,
+        "notes": notes,
+    }, errors
+
+
+def _validate_upload_session_payload(body) -> tuple[Optional[dict], list[str]]:
+    if not isinstance(body, dict):
+        return None, ["Invalid JSON object."]
+    meta, errors = _validate_upload_meta_fields(body, default_media_type="series")
+
+    raw_next_ep = body.get("next_episode")
+    next_episode = None
+    if raw_next_ep not in (None, ""):
+        parsed_ep = config_store._parse_strict_int(raw_next_ep)
+        if parsed_ep is None or parsed_ep < 0 or parsed_ep > 9999:
+            errors.append("next_episode must be an integer between 0 and 9999.")
+        else:
+            next_episode = parsed_ep
+
+    raw_auto = body.get("auto_increment", True)
+    if raw_auto is None:
+        auto_increment = True
+    elif isinstance(raw_auto, bool):
+        auto_increment = raw_auto
+    elif isinstance(raw_auto, str) and raw_auto.strip().lower() in ("true", "false", "1", "0"):
+        auto_increment = raw_auto.strip().lower() in ("true", "1")
+    else:
+        errors.append("auto_increment must be a boolean.")
+        auto_increment = True
+
+    raw_ch = body.get("channel_index")
+    channel_index = 0
+    if raw_ch not in (None, "", 0, "0"):
+        parsed_ch = config_store._parse_strict_int(raw_ch)
+        if parsed_ch is None or parsed_ch < 0:
+            errors.append("channel_index must be a non-negative integer.")
+        else:
+            channel_index = parsed_ch
+
+    raw_dur = body.get("duration_minutes")
+    duration_minutes = 30
+    if raw_dur not in (None, ""):
+        parsed_dur = config_store._parse_strict_int(raw_dur)
+        if parsed_dur is None or parsed_dur < 1 or parsed_dur > 1440:
+            errors.append("duration_minutes must be an integer between 1 and 1440.")
+        else:
+            duration_minutes = parsed_dur
+
+    if errors:
+        return None, errors
+    meta["next_episode"] = next_episode
+    meta["auto_increment"] = auto_increment
+    meta["channel_index"] = channel_index
+    meta["duration_minutes"] = duration_minutes
+    return meta, []
+
+
+def _validate_quick_tag_payload(body) -> tuple[Optional[dict], list[str]]:
+    if not isinstance(body, dict):
+        return None, ["Invalid JSON object."]
+    meta, errors = _validate_upload_meta_fields(body, default_media_type="movie")
+
+    parsed_ch = config_store._parse_strict_int(body.get("channel_index"))
+    if parsed_ch is None or parsed_ch <= 0:
+        errors.append("channel_index must be a positive integer.")
+        channel_index = 0
+    else:
+        channel_index = parsed_ch
+
+    parsed_msg = config_store._parse_strict_int(body.get("msg_id"))
+    if parsed_msg is None or parsed_msg <= 0:
+        errors.append("msg_id must be a positive integer.")
+        msg_id = 0
+    else:
+        msg_id = parsed_msg
+
+    raw_ep = body.get("episode")
+    episode = None
+    if raw_ep not in (None, ""):
+        parsed_ep = config_store._parse_strict_int(raw_ep)
+        if parsed_ep is None or parsed_ep < 0 or parsed_ep > 9999:
+            errors.append("episode must be an integer between 0 and 9999.")
+        else:
+            episode = parsed_ep
+
+    raw_sid = body.get("session_id", "")
+    session_id = ""
+    if raw_sid is None:
+        session_id = ""
+    elif not isinstance(raw_sid, str):
+        errors.append("session_id must be a string.")
+    else:
+        session_id = _CTRL_RE.sub("", raw_sid).strip()[:100]
+
+    if not meta["title"] and not meta["imdb_id"] and not meta["anime_id"]:
+        errors.append("Provide a title, imdb_id, or anime_id.")
+
+    if errors:
+        return None, errors
+    meta["channel_index"] = channel_index
+    meta["msg_id"] = msg_id
+    meta["episode"] = episode
+    meta["session_id"] = session_id
+    return meta, []
+
+
+@router.get("/configure/upload-session")
+async def configure_get_upload_session(request: Request):
+    _check_wizard_enabled()
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    try:
+        get_fn = getattr(cache, "upload_session_get", None)
+        raw = get_fn() if callable(get_fn) else None
+        return _apply_security_headers(
+            JSONResponse({
+                "ok": True,
+                "session": _mask_upload_session(raw),
+                "channels": _public_channel_list(),
+            })
+        )
+    except Exception as e:
+        logger.error(f"Failed to read upload session: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to read upload session"}, status_code=500)
+        )
+
+
+@router.post("/configure/upload-session/start")
+async def configure_start_upload_session(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+    body, err_resp = await _read_json_limited(request, MAX_SMALL_BODY_BYTES)
+    if err_resp is not None:
+        return err_resp
+
+    cleaned, errors = _validate_upload_session_payload(body)
+    if errors or cleaned is None:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "errors": errors, "detail": errors[0] if errors else "Invalid session"}, status_code=400)
+        )
+
+    channel_filter = ""
+    if cleaned["channel_index"] > 0:
+        resolved = _resolve_channel_index(cleaned["channel_index"])
+        if not resolved:
+            return _apply_security_headers(
+                JSONResponse({"ok": False, "detail": "Unknown channel index."}, status_code=400)
+            )
+        channel_filter = resolved
+
+    start_fn = getattr(cache, "upload_session_start", None)
+    if not callable(start_fn):
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Upload tagging store unavailable"}, status_code=503)
+        )
+    try:
+        sess = start_fn(
+            title=cleaned["title"],
+            imdb_id=cleaned["imdb_id"],
+            anime_id=cleaned["anime_id"],
+            year=cleaned["year"],
+            media_type=cleaned["media_type"],
+            season=cleaned["season"],
+            next_episode=cleaned["next_episode"],
+            auto_increment=cleaned["auto_increment"],
+            channel_filter=channel_filter,
+            poster_url=cleaned["poster_url"],
+            description=cleaned["description"],
+            notes=cleaned["notes"],
+            duration_minutes=cleaned["duration_minutes"],
+        )
+        return _apply_security_headers(
+            JSONResponse({"ok": True, "session": _mask_upload_session(sess)})
+        )
+    except ValueError as ve:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": _sanitize_error(ve)}, status_code=400)
+        )
+    except Exception as e:
+        logger.error(f"Failed to start upload session: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to start upload session"}, status_code=500)
+        )
+
+
+@router.post("/configure/upload-session/stop")
+async def configure_stop_upload_session(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+    _, err_resp = await _read_json_limited(request, MAX_SMALL_BODY_BYTES, allow_empty=True)
+    if err_resp is not None:
+        return err_resp
+
+    stop_fn = getattr(cache, "upload_session_stop", None)
+    if not callable(stop_fn):
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Upload tagging store unavailable"}, status_code=503)
+        )
+    try:
+        stopped = bool(stop_fn())
+        return _apply_security_headers(JSONResponse({"ok": True, "stopped": stopped}))
+    except Exception as e:
+        logger.error(f"Failed to stop upload session: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to stop upload session"}, status_code=500)
+        )
+
+
+@router.post("/configure/upload-session/undo")
+async def configure_undo_upload_session(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+    _, err_resp = await _read_json_limited(request, MAX_SMALL_BODY_BYTES, allow_empty=True)
+    if err_resp is not None:
+        return err_resp
+
+    undo_fn = getattr(cache, "upload_session_undo_last", None)
+    if not callable(undo_fn):
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Upload tagging store unavailable"}, status_code=503)
+        )
+    try:
+        undone = undo_fn()
+        get_fn = getattr(cache, "upload_session_get", None)
+        sess = get_fn() if callable(get_fn) else None
+        return _apply_security_headers(
+            JSONResponse({
+                "ok": True,
+                "undone": _mask_tag_dict(undone),
+                "session": _mask_upload_session(sess),
+            })
+        )
+    except Exception as e:
+        logger.error(f"Failed to undo last upload tag: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to undo last upload tag"}, status_code=500)
+        )
+
+
+@router.get("/configure/upload-tags")
+async def configure_list_upload_tags(request: Request, limit: int = 200):
+    _check_wizard_enabled()
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    safe_limit = max(1, min(_safe_int(limit, 200), 200))
+    try:
+        list_fn = getattr(cache, "upload_tag_list", None)
+        raw = list_fn(limit=safe_limit, mask_channels=True) if callable(list_fn) else []
+        if not isinstance(raw, list):
+            raw = []
+        tags = [_mask_tag_dict(t) for t in raw if isinstance(t, dict)]
+        return _apply_security_headers(JSONResponse({"ok": True, "tags": tags}))
+    except Exception as e:
+        logger.error(f"Failed to list upload tags: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to list upload tags"}, status_code=500)
+        )
+
+
+@router.post("/configure/upload-tags")
+async def configure_set_upload_tag(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+    body, err_resp = await _read_json_limited(request, MAX_SMALL_BODY_BYTES)
+    if err_resp is not None:
+        return err_resp
+
+    cleaned, errors = _validate_quick_tag_payload(body)
+    if errors or cleaned is None:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "errors": errors, "detail": errors[0] if errors else "Invalid tag"}, status_code=400)
+        )
+
+    chat_id = _resolve_channel_index(cleaned["channel_index"])
+    if not chat_id:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Unknown channel index."}, status_code=404)
+        )
+
+    set_fn = getattr(cache, "upload_tag_set", None)
+    if not callable(set_fn):
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Upload tagging store unavailable"}, status_code=503)
+        )
+    try:
+        saved = set_fn(
+            chat_id,
+            cleaned["msg_id"],
+            title=cleaned["title"],
+            imdb_id=cleaned["imdb_id"],
+            anime_id=cleaned["anime_id"],
+            year=cleaned["year"],
+            media_type=cleaned["media_type"],
+            season=cleaned["season"],
+            episode=cleaned["episode"],
+            poster_url=cleaned["poster_url"],
+            description=cleaned["description"],
+            notes=cleaned["notes"],
+            session_id=cleaned["session_id"],
+        )
+        return _apply_security_headers(JSONResponse({"ok": True, "tag": _mask_tag_dict(saved)}))
+    except ValueError as ve:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": _sanitize_error(ve)}, status_code=400)
+        )
+    except Exception as e:
+        logger.error(f"Failed to save upload tag: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to save upload tag"}, status_code=500)
+        )
+
+
+@router.delete("/configure/upload-tags/{channel_index}/{msg_id}")
+async def configure_delete_upload_tag(channel_index: str, msg_id: str, request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+
+    cidx = config_store._parse_strict_int(channel_index)
+    mid = config_store._parse_strict_int(msg_id)
+    if cidx is None or cidx <= 0 or mid is None or mid <= 0:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Invalid channel_index or msg_id."}, status_code=400)
+        )
+
+    chat_id = _resolve_channel_index(cidx)
+    if not chat_id:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Unknown channel index."}, status_code=404)
+        )
+
+    del_fn = getattr(cache, "upload_tag_delete", None)
+    if not callable(del_fn):
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Upload tagging store unavailable"}, status_code=503)
+        )
+    try:
+        deleted = bool(del_fn(chat_id, mid))
+        if not deleted:
+            return _apply_security_headers(
+                JSONResponse({"ok": False, "detail": "Upload tag not found."}, status_code=404)
+            )
+        return _apply_security_headers(JSONResponse({"ok": True, "deleted": True}))
+    except Exception as e:
+        logger.error(f"Failed to delete upload tag: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to delete upload tag"}, status_code=500)
+        )
+
 

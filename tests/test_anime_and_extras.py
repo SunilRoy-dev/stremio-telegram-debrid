@@ -363,7 +363,7 @@ def test_cache_schema_v4_migration_from_v3(tmp_path):
     cache.init(str(db_file))
     try:
         ver_row = cache.conn.execute("PRAGMA user_version").fetchone()
-        assert int(ver_row[0]) == 4
+        assert int(ver_row[0]) == 5
         ov_cols = {r[1] for r in cache.conn.execute("PRAGMA table_info(media_overrides)").fetchall()}
         assert {"poster_url", "description", "episode_map", "anime_id"}.issubset(ov_cols)
         ws_cols = {r[1] for r in cache.conn.execute("PRAGMA table_info(watch_sessions)").fetchall()}

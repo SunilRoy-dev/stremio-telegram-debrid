@@ -15,6 +15,15 @@ services:
       - PREFERRED_SUB_LANG=${PREFERRED_SUB_LANG:-}
       - MONTHLY_BANDWIDTH_WARN_GB=${MONTHLY_BANDWIDTH_WARN_GB:-0}
       - MONTHLY_BANDWIDTH_CAP_GB=${MONTHLY_BANDWIDTH_CAP_GB:-0}
+      - META_PROVIDER=${META_PROVIDER:-auto}
+      - META_FALLBACK_PROVIDER=${META_FALLBACK_PROVIDER:-cinemeta}
+      - ENABLE_TVDB=${ENABLE_TVDB:-false}
+      - TVDB_API_KEY=${TVDB_API_KEY:-}
+      - TVDB_PIN=${TVDB_PIN:-}
+      - CF_STREAM_MODE=${CF_STREAM_MODE:-off}
+      - CF_STREAM_URL=${CF_STREAM_URL:-}
+      - CF_STREAM_SECRET=${CF_STREAM_SECRET:-}
+      - CF_STREAM_TTL_HOURS=${CF_STREAM_TTL_HOURS:-24}
     volumes:
       # Persistent SQLite cache + wizard config (survives restarts; ensure UID 1000 can write)
       - ./data:/app/data

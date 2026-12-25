@@ -11,13 +11,20 @@ import time
 import sqlite3
 import logging
 import re
+import secrets
 import threading
 import unicodedata
 from datetime import datetime, timezone
 from typing import List, Optional
 from urllib.parse import urlsplit
 
-from utils import parse_split_info, get_message_filename, clean_title_prefix
+from utils import (
+    IMDB_ID_RE,
+    clean_title_prefix,
+    get_message_filename,
+    is_video_media,
+    parse_split_info,
+)
 
 logger = logging.getLogger("cache")
 
@@ -129,7 +136,7 @@ def _max_cache_entries() -> int:
         return 5000
 
 
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 _PRUNE_INTERVAL_S = 300.0
 _PRUNE_EVERY_WRITES = 100
 _CKPT_INTERVAL_S = 600.0
@@ -390,6 +397,25 @@ def _open_and_migrate(path: str) -> sqlite3.Connection:
                 updated_at REAL NOT NULL DEFAULT 0
             )
         """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS upload_tags (
+                chat_id TEXT NOT NULL,
+                msg_id INTEGER NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                imdb_id TEXT NOT NULL DEFAULT '',
+                anime_id TEXT NOT NULL DEFAULT '',
+                year INTEGER,
+                media_type TEXT NOT NULL DEFAULT 'movie',
+                season INTEGER,
+                episode INTEGER,
+                poster_url TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                session_id TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                tagged_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, msg_id)
+            )
+        """)
 
         # Non-destructive schema migrations for existing DBs
         _ensure_column(c, "channel_messages", "file_unique_id", "TEXT DEFAULT ''")
@@ -409,6 +435,9 @@ def _open_and_migrate(path: str) -> sqlite3.Connection:
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_watch_profile_kind_seen ON watch_sessions (profile, kind, last_seen DESC)"
         )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_upload_tags_imdb ON upload_tags (imdb_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_upload_tags_anime ON upload_tags (anime_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_upload_tags_session ON upload_tags (session_id)")
         try:
             c.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chan_file_uid ON channel_messages (file_unique_id) "
@@ -560,13 +589,15 @@ def _maybe_prune_locked(now_wall: float, force: bool = False):
     _writes_since_prune = 0
     conn.execute("DELETE FROM kv_cache WHERE expires > 0 AND expires < ?", (now_wall,))
     max_entries = _max_cache_entries()
-    row = conn.execute("SELECT COUNT(*) FROM kv_cache WHERE ns != 'wizard_session'").fetchone()
+    row = conn.execute(
+        "SELECT COUNT(*) FROM kv_cache WHERE ns NOT IN ('wizard_session', 'upload_session')"
+    ).fetchone()
     count = int(row[0] or 0) if row else 0
     if count > max_entries:
         excess = count - max_entries
         conn.execute(
             "DELETE FROM kv_cache WHERE rowid IN ("
-            "SELECT rowid FROM kv_cache WHERE ns != 'wizard_session' "
+            "SELECT rowid FROM kv_cache WHERE ns NOT IN ('wizard_session', 'upload_session') "
             "ORDER BY expires ASC LIMIT ?"
             ")",
             (excess,),
@@ -2570,6 +2601,10 @@ def list_unmatched_media(limit: int = 100) -> List[dict]:
         ov_keys = [ov["match_key"] for ov in overrides if ov.get("match_key")]
         with _db_lock:
             cached_titles = _collect_cached_meta_titles_locked(now_wall)
+            tagged_pks = {
+                (str(r[0]), int(r[1]))
+                for r in conn.execute("SELECT chat_id, msg_id FROM upload_tags").fetchall()
+            }
             rows = conn.execute(
                 "SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date "
                 "FROM channel_messages ORDER BY date DESC, msg_id DESC"
@@ -2585,6 +2620,8 @@ def list_unmatched_media(limit: int = 100) -> List[dict]:
     results = []
     for cid, mid, kind, fname, fsize, mime, caption, date_val in rows:
         if not _is_video_candidate(kind, fname, mime):
+            continue
+        if (str(cid), int(mid)) in tagged_pks:
             continue
         fname_str = fname or ""
         caption_str = caption or ""
@@ -2625,6 +2662,16 @@ _USER_DATA_VERSION = 1
 _MAX_EXPORT_OVERRIDES = 500
 _MAX_EXPORT_WATCH_SESSIONS = 1000
 _MAX_EXPORT_SHOW_MAP = 500
+_MAX_EXPORT_UPLOAD_TAGS = 1000
+
+_UPLOAD_SESSION_NS = "upload_session"
+_UPLOAD_SESSION_KEY = "active"
+_UPLOAD_NUMERIC_CHAT_ID_RE = re.compile(r"^-?\d+\Z")
+_UPLOAD_INT_RE = re.compile(r"^-?\d+\Z")
+_UPLOAD_TAG_SELECT_COLS = (
+    "chat_id, msg_id, title, imdb_id, anime_id, year, media_type, "
+    "season, episode, poster_url, description, session_id, notes, tagged_at"
+)
 
 
 def _safe_finite_float(val, default: float = 0.0) -> float:
@@ -2637,10 +2684,803 @@ def _safe_finite_float(val, default: float = 0.0) -> float:
         return default
 
 
-def export_user_data() -> dict:
-    """Export non-secret overrides, watch history, and show_map entries (no credentials/tokens)."""
+def _parse_optional_int_range(val, name: str, lo: int, hi: int) -> Optional[int]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer between {lo} and {hi}")
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        if not _UPLOAD_INT_RE.match(s):
+            raise ValueError(f"{name} must be an integer between {lo} and {hi}")
+        parsed = int(s)
+    elif isinstance(val, int):
+        parsed = val
+    else:
+        raise ValueError(f"{name} must be an integer between {lo} and {hi}")
+    if parsed < lo or parsed > hi:
+        raise ValueError(f"{name} must be between {lo} and {hi}")
+    return parsed
+
+
+def _parse_upload_duration(duration_minutes) -> int:
+    if isinstance(duration_minutes, bool) or duration_minutes is None:
+        raise ValueError("duration_minutes must be an integer")
+    if isinstance(duration_minutes, float):
+        if not math.isfinite(duration_minutes) or not duration_minutes.is_integer():
+            raise ValueError("duration_minutes must be an integer")
+        parsed = int(duration_minutes)
+    elif isinstance(duration_minutes, str):
+        s = duration_minutes.strip()
+        if not s or not _UPLOAD_INT_RE.match(s):
+            raise ValueError("duration_minutes must be an integer")
+        parsed = int(s)
+    elif isinstance(duration_minutes, int):
+        parsed = duration_minutes
+    else:
+        raise ValueError("duration_minutes must be an integer")
+    return max(5, min(240, parsed))
+
+
+def _validate_upload_str(raw, name: str, max_len: int, allow_newlines: bool = False) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"{name} must be a string")
+    cleaner = _DESC_CTRL_RE if allow_newlines else _CONTROL_CHAR_RE
+    return cleaner.sub("", raw).strip()[:max_len]
+
+
+def _validate_upload_ids(imdb_id, anime_id) -> tuple:
+    if imdb_id is None:
+        clean_imdb = ""
+    elif not isinstance(imdb_id, str):
+        raise ValueError("imdb_id must be a string")
+    else:
+        clean_imdb = imdb_id.strip().lower()
+    if clean_imdb and (not IMDB_ID_RE.match(clean_imdb) or len(clean_imdb) < 7):
+        raise ValueError("imdb_id must match ^tt\\d{5,12}$")
+
+    if anime_id is None:
+        clean_anime = ""
+    elif not isinstance(anime_id, str):
+        raise ValueError("anime_id must be a string")
+    else:
+        clean_anime = anime_id.strip().lower()
+    if clean_anime:
+        if not _ANIME_ID_RE.match(clean_anime):
+            raise ValueError("anime_id must match ^(kitsu|anilist|mal):[1-9]\\d{0,9}$")
+        _, num_part = clean_anime.split(":", 1)
+        if not num_part or num_part[0] == "0" or len(num_part) > 10:
+            raise ValueError("anime_id must match ^(kitsu|anilist|mal):[1-9]\\d{0,9}$")
+    return clean_imdb, clean_anime
+
+
+def _validate_upload_chat_msg(chat_id, msg_id) -> tuple:
+    if chat_id is None or isinstance(chat_id, bool):
+        raise ValueError("chat_id must be non-empty")
+    if isinstance(chat_id, (int, str)):
+        cid_str = _CONTROL_CHAR_RE.sub("", str(chat_id)).strip()
+    else:
+        raise ValueError("chat_id must be a string or integer")
+    if not cid_str or len(cid_str) > 64:
+        raise ValueError("chat_id must be non-empty and at most 64 characters")
+
+    if isinstance(msg_id, bool) or msg_id is None:
+        raise ValueError("msg_id must be a positive integer")
+    if isinstance(msg_id, str):
+        ms = msg_id.strip()
+        if not ms or not _UPLOAD_INT_RE.match(ms):
+            raise ValueError("msg_id must be a positive integer")
+        mid_int = int(ms)
+    elif isinstance(msg_id, int):
+        mid_int = msg_id
+    else:
+        raise ValueError("msg_id must be a positive integer")
+    if mid_int <= 0:
+        raise ValueError("msg_id must be a positive integer")
+    return cid_str, mid_int
+
+
+def _validate_upload_meta(
+    title: str = "",
+    imdb_id: str = "",
+    anime_id: str = "",
+    year=None,
+    media_type: str = "movie",
+    season=None,
+    episode=None,
+    poster_url: str = "",
+    description: str = "",
+    notes: str = "",
+    session_id: str = "",
+) -> dict:
+    clean_title = _validate_upload_str(title, "title", 300)
+    clean_imdb, clean_anime = _validate_upload_ids(imdb_id, anime_id)
+    if not (clean_title or clean_imdb or clean_anime):
+        raise ValueError("At least one of title, imdb_id, or anime_id is required")
+
+    if not isinstance(media_type, str):
+        raise ValueError("media_type must be 'movie' or 'series'")
+    clean_type = media_type.strip().lower()
+    if clean_type not in ("movie", "series"):
+        raise ValueError("media_type must be 'movie' or 'series'")
+
+    clean_year = _parse_optional_int_range(year, "year", 1888, 2100)
+    clean_season = _parse_optional_int_range(season, "season", 1, 999)
+    clean_episode = _parse_optional_int_range(episode, "episode", 1, 99999)
+    clean_poster = _validate_poster_url(poster_url)
+    clean_desc = _validate_upload_str(description, "description", 1000, allow_newlines=True)
+    clean_notes = _validate_upload_str(notes, "notes", 500)
+    clean_session_id = _validate_upload_str(session_id, "session_id", 64)
+    return {
+        "title": clean_title,
+        "imdb_id": clean_imdb,
+        "anime_id": clean_anime,
+        "year": clean_year,
+        "media_type": clean_type,
+        "season": clean_season,
+        "episode": clean_episode,
+        "poster_url": clean_poster,
+        "description": clean_desc,
+        "notes": clean_notes,
+        "session_id": clean_session_id,
+    }
+
+
+def _row_to_upload_tag(r) -> dict:
+    return {
+        "chat_id": str(r[0]),
+        "msg_id": int(r[1]),
+        "title": r[2] or "",
+        "imdb_id": r[3] or "",
+        "anime_id": r[4] or "",
+        "year": int(r[5]) if r[5] is not None else None,
+        "media_type": r[6] if r[6] in ("movie", "series") else "movie",
+        "season": int(r[7]) if r[7] is not None else None,
+        "episode": int(r[8]) if r[8] is not None else None,
+        "poster_url": r[9] or "",
+        "description": r[10] or "",
+        "session_id": r[11] or "",
+        "notes": r[12] or "",
+        "tagged_at": _safe_finite_float(r[13], 0.0),
+    }
+
+
+def _load_upload_session_locked(now_wall: float) -> Optional[dict]:
+    row = conn.execute(
+        "SELECT value, expires FROM kv_cache WHERE ns=? AND key=?",
+        (_UPLOAD_SESSION_NS, _UPLOAD_SESSION_KEY),
+    ).fetchone()
+    if not row:
+        return None
+    raw_val, db_expires = row
+    try:
+        data = json.loads(raw_val)
+    except Exception:
+        conn.execute("DELETE FROM kv_cache WHERE ns=? AND key=?", (_UPLOAD_SESSION_NS, _UPLOAD_SESSION_KEY))
+        conn.commit()
+        return None
+    if not isinstance(data, dict):
+        conn.execute("DELETE FROM kv_cache WHERE ns=? AND key=?", (_UPLOAD_SESSION_NS, _UPLOAD_SESSION_KEY))
+        conn.commit()
+        return None
+    db_exp = _safe_finite_float(db_expires, 0.0)
+    sess_exp = _safe_finite_float(data.get("expires_at"), db_exp)
+    if sess_exp <= 0.0 or now_wall >= sess_exp or (db_exp > 0.0 and now_wall >= db_exp):
+        conn.execute("DELETE FROM kv_cache WHERE ns=? AND key=?", (_UPLOAD_SESSION_NS, _UPLOAD_SESSION_KEY))
+        conn.commit()
+        return None
+    return data
+
+
+def _save_upload_session_locked(session: dict, expires_at: float, now_wall: float) -> None:
+    payload = json.dumps(session, ensure_ascii=False)
+    conn.execute(
+        "INSERT OR REPLACE INTO kv_cache (ns, key, value, expires) VALUES (?, ?, ?, ?)",
+        (_UPLOAD_SESSION_NS, _UPLOAD_SESSION_KEY, payload, float(expires_at)),
+    )
+    _maybe_prune_locked(now_wall)
+
+
+def _upload_split_key(file_name: str) -> str:
+    base, part = parse_split_info(file_name)
+    if not base or part is None:
+        return ""
+    norm = _VIDEO_EXT_RE.sub("", base.strip().lower()).strip(" ._-")
+    return norm or base.strip().lower()
+
+
+def _collect_all_chat_ids_locked() -> set:
+    rows = conn.execute(
+        "SELECT DISTINCT chat_id FROM channel_messages "
+        "UNION "
+        "SELECT DISTINCT chat_id FROM upload_tags"
+    ).fetchall()
+    return {str(r[0]) for r in rows if r and r[0] is not None and str(r[0]).strip()}
+
+
+def upload_session_start(
+    title: str = "",
+    imdb_id: str = "",
+    anime_id: str = "",
+    year=None,
+    media_type: str = "series",
+    season=None,
+    next_episode=None,
+    auto_increment: bool = True,
+    channel_filter: str = "",
+    poster_url: str = "",
+    description: str = "",
+    notes: str = "",
+    duration_minutes: int = 30,
+) -> dict:
+    """Start and persist a time-bounded zero-RPC manual upload tagging session."""
+    meta = _validate_upload_meta(
+        title=title,
+        imdb_id=imdb_id,
+        anime_id=anime_id,
+        year=year,
+        media_type=media_type,
+        season=season,
+        episode=next_episode,
+        poster_url=poster_url,
+        description=description,
+        notes=notes,
+    )
+    clean_type = meta["media_type"]
+    clean_auto_inc = bool(auto_increment) if clean_type == "series" else False
+    clean_next_ep = meta["episode"]
+    clean_season = meta["season"]
+    if clean_type == "series":
+        if clean_next_ep is None and clean_auto_inc:
+            clean_next_ep = 1
+        if clean_season is None and clean_next_ep is not None:
+            clean_season = 1
+    else:
+        clean_next_ep = None
+        clean_season = None
+
+    if channel_filter is None:
+        clean_filter = ""
+    elif isinstance(channel_filter, bool):
+        raise ValueError("channel_filter must be empty or a numeric chat ID")
+    elif isinstance(channel_filter, (int, str)):
+        clean_filter = str(channel_filter).strip()[:64]
+    else:
+        raise ValueError("channel_filter must be empty or a numeric chat ID")
+    if clean_filter and not _UPLOAD_NUMERIC_CHAT_ID_RE.match(clean_filter):
+        raise ValueError("channel_filter must be empty or a numeric chat ID")
+
+    dur = _parse_upload_duration(duration_minutes)
+    now_wall = time.time()
+    expires_at = now_wall + dur * 60
+    session = {
+        "session_id": secrets.token_hex(6),
+        "title": meta["title"],
+        "imdb_id": meta["imdb_id"],
+        "anime_id": meta["anime_id"],
+        "year": meta["year"],
+        "media_type": clean_type,
+        "season": clean_season,
+        "next_episode": clean_next_ep,
+        "auto_increment": clean_auto_inc,
+        "channel_filter": clean_filter,
+        "poster_url": meta["poster_url"],
+        "description": meta["description"],
+        "notes": meta["notes"],
+        "started_at": now_wall,
+        "expires_at": expires_at,
+        "duration_minutes": dur,
+        "tagged_count": 0,
+        "last_split_key": "",
+        "last_episode": None,
+        "last_tag": None,
+    }
     if conn is None:
-        return {"version": _USER_DATA_VERSION, "media_overrides": [], "watch_sessions": [], "show_map": []}
+        return {}
+    with _db_lock:
+        try:
+            _save_upload_session_locked(session, expires_at, now_wall)
+            conn.commit()
+            _maybe_wal_checkpoint_locked()
+            return dict(session)
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"upload_session_start failed: {e}")
+            return {}
+
+
+def upload_session_get() -> Optional[dict]:
+    """Return the active upload tagging session, auto-deleting it if expired."""
+    if conn is None:
+        return None
+    try:
+        with _db_lock:
+            sess = _load_upload_session_locked(time.time())
+            return dict(sess) if sess is not None else None
+    except Exception as e:
+        logger.debug(f"upload_session_get failed: {e}")
+        return None
+
+
+def upload_session_stop() -> bool:
+    """Stop and delete the active upload tagging session."""
+    if conn is None:
+        return False
+    with _db_lock:
+        try:
+            sess = _load_upload_session_locked(time.time())
+            if sess is None:
+                return False
+            cur = conn.execute(
+                "DELETE FROM kv_cache WHERE ns=? AND key=?",
+                (_UPLOAD_SESSION_NS, _UPLOAD_SESSION_KEY),
+            )
+            conn.commit()
+            return (cur.rowcount or 0) > 0
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"upload_session_stop failed: {e}")
+            return False
+
+
+def upload_session_undo_last() -> Optional[dict]:
+    """Delete the most recently auto-tagged item and restore session episode cursor state."""
+    if conn is None:
+        return None
+    with _db_lock:
+        try:
+            now_wall = time.time()
+            sess = _load_upload_session_locked(now_wall)
+            if sess is None:
+                return None
+            last_tag = sess.get("last_tag")
+            if not isinstance(last_tag, dict):
+                return None
+            try:
+                cid_str, mid_int = _validate_upload_chat_msg(last_tag.get("chat_id"), last_tag.get("msg_id"))
+            except ValueError:
+                sess["last_tag"] = None
+                _save_upload_session_locked(sess, sess["expires_at"], now_wall)
+                conn.commit()
+                return None
+
+            row = conn.execute(
+                f"SELECT {_UPLOAD_TAG_SELECT_COLS} FROM upload_tags WHERE chat_id=? AND msg_id=?",
+                (cid_str, mid_int),
+            ).fetchone()
+            deleted_info = _row_to_upload_tag(row) if row is not None else None
+            cur = conn.execute(
+                "DELETE FROM upload_tags WHERE chat_id=? AND msg_id=?",
+                (cid_str, mid_int),
+            )
+            if (cur.rowcount or 0) > 0:
+                sess["tagged_count"] = max(0, _safe_nonneg_int(sess.get("tagged_count"), 0) - 1)
+            sess["next_episode"] = last_tag.get("prev_next_episode")
+            sess["last_split_key"] = str(last_tag.get("prev_split_key") or "")
+            sess["last_episode"] = last_tag.get("prev_episode")
+            sess["last_tag"] = None
+            _save_upload_session_locked(sess, sess["expires_at"], now_wall)
+            conn.commit()
+            _maybe_wal_checkpoint_locked()
+            return deleted_info
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"upload_session_undo_last failed: {e}")
+            return None
+
+
+def upload_tag_apply_to_messages(msgs: list) -> List[dict]:
+    """Passively tag newly arrived video messages under the active upload session (0 RPCs)."""
+    if conn is None or not msgs:
+        return []
+    candidates = []
+    for item in msgs:
+        try:
+            if isinstance(item, dict):
+                cid_str, mid_int = _validate_upload_chat_msg(item.get("chat_id"), item.get("msg_id"))
+                msg_obj = dict_to_msg(item)
+            else:
+                chat = getattr(item, "chat", None)
+                cid_str, mid_int = _validate_upload_chat_msg(getattr(chat, "id", None), getattr(item, "id", None))
+                msg_obj = item
+            fname = get_message_filename(msg_obj)
+            candidates.append((cid_str, mid_int, msg_obj, fname))
+        except Exception:
+            continue
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda t: (t[0], t[1]))
+    deduped = []
+    seen_pks = set()
+    for entry in candidates:
+        pk = (entry[0], entry[1])
+        if pk in seen_pks:
+            continue
+        seen_pks.add(pk)
+        deduped.append(entry)
+
+    with _db_lock:
+        try:
+            now_wall = time.time()
+            sess = _load_upload_session_locked(now_wall)
+            if sess is None:
+                return []
+            channel_filter = str(sess.get("channel_filter") or "").strip()
+            media_type = str(sess.get("media_type") or "series").strip().lower()
+            if media_type not in ("movie", "series"):
+                media_type = "series"
+            auto_inc = bool(sess.get("auto_increment")) if media_type == "series" else False
+            expires_at = _safe_finite_float(sess.get("expires_at"), now_wall + 60.0)
+            applied = []
+            db_rows = []
+
+            for cid_str, mid_int, msg_obj, fname in deduped:
+                if channel_filter and cid_str != channel_filter:
+                    continue
+                if not is_video_media(msg_obj, fname):
+                    continue
+                existing = conn.execute(
+                    "SELECT 1 FROM upload_tags WHERE chat_id=? AND msg_id=?",
+                    (cid_str, mid_int),
+                ).fetchone()
+                if existing is not None:
+                    continue
+
+                split_key = _upload_split_key(fname)
+                prev_next_ep = sess.get("next_episode")
+                prev_split_key = str(sess.get("last_split_key") or "")
+                prev_ep = sess.get("last_episode")
+
+                if media_type == "series":
+                    season_val = sess.get("season")
+                    if split_key and split_key == prev_split_key and prev_ep is not None:
+                        ep_val = prev_ep
+                    else:
+                        ep_val = prev_next_ep
+                        if auto_inc and ep_val is not None:
+                            sess["next_episode"] = int(ep_val) + 1
+                    sess["last_split_key"] = split_key
+                    sess["last_episode"] = ep_val
+                else:
+                    season_val = None
+                    ep_val = None
+                    sess["last_split_key"] = split_key
+                    sess["last_episode"] = None
+
+                tag_ts = now_wall
+                sess["tagged_count"] = _safe_nonneg_int(sess.get("tagged_count"), 0) + 1
+                sess["last_tag"] = {
+                    "chat_id": cid_str,
+                    "msg_id": mid_int,
+                    "file_name": fname,
+                    "season": season_val,
+                    "episode": ep_val,
+                    "prev_next_episode": prev_next_ep,
+                    "prev_split_key": prev_split_key,
+                    "prev_episode": prev_ep,
+                    "tagged_at": tag_ts,
+                }
+                row_tuple = (
+                    cid_str,
+                    mid_int,
+                    sess.get("title") or "",
+                    sess.get("imdb_id") or "",
+                    sess.get("anime_id") or "",
+                    sess.get("year"),
+                    media_type,
+                    season_val,
+                    ep_val,
+                    sess.get("poster_url") or "",
+                    sess.get("description") or "",
+                    sess.get("session_id") or "",
+                    sess.get("notes") or "",
+                    tag_ts,
+                )
+                db_rows.append(row_tuple)
+                tag_dict = _row_to_upload_tag(row_tuple)
+                tag_dict["file_name"] = fname
+                applied.append(tag_dict)
+
+            if not db_rows:
+                return []
+
+            conn.executemany(
+                "INSERT OR REPLACE INTO upload_tags "
+                "(chat_id, msg_id, title, imdb_id, anime_id, year, media_type, "
+                "season, episode, poster_url, description, session_id, notes, tagged_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                db_rows,
+            )
+            _save_upload_session_locked(sess, expires_at, now_wall)
+            conn.commit()
+            _maybe_wal_checkpoint_locked()
+            return applied
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"upload_tag_apply_to_messages failed: {e}")
+            return []
+
+
+def upload_tag_set(
+    chat_id,
+    msg_id,
+    title: str = "",
+    imdb_id: str = "",
+    anime_id: str = "",
+    year=None,
+    media_type: str = "movie",
+    season=None,
+    episode=None,
+    poster_url: str = "",
+    description: str = "",
+    notes: str = "",
+    session_id: str = "",
+) -> dict:
+    """Create or replace a manual upload tag entry for a specific (chat_id, msg_id)."""
+    cid_str, mid_int = _validate_upload_chat_msg(chat_id, msg_id)
+    meta = _validate_upload_meta(
+        title=title,
+        imdb_id=imdb_id,
+        anime_id=anime_id,
+        year=year,
+        media_type=media_type,
+        season=season,
+        episode=episode,
+        poster_url=poster_url,
+        description=description,
+        notes=notes,
+        session_id=session_id,
+    )
+    tagged_at = time.time()
+    if conn is None:
+        return {}
+    row_tuple = (
+        cid_str,
+        mid_int,
+        meta["title"],
+        meta["imdb_id"],
+        meta["anime_id"],
+        meta["year"],
+        meta["media_type"],
+        meta["season"],
+        meta["episode"],
+        meta["poster_url"],
+        meta["description"],
+        meta["session_id"],
+        meta["notes"],
+        tagged_at,
+    )
+    with _db_lock:
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO upload_tags "
+                "(chat_id, msg_id, title, imdb_id, anime_id, year, media_type, "
+                "season, episode, poster_url, description, session_id, notes, tagged_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                row_tuple,
+            )
+            conn.commit()
+            _maybe_wal_checkpoint_locked()
+            return _row_to_upload_tag(row_tuple)
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"upload_tag_set failed: {e}")
+            return {}
+
+
+def upload_tag_get(chat_id, msg_id) -> Optional[dict]:
+    """Return the upload tag dict for (chat_id, msg_id), or None."""
+    if conn is None:
+        return None
+    try:
+        cid_str, mid_int = _validate_upload_chat_msg(chat_id, msg_id)
+        with _db_lock:
+            row = conn.execute(
+                f"SELECT {_UPLOAD_TAG_SELECT_COLS} FROM upload_tags WHERE chat_id=? AND msg_id=?",
+                (cid_str, mid_int),
+            ).fetchone()
+        return _row_to_upload_tag(row) if row is not None else None
+    except Exception:
+        return None
+
+
+def upload_tag_delete(chat_id, msg_id) -> bool:
+    """Delete an upload tag for (chat_id, msg_id); return True if a row was removed."""
+    if conn is None:
+        return False
+    try:
+        cid_str, mid_int = _validate_upload_chat_msg(chat_id, msg_id)
+    except Exception:
+        return False
+    with _db_lock:
+        try:
+            cur = conn.execute(
+                "DELETE FROM upload_tags WHERE chat_id=? AND msg_id=?",
+                (cid_str, mid_int),
+            )
+            deleted = (cur.rowcount or 0) > 0
+            conn.commit()
+            return deleted
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"upload_tag_delete failed: {e}")
+            return False
+
+
+def upload_tag_list(limit: int = 200, session_id: str = "", mask_channels: bool = False) -> List[dict]:
+    """List upload tags LEFT JOINed with channel_messages, newest first."""
+    if conn is None:
+        return []
+    try:
+        safe_limit = 200 if limit is None else int(limit)
+    except (TypeError, ValueError):
+        safe_limit = 200
+    if safe_limit <= 0:
+        return []
+    safe_limit = min(safe_limit, 1000)
+    clean_sid = str(session_id or "").strip()[:64]
+    try:
+        with _db_lock:
+            all_cids = _collect_all_chat_ids_locked() if mask_channels else set()
+            sql = (
+                "SELECT ut.chat_id, ut.msg_id, ut.title, ut.imdb_id, ut.anime_id, ut.year, "
+                "ut.media_type, ut.season, ut.episode, ut.poster_url, ut.description, "
+                "ut.session_id, ut.notes, ut.tagged_at, cm.file_name, cm.file_size "
+                "FROM upload_tags ut "
+                "LEFT JOIN channel_messages cm ON cm.chat_id = ut.chat_id AND cm.msg_id = ut.msg_id "
+            )
+            params = []
+            if clean_sid:
+                sql += "WHERE ut.session_id = ? "
+                params.append(clean_sid)
+            sql += "ORDER BY ut.tagged_at DESC, ut.msg_id DESC LIMIT ?"
+            params.append(safe_limit)
+            rows = conn.execute(sql, params).fetchall()
+    except Exception as e:
+        logger.debug(f"upload_tag_list failed: {e}")
+        return []
+
+    ch_idx_map = _channel_index_map(all_cids) if mask_channels else {}
+    results = []
+    for r in rows:
+        item = _row_to_upload_tag(r)
+        item["file_name"] = r[14] or ""
+        item["file_size"] = _safe_nonneg_int(r[15], 0)
+        if mask_channels:
+            cid_str = item.pop("chat_id")
+            item["channel_index"] = ch_idx_map.get(cid_str, 0)
+        results.append(item)
+    return results
+
+
+def upload_tags_for_id(target_id: str, media_type: str = "", season=None, episode=None) -> List[dict]:
+    """Return upload tags matching a normalized imdb_id or anime_id with optional type/season/episode filters."""
+    if conn is None or not target_id or not isinstance(target_id, str):
+        return []
+    clean_id = target_id.strip().lower()
+    if IMDB_ID_RE.match(clean_id):
+        where = ["ut.imdb_id = ?"]
+        params = [clean_id]
+    elif _ANIME_ID_RE.match(clean_id):
+        where = ["ut.anime_id = ?"]
+        params = [clean_id]
+    else:
+        return []
+
+    clean_type = str(media_type or "").strip().lower()
+    if clean_type:
+        if clean_type not in ("movie", "series"):
+            return []
+        where.append("ut.media_type = ?")
+        params.append(clean_type)
+
+    if season is not None:
+        if isinstance(season, bool):
+            return []
+        try:
+            s_int = int(season)
+        except (TypeError, ValueError):
+            return []
+        if clean_type == "movie":
+            where.append("(ut.season = ? OR ut.season IS NULL)")
+        else:
+            where.append("ut.season = ?")
+        params.append(s_int)
+
+    if episode is not None:
+        if isinstance(episode, bool):
+            return []
+        try:
+            e_int = int(episode)
+        except (TypeError, ValueError):
+            return []
+        if clean_type == "movie":
+            where.append("(ut.episode = ? OR ut.episode IS NULL)")
+        else:
+            where.append("ut.episode = ?")
+        params.append(e_int)
+
+    try:
+        with _db_lock:
+            rows = conn.execute(
+                "SELECT ut.chat_id, ut.msg_id, ut.title, ut.imdb_id, ut.anime_id, ut.year, "
+                "ut.media_type, ut.season, ut.episode, ut.poster_url, ut.description, "
+                "ut.session_id, ut.notes, ut.tagged_at, cm.file_name, cm.file_size "
+                "FROM upload_tags ut "
+                "LEFT JOIN channel_messages cm ON cm.chat_id = ut.chat_id AND cm.msg_id = ut.msg_id "
+                f"WHERE {' AND '.join(where)} "
+                "ORDER BY ut.tagged_at DESC, ut.msg_id DESC",
+                params,
+            ).fetchall()
+        results = []
+        for r in rows:
+            item = _row_to_upload_tag(r)
+            item["file_name"] = r[14] or ""
+            item["file_size"] = _safe_nonneg_int(r[15], 0)
+            results.append(item)
+        return results
+    except Exception as e:
+        logger.debug(f"upload_tags_for_id failed: {e}")
+        return []
+
+
+def upload_tags_map() -> dict:
+    """Return {(str(chat_id), int(msg_id)): row_dict} for O(1) lookup."""
+    if conn is None:
+        return {}
+    try:
+        with _db_lock:
+            rows = conn.execute(f"SELECT {_UPLOAD_TAG_SELECT_COLS} FROM upload_tags").fetchall()
+        return {(str(r[0]), int(r[1])): _row_to_upload_tag(r) for r in rows}
+    except Exception as e:
+        logger.debug(f"upload_tags_map failed: {e}")
+        return {}
+
+
+def resolve_channel_index_to_chat_id(channel_index: int, configured_chat_ids: list = None) -> Optional[str]:
+    """Resolve a 1-based channel_index to its chat_id string."""
+    if isinstance(channel_index, bool) or channel_index is None:
+        return None
+    try:
+        target_idx = int(channel_index)
+    except (TypeError, ValueError):
+        return None
+    if target_idx < 1:
+        return None
+    if configured_chat_ids is not None:
+        ordered = [str(c).strip() for c in configured_chat_ids if c is not None and str(c).strip()]
+        if 1 <= target_idx <= len(ordered):
+            return ordered[target_idx - 1]
+        return None
+    if conn is None:
+        return None
+    try:
+        with _db_lock:
+            all_cids = _collect_all_chat_ids_locked()
+        mapping = _channel_index_map(all_cids)
+        for cid_str, idx in mapping.items():
+            if idx == target_idx:
+                return cid_str
+        return None
+    except Exception:
+        return None
+
+
+def export_user_data() -> dict:
+    """Export non-secret overrides, watch history, show_map, and upload_tags (no credentials/tokens)."""
+    if conn is None:
+        return {
+            "version": _USER_DATA_VERSION,
+            "media_overrides": [],
+            "watch_sessions": [],
+            "show_map": [],
+            "upload_tags": [],
+        }
     with _db_lock:
         ov_rows = conn.execute(
             f"SELECT {_OVERRIDE_SELECT_COLS} "
@@ -2658,6 +3498,11 @@ def export_user_data() -> dict:
             "SELECT chat_id, msg_id, show_meta_id, show_name "
             "FROM show_map ORDER BY chat_id ASC, msg_id ASC LIMIT ?",
             (_MAX_EXPORT_SHOW_MAP,),
+        ).fetchall()
+        ut_rows = conn.execute(
+            f"SELECT {_UPLOAD_TAG_SELECT_COLS} "
+            "FROM upload_tags ORDER BY tagged_at DESC, chat_id ASC, msg_id ASC LIMIT ?",
+            (_MAX_EXPORT_UPLOAD_TAGS,),
         ).fetchall()
     return {
         "version": _USER_DATA_VERSION,
@@ -2694,11 +3539,12 @@ def export_user_data() -> dict:
             }
             for r in sm_rows
         ],
+        "upload_tags": [_row_to_upload_tag(r) for r in ut_rows],
     }
 
 
 def import_user_data(payload: dict) -> dict:
-    """Validate and atomically import overrides, watch history, and show_map (version 1)."""
+    """Validate and atomically import overrides, watch history, show_map, and optional upload_tags (version 1)."""
     global _overrides_cache
     if not isinstance(payload, dict):
         raise ValueError("Payload must be a JSON object")
@@ -2708,18 +3554,23 @@ def import_user_data(payload: dict) -> dict:
     raw_overrides = payload.get("media_overrides", [])
     raw_sessions = payload.get("watch_sessions", [])
     raw_show_map = payload.get("show_map", [])
+    raw_upload_tags = payload.get("upload_tags", [])
     if not isinstance(raw_overrides, list):
         raise ValueError("media_overrides must be a list")
     if not isinstance(raw_sessions, list):
         raise ValueError("watch_sessions must be a list")
     if not isinstance(raw_show_map, list):
         raise ValueError("show_map must be a list")
+    if not isinstance(raw_upload_tags, list):
+        raise ValueError("upload_tags must be a list")
     if len(raw_overrides) > _MAX_EXPORT_OVERRIDES:
         raise ValueError(f"media_overrides exceeds maximum of {_MAX_EXPORT_OVERRIDES} items")
     if len(raw_sessions) > _MAX_EXPORT_WATCH_SESSIONS:
         raise ValueError(f"watch_sessions exceeds maximum of {_MAX_EXPORT_WATCH_SESSIONS} items")
     if len(raw_show_map) > _MAX_EXPORT_SHOW_MAP:
         raise ValueError(f"show_map exceeds maximum of {_MAX_EXPORT_SHOW_MAP} items")
+    if len(raw_upload_tags) > _MAX_EXPORT_UPLOAD_TAGS:
+        raise ValueError(f"upload_tags exceeds maximum of {_MAX_EXPORT_UPLOAD_TAGS} items")
 
     ov_params = []
     for idx, item in enumerate(raw_overrides):
@@ -2827,6 +3678,45 @@ def import_user_data(payload: dict) -> dict:
             str(item.get("show_name") or "").strip()[:300],
         ))
 
+    ut_params = []
+    for idx, item in enumerate(raw_upload_tags):
+        if not isinstance(item, dict):
+            raise ValueError(f"upload_tags[{idx}] must be an object")
+        try:
+            cid_str, mid_int = _validate_upload_chat_msg(item.get("chat_id"), item.get("msg_id"))
+            meta = _validate_upload_meta(
+                title=item.get("title", ""),
+                imdb_id=item.get("imdb_id", ""),
+                anime_id=item.get("anime_id", ""),
+                year=item.get("year"),
+                media_type=item.get("media_type", "movie"),
+                season=item.get("season"),
+                episode=item.get("episode"),
+                poster_url=item.get("poster_url", ""),
+                description=item.get("description", ""),
+                notes=item.get("notes", ""),
+                session_id=item.get("session_id", ""),
+            )
+        except ValueError as exc:
+            raise ValueError(f"upload_tags[{idx}]: {exc}")
+        tagged_at = _safe_finite_float(item.get("tagged_at"), time.time())
+        ut_params.append((
+            cid_str,
+            mid_int,
+            meta["title"],
+            meta["imdb_id"],
+            meta["anime_id"],
+            meta["year"],
+            meta["media_type"],
+            meta["season"],
+            meta["episode"],
+            meta["poster_url"],
+            meta["description"],
+            meta["session_id"],
+            meta["notes"],
+            tagged_at,
+        ))
+
     if conn is None:
         raise RuntimeError("Cache database is not initialized")
 
@@ -2854,6 +3744,14 @@ def import_user_data(payload: dict) -> dict:
                     "INSERT OR REPLACE INTO show_map (chat_id, msg_id, show_meta_id, show_name) VALUES (?, ?, ?, ?)",
                     sm_params,
                 )
+            if ut_params:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO upload_tags "
+                    "(chat_id, msg_id, title, imdb_id, anime_id, year, media_type, "
+                    "season, episode, poster_url, description, session_id, notes, tagged_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ut_params,
+                )
             conn.commit()
             _overrides_cache = None
             return {
@@ -2861,6 +3759,7 @@ def import_user_data(payload: dict) -> dict:
                 "imported_overrides": len(ov_params),
                 "imported_watch_sessions": len(ws_params),
                 "imported_show_map": len(sm_params),
+                "imported_upload_tags": len(ut_params),
             }
         except Exception:
             _safe_rollback_locked()
@@ -2885,6 +3784,21 @@ def get_stats() -> dict:
             n_indexed = conn.execute("SELECT COUNT(*) FROM channel_messages").fetchone()[0]
             n_overrides = conn.execute("SELECT COUNT(*) FROM media_overrides").fetchone()[0]
             n_cursors = conn.execute("SELECT COUNT(*) FROM channel_cursors").fetchone()[0]
+            n_upload_tags = conn.execute("SELECT COUNT(*) FROM upload_tags").fetchone()[0]
+            sess_row = conn.execute(
+                "SELECT value, expires FROM kv_cache WHERE ns=? AND key=?",
+                (_UPLOAD_SESSION_NS, _UPLOAD_SESSION_KEY),
+            ).fetchone()
+            active_upload_session = False
+            if sess_row:
+                try:
+                    sess_obj = json.loads(sess_row[0])
+                    if isinstance(sess_obj, dict):
+                        db_exp = _safe_finite_float(sess_row[1], 0.0)
+                        s_exp = _safe_finite_float(sess_obj.get("expires_at"), db_exp)
+                        active_upload_session = s_exp > now_wall and (db_exp <= 0.0 or db_exp > now_wall)
+                except Exception:
+                    active_upload_session = False
         bw = get_monthly_bandwidth()
         db_size = 0
         for suffix in ("", "-wal"):
@@ -2903,6 +3817,8 @@ def get_stats() -> dict:
             "indexed_messages": n_indexed,
             "fts_enabled": bool(_fts_enabled),
             "overrides_count": n_overrides,
+            "upload_tags_count": n_upload_tags,
+            "active_upload_session": active_upload_session,
             "channel_cursors_count": n_cursors,
             "bandwidth": bw,
             "db_size_bytes": db_size,

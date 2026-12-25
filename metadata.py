@@ -14,6 +14,7 @@ import math
 import time
 import random
 import asyncio
+import hashlib
 import logging
 import weakref
 import unicodedata
@@ -34,6 +35,8 @@ META_TTL = 7 * 24 * 3600               # 7 days for positive results
 NEGATIVE_TTL = 6 * 3600                # 6 hours for confirmed 404 / no-match
 TRANSIENT_NEGATIVE_TTL = 60.0          # 60s L1 pause after 429 / network / 5xx
 GENRE_LIST_TTL = 7 * 24 * 3600
+_TVDB_BASE = "https://api4.thetvdb.com/v4"
+_TVDB_TOKEN_TTL = 20 * 3600            # 20 hours RAM cache for TVDB bearer tokens
 _L1_CACHE_MAX = 512
 _MAX_RETRIES = 2
 _MAX_FRESH_PER_BATCH = 40
@@ -44,11 +47,14 @@ _MAX_RETRY_AFTER_COOLDOWN_S = 120.0
 _INLINE_RETRY_AFTER_MAX_S = 5.0
 
 _ANIME_PROVIDERS = ("kitsu", "anilist", "mal")
-_ALL_PROVIDERS = ("tmdb", "cinemeta") + _ANIME_PROVIDERS
+_ALL_PROVIDERS = ("tmdb", "cinemeta", "tvdb") + _ANIME_PROVIDERS
+_VALID_META_PROVIDERS = ("auto",) + _ALL_PROVIDERS
+_VALID_FALLBACK_PROVIDERS = ("none",) + _ALL_PROVIDERS
 
 _PROVIDER_LIMITS = {
     "tmdb": {"concurrency": 3, "min_gap": 0.25},
     "cinemeta": {"concurrency": 2, "min_gap": 0.35},
+    "tvdb": {"concurrency": 2, "min_gap": 0.50},
     "kitsu": {"concurrency": 2, "min_gap": 0.40},
     "anilist": {"concurrency": 1, "min_gap": 0.70},
     "mal": {"concurrency": 1, "min_gap": 0.80},
@@ -56,6 +62,7 @@ _PROVIDER_LIMITS = {
 
 _RETRYABLE_STATUSES = {500, 502, 503, 504}
 _API_KEY_REDACT_RE = re.compile(r"(api_key=)[^&\s]+", re.IGNORECASE)
+_BEARER_REDACT_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
 _UNAMBIGUOUS_SPLIT_RE = re.compile(
     r"(?:\.0\d{2,3}$|[._\- ]0\d{2,3}\.[a-z0-9]{2,5}$|"
     r"(?:[\(\[\s._\-]+)(?:cd|dis[ck])[._\- ]*\d{1,3}|"
@@ -75,6 +82,7 @@ _provider_last_call = {p: 0.0 for p in _ALL_PROVIDERS}
 _provider_cooldown_until = {p: 0.0 for p in _ALL_PROVIDERS}
 _provider_cooldown_kind = {p: "" for p in _ALL_PROVIDERS}
 _provider_consec_errors = {p: 0 for p in _ALL_PROVIDERS}
+_tvdb_token_cache = {"cred_hash": "", "token": "", "expires": 0.0}
 
 _l1_cache: "OrderedDict[str, tuple]" = OrderedDict()  # key -> (expires_monotonic, value)
 
@@ -114,7 +122,8 @@ _YEAR_RE = re.compile(r"(?<![A-Za-z0-9])(19\d{2}|20[0-3]\d)(?![A-Za-z0-9])")
 
 
 def _redact(text: str) -> str:
-    return _API_KEY_REDACT_RE.sub(r"\1***", str(text or ""))
+    redacted = _API_KEY_REDACT_RE.sub(r"\1***", str(text or ""))
+    return _BEARER_REDACT_RE.sub(r"\1***", redacted)
 
 
 def _get_loop_sem(provider: str) -> asyncio.Semaphore:
@@ -279,6 +288,7 @@ async def _http_request_json(
     params: dict = None,
     json_body: dict = None,
     headers: dict = None,
+    cooldown_on_401: bool = True,
 ) -> tuple:
     """
     Protected GET/POST returning (status_code, json_or_none).
@@ -349,6 +359,9 @@ async def _http_request_json(
                 await asyncio.sleep(wait_s)
                 continue
 
+            if status == 401 and not cooldown_on_401:
+                return status, None
+
             if status in (401, 403):
                 _stats["errors"] += 1
                 _set_provider_cooldown(provider, _AUTH_COOLDOWN_S, f"HTTP {status}", kind="auth")
@@ -372,12 +385,25 @@ async def _http_request_json(
     return 0, None
 
 
-async def _http_get_json(provider: str, url: str, params: dict = None, headers: dict = None) -> tuple:
+async def _http_get_json(
+    provider: str,
+    url: str,
+    params: dict = None,
+    headers: dict = None,
+    cooldown_on_401: bool = True,
+) -> tuple:
     """
     Protected GET returning (status_code, json_or_none).
     status_code == 0 indicates local cooldown or transport error.
     """
-    return await _http_request_json(provider, "GET", url, params=params, headers=headers)
+    return await _http_request_json(
+        provider,
+        "GET",
+        url,
+        params=params,
+        headers=headers,
+        cooldown_on_401=cooldown_on_401,
+    )
 
 
 async def _http_post_json(
@@ -523,9 +549,73 @@ def derive_title_year(filename: str, strip_split: bool = False) -> tuple:
     return title, year
 
 
+def _meta_provider_settings() -> tuple:
+    primary = str(getattr(Config, "META_PROVIDER", "auto") or "auto").strip().lower()
+    if primary not in _VALID_META_PROVIDERS:
+        primary = "auto"
+    fallback = str(getattr(Config, "META_FALLBACK_PROVIDER", "cinemeta") or "cinemeta").strip().lower()
+    if fallback not in _VALID_FALLBACK_PROVIDERS:
+        fallback = "cinemeta"
+    return primary, fallback
+
+
+def tvdb_enabled() -> bool:
+    """Return True only when ENABLE_TVDB is truthy and TVDB_API_KEY is non-empty."""
+    enabled = bool(getattr(Config, "ENABLE_TVDB", False))
+    api_key = str(getattr(Config, "TVDB_API_KEY", "") or "").strip()
+    return enabled and bool(api_key)
+
+
+def _is_provider_usable(provider: str) -> bool:
+    if provider == "cinemeta":
+        return True
+    if provider == "tmdb":
+        return bool(str(getattr(Config, "TMDB_API_KEY", "") or "").strip())
+    if provider == "tvdb":
+        return tvdb_enabled()
+    if provider in _ANIME_PROVIDERS:
+        return bool(getattr(Config, "ENABLE_ANIME_KITSU", False))
+    return False
+
+
+def resolve_provider_order() -> list[str]:
+    """
+    Resolve ordered, usable metadata providers from META_PROVIDER and META_FALLBACK_PROVIDER.
+    Default ('auto', 'cinemeta') preserves exact TMDB -> Cinemeta (or Cinemeta-only) behavior.
+    """
+    primary, fallback = _meta_provider_settings()
+    candidates = []
+    if primary == "auto":
+        candidates.extend(["tmdb", "cinemeta"] if _is_provider_usable("tmdb") else ["cinemeta"])
+        if fallback != "none" and fallback not in candidates:
+            candidates.append(fallback)
+    else:
+        candidates.append(primary)
+        if fallback != "none" and fallback != primary:
+            candidates.append(fallback)
+
+    order = []
+    seen = set()
+    for p in candidates:
+        if p in seen:
+            continue
+        if _is_provider_usable(p):
+            seen.add(p)
+            order.append(p)
+    if not order and fallback != "none":
+        return ["cinemeta"]
+    return order
+
+
 def cache_key_for(title: str, mtype: str, year, language: str) -> str:
     y = year or ""
-    return f"{mtype}:{language}:{y}:{(title or '').strip().lower()}"
+    base = f"{mtype}:{language}:{y}:{(title or '').strip().lower()}"
+    primary, fallback = _meta_provider_settings()
+    if primary == "auto" and fallback == "cinemeta":
+        return base
+    order = resolve_provider_order()
+    tag = ",".join(order) if order else "none"
+    return f"{base}|{tag}"
 
 
 async def _tmdb_genres(language: str) -> dict:
@@ -779,6 +869,48 @@ async def get_cinemeta_meta(meta_type: str, imdb_id: str) -> dict:
         return {}
 
 
+async def _enrich_one(title: str, mtype: str, year, language: str) -> tuple:
+    """Try configured metadata providers in order. Returns (result_dict, status_kind)."""
+    providers = resolve_provider_order()
+    if not providers:
+        return {}, "miss"
+    primary, _ = _meta_provider_settings()
+    saw_transient = False
+    for idx, prov in enumerate(providers):
+        result = {}
+        state = "miss"
+        try:
+            if prov == "tmdb":
+                result, state = await _enrich_tmdb(title, mtype, year, language)
+            elif prov == "cinemeta":
+                result, state = await _enrich_cinemeta_search(title, mtype, year)
+            elif prov == "tvdb":
+                result, state = await _enrich_tvdb_search(title, mtype, year)
+            elif prov in _ANIME_PROVIDERS:
+                # No title search helper exists for anime ID providers; fall through gracefully.
+                continue
+            else:
+                continue
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"_enrich_one({prov}, '{title}') failed: {_redact(e)}")
+            result, state = {}, "transient"
+
+        if result:
+            return result, "ok"
+        if state == "transient":
+            saw_transient = True
+            # Do NOT cascade TMDB 429/transient errors onto Cinemeta in auto mode.
+            if primary == "auto" and prov == "tmdb":
+                return {}, "transient"
+        elif state == "auth":
+            if idx + 1 >= len(providers):
+                return {}, "transient"
+
+    return {}, ("transient" if saw_transient else "miss")
+
+
 async def enrich(title: str, mtype: str = "movie", year=None, language: str = None) -> dict:
     """
     Look up rich metadata (poster / description / genres / year) for a title.
@@ -813,16 +945,8 @@ async def enrich(title: str, mtype: str = "movie", year=None, language: str = No
 
     async def _fetch():
         _stats["misses"] += 1
-        result = {}
-        state = "miss"
         try:
-            if Config.TMDB_API_KEY:
-                result, state = await _enrich_tmdb(title, mtype, year, language)
-                # Do NOT cascade TMDB 429/transient errors onto Cinemeta; auth cooldown still falls back
-                if not result and state in ("miss", "auth"):
-                    result, state = await _enrich_cinemeta_search(title, mtype, year)
-            else:
-                result, state = await _enrich_cinemeta_search(title, mtype, year)
+            result, state = await _enrich_one(title, mtype, year, language)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -1254,15 +1378,446 @@ async def get_anime_meta(provider: str, ext_id: str) -> dict:
         return {}
 
 
+def parse_tvdb_id(raw_id: str) -> tuple[str, Optional[int], Optional[int]]:
+    """
+    Parse TVDB IDs into (tvdb_id, season, episode).
+    Supports tvdb:12345, tvdb:12345:12 (season=1, ep=12), and tvdb:12345:2:5 (ASCII digits only).
+    """
+    if not isinstance(raw_id, str):
+        return "", None, None
+    parts = raw_id.strip().split(":")
+    if len(parts) not in (2, 3, 4):
+        return "", None, None
+    if parts[0].lower() != "tvdb":
+        return "", None, None
+    ext_id = parts[1]
+    if not is_ascii_digits(ext_id) or int(ext_id) <= 0:
+        return "", None, None
+    if len(parts) == 2:
+        return ext_id, None, None
+    if len(parts) == 3:
+        ep_str = parts[2]
+        if not is_ascii_digits(ep_str) or int(ep_str) <= 0:
+            return "", None, None
+        return ext_id, 1, int(ep_str)
+    s_str, ep_str = parts[2], parts[3]
+    if not is_ascii_digits(s_str) or not is_ascii_digits(ep_str) or int(ep_str) <= 0:
+        return "", None, None
+    return ext_id, int(s_str), int(ep_str)
+
+
+def _tvdb_cred_hash(api_key: str, pin: str) -> str:
+    return hashlib.sha256(f"{api_key}\x00{pin}".encode("utf-8")).hexdigest()
+
+
+async def _get_tvdb_token(force_refresh: bool = False, failed_token: str = "") -> str:
+    """
+    Obtain and cache a TVDB v4 bearer token in RAM for 20h, keyed by SHA-256(apikey, pin).
+    Never logs the API key, PIN, or returned bearer token.
+    """
+    if not tvdb_enabled():
+        return ""
+    api_key = str(getattr(Config, "TVDB_API_KEY", "") or "").strip()
+    pin = str(getattr(Config, "TVDB_PIN", "") or "").strip()
+    cred_hash = _tvdb_cred_hash(api_key, pin)
+
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and _tvdb_token_cache["cred_hash"] == cred_hash
+        and _tvdb_token_cache["token"]
+        and now < _tvdb_token_cache["expires"]
+    ):
+        return _tvdb_token_cache["token"]
+
+    if (
+        force_refresh
+        and failed_token
+        and _tvdb_token_cache["cred_hash"] == cred_hash
+        and _tvdb_token_cache["token"]
+        and _tvdb_token_cache["token"] != failed_token
+        and now < _tvdb_token_cache["expires"]
+    ):
+        # Another concurrent request already refreshed the token.
+        return _tvdb_token_cache["token"]
+
+    if force_refresh and _tvdb_token_cache["cred_hash"] == cred_hash:
+        if not failed_token or _tvdb_token_cache["token"] == failed_token:
+            _tvdb_token_cache["token"] = ""
+            _tvdb_token_cache["expires"] = 0.0
+
+    sf_key = f"tvdb_token:{cred_hash}" + (":refresh" if force_refresh else "")
+
+    async def _fetch_token() -> str:
+        if not tvdb_enabled():
+            return ""
+        payload = {"apikey": api_key}
+        if pin:
+            payload["pin"] = pin
+        status, data = await _http_request_json(
+            "tvdb",
+            "POST",
+            f"{_TVDB_BASE}/login",
+            json_body=payload,
+            headers={"Accept": "application/json"},
+            cooldown_on_401=True,
+        )
+        if status != 200 or not isinstance(data, dict):
+            return ""
+        data_node = data.get("data")
+        token = data_node.get("token") if isinstance(data_node, dict) else ""
+        if not isinstance(token, str) or not token.strip():
+            return ""
+        clean_token = token.strip()
+        _tvdb_token_cache["cred_hash"] = cred_hash
+        _tvdb_token_cache["token"] = clean_token
+        _tvdb_token_cache["expires"] = time.monotonic() + _TVDB_TOKEN_TTL
+        return clean_token
+
+    try:
+        return await _singleflight(sf_key, _fetch_token)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug(f"TVDB login failed: {_redact(e)}")
+        return ""
+
+
+async def _tvdb_get_json(path: str, params: dict = None) -> tuple:
+    """Authorized GET against TVDB v4 with single bearer-token refresh on HTTP 401."""
+    if not tvdb_enabled():
+        return 0, None
+    token = await _get_tvdb_token()
+    if not token:
+        return 0, None
+    url = f"{_TVDB_BASE}{path}"
+    status, data = await _http_request_json(
+        "tvdb",
+        "GET",
+        url,
+        params=params,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        cooldown_on_401=False,
+    )
+    if status == 401:
+        new_token = await _get_tvdb_token(force_refresh=True, failed_token=token)
+        if not new_token:
+            return 401, None
+        status, data = await _http_request_json(
+            "tvdb",
+            "GET",
+            url,
+            params=params,
+            headers={"Authorization": f"Bearer {new_token}", "Accept": "application/json"},
+            cooldown_on_401=True,
+        )
+    return status, data
+
+
+def _extract_tvdb_imdb_id(node: dict) -> Optional[str]:
+    direct = str(node.get("imdb_id") or "").strip()
+    if IMDB_ID_RE.match(direct):
+        return direct
+    for key in ("remoteIds", "remote_ids"):
+        for entry in (node.get(key) or []):
+            if not isinstance(entry, dict):
+                continue
+            src = str(entry.get("sourceName") or "").strip().lower()
+            rid = str(entry.get("id") or "").strip()
+            if (src == "imdb" or "imdb" in src or entry.get("type") == 2) and IMDB_ID_RE.match(rid):
+                return rid
+    return None
+
+
+def _extract_tvdb_aliases(node: dict) -> list:
+    raw = []
+    orig_name = node.get("originalName") or node.get("original_name")
+    if isinstance(orig_name, str) and orig_name.strip():
+        raw.append(orig_name.strip())
+    trans = node.get("translations")
+    if isinstance(trans, dict):
+        for lang_key in ("eng", "en"):
+            tval = trans.get(lang_key)
+            if isinstance(tval, str) and tval.strip():
+                raw.append(tval.strip())
+    for item in (node.get("aliases") or []):
+        if isinstance(item, str) and item.strip():
+            raw.append(item.strip())
+        elif isinstance(item, dict):
+            aname = item.get("name")
+            if isinstance(aname, str) and aname.strip():
+                raw.append(aname.strip())
+    return raw
+
+
+def _extract_tvdb_genres(node: dict) -> list:
+    out = []
+    seen = set()
+    for g in (node.get("genres") or []):
+        label = g.get("name") if isinstance(g, dict) else (g if isinstance(g, str) else "")
+        clean = str(label or "").strip()
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            out.append(clean)
+    return out
+
+
+def _normalize_tvdb_item(node: dict, fallback_name: str = "") -> dict:
+    trans = node.get("translations") if isinstance(node.get("translations"), dict) else {}
+    overviews = node.get("overviews") if isinstance(node.get("overviews"), dict) else {}
+    primary = str(
+        node.get("name")
+        or trans.get("eng")
+        or trans.get("en")
+        or fallback_name
+        or ""
+    ).strip()
+    year = _parse_year_value(
+        node.get("year")
+        or node.get("firstAired")
+        or node.get("first_air_time")
+        or node.get("releaseDate")
+    )
+    poster = node.get("image") or node.get("image_url") or None
+    background = None
+    for art in (node.get("artworks") or []):
+        if not isinstance(art, dict):
+            continue
+        img = art.get("image")
+        if img and art.get("type") in (3, 15):
+            background = img
+            break
+    if not background:
+        background = node.get("background") or poster
+    raw_desc = node.get("overview") or overviews.get("eng") or overviews.get("en") or ""
+    return {
+        "name": primary,
+        "year": year,
+        "poster": poster,
+        "background": background,
+        "description": _clean_anime_description(raw_desc),
+        "genres": _extract_tvdb_genres(node),
+        "alt_titles": _dedupe_alt_titles(primary, _extract_tvdb_aliases(node)),
+        "imdb_id": _extract_tvdb_imdb_id(node),
+        "provider": "tvdb",
+    }
+
+
+async def get_tvdb_meta(tvdb_id: str, media_type: str = "series") -> dict:
+    """
+    Fetch normalized TVDB v4 metadata with 7d L1/SQLite cache and 6h negative cache.
+    Returns {} with zero network calls when tvdb_enabled() is False.
+    """
+    if not tvdb_enabled():
+        return {}
+    raw = str(tvdb_id or "").strip()
+    if raw.lower().startswith("tvdb:"):
+        eid, _, _ = parse_tvdb_id(raw)
+    else:
+        eid = raw if (is_ascii_digits(raw) and int(raw) > 0) else ""
+    if not eid:
+        return {}
+    mtype = str(media_type or "series").strip().lower()
+    if mtype not in ("movie", "series"):
+        return {}
+
+    ns_key = f"tvdb_meta:{mtype}:{eid}"
+    l1_key = f"meta:{ns_key}"
+    hit, val = _l1_get(l1_key)
+    if hit:
+        if val:
+            _stats["hits"] += 1
+        else:
+            _stats["negative_hits"] += 1
+        return val if isinstance(val, dict) else {}
+
+    cached = cache.cache_get("meta", ns_key)
+    if cached is not None:
+        if cached:
+            _stats["hits"] += 1
+            _l1_set(l1_key, cached, 3600)
+            return cached
+        _stats["negative_hits"] += 1
+        _l1_set(l1_key, {}, 600)
+        return {}
+
+    endpoint = "movies" if mtype == "movie" else "series"
+
+    async def _fetch():
+        if not tvdb_enabled():
+            return {}
+        _stats["misses"] += 1
+        try:
+            status, data = await _tvdb_get_json(f"/{endpoint}/{eid}/extended")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"get_tvdb_meta({eid}, {mtype}) failed: {_redact(e)}")
+            status, data = 0, None
+
+        if status == 200 and isinstance(data, dict):
+            node = data.get("data")
+            if isinstance(node, dict) and node:
+                result = _normalize_tvdb_item(node)
+                cache.cache_set("meta", ns_key, result, META_TTL)
+                _l1_set(l1_key, result, 3600)
+                return result
+            cache.cache_set("meta", ns_key, {}, NEGATIVE_TTL)
+            _l1_set(l1_key, {}, NEGATIVE_TTL)
+            return {}
+        if status == 404:
+            cache.cache_set("meta", ns_key, {}, NEGATIVE_TTL)
+            _l1_set(l1_key, {}, NEGATIVE_TTL)
+            return {}
+        _l1_set(l1_key, {}, TRANSIENT_NEGATIVE_TTL)
+        return {}
+
+    try:
+        return await _singleflight(l1_key, _fetch)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug(f"get_tvdb_meta singleflight({eid}, {mtype}) failed: {_redact(e)}")
+        return {}
+
+
+async def _enrich_tvdb_search(query: str, media_type: str = "series", year=None) -> tuple:
+    """Returns (result_dict, status_kind) where status_kind is 'ok' | 'miss' | 'transient' | 'auth'."""
+    if not tvdb_enabled():
+        return {}, "miss"
+    clean_q = (query or "").strip()
+    if not clean_q or (len(clean_q) == 1 and not clean_q.isalnum()):
+        return {}, "miss"
+    mtype = str(media_type or "series").strip().lower()
+    if mtype not in ("movie", "series"):
+        return {}, "miss"
+    params = {"query": clean_q, "type": "movie" if mtype == "movie" else "series"}
+    parsed_year = _parse_year_value(year)
+    if parsed_year is not None:
+        params["year"] = str(parsed_year)
+
+    status, data = await _tvdb_get_json("/search", params=params)
+    if status in (401, 403):
+        return {}, "auth"
+    if status == 0 and _provider_cooldown_remaining("tvdb") > 0 and _provider_cooldown_kind.get("tvdb") == "auth":
+        return {}, "auth"
+    if status == 404:
+        return {}, "miss"
+    if status != 200 or not isinstance(data, dict):
+        return {}, "transient"
+
+    results = data.get("data") or []
+    if not isinstance(results, list) or not results:
+        return {}, "miss"
+
+    best = None
+    best_score = None
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        cand_year = _parse_year_value(item.get("year") or item.get("first_air_time") or item.get("firstAired"))
+        cand_names = []
+        if item.get("name"):
+            cand_names.append(str(item["name"]))
+        cand_names.extend(_extract_tvdb_aliases(item))
+        cand_best = None
+        for cname in cand_names:
+            rel = _candidate_relevance(clean_q, cname, parsed_year, cand_year)
+            if rel is not None and (cand_best is None or rel > cand_best):
+                cand_best = rel
+        if cand_best is not None and (best_score is None or cand_best > best_score):
+            best_score = cand_best
+            best = item
+
+    if best is None:
+        return {}, "miss"
+    return _normalize_tvdb_item(best, fallback_name=clean_q), "ok"
+
+
+async def search_tvdb_title(query: str, media_type: str = "series", year=None) -> dict:
+    """
+    Search TVDB v4 by title and optional year, returning a normalized metadata dict.
+    Cached in L1+SQLite (7d positive, 6h miss, 60s transient). Zero network calls when disabled.
+    """
+    if not tvdb_enabled():
+        return {}
+    clean_q = (query or "").strip()
+    if not clean_q or (len(clean_q) == 1 and not clean_q.isalnum()):
+        return {}
+    mtype = str(media_type or "series").strip().lower()
+    if mtype not in ("movie", "series"):
+        return {}
+    parsed_year = _parse_year_value(year)
+    y_key = parsed_year if parsed_year is not None else ""
+    ns_key = f"tvdb_search:{mtype}:{y_key}:{clean_q.lower()}"
+    l1_key = f"meta:{ns_key}"
+
+    hit, val = _l1_get(l1_key)
+    if hit:
+        if val:
+            _stats["hits"] += 1
+        else:
+            _stats["negative_hits"] += 1
+        return val if isinstance(val, dict) else {}
+
+    cached = cache.cache_get("meta", ns_key)
+    if cached is not None:
+        if cached:
+            _stats["hits"] += 1
+            _l1_set(l1_key, cached, 3600)
+            return cached
+        _stats["negative_hits"] += 1
+        _l1_set(l1_key, {}, 600)
+        return {}
+
+    async def _fetch():
+        if not tvdb_enabled():
+            return {}
+        _stats["misses"] += 1
+        try:
+            result, state = await _enrich_tvdb_search(clean_q, mtype, parsed_year)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"search_tvdb_title('{clean_q}') failed: {_redact(e)}")
+            result, state = {}, "transient"
+
+        if result:
+            cache.cache_set("meta", ns_key, result, META_TTL)
+            _l1_set(l1_key, result, 3600)
+            return result
+        if state == "miss":
+            cache.cache_set("meta", ns_key, {}, NEGATIVE_TTL)
+            _l1_set(l1_key, {}, NEGATIVE_TTL)
+            return {}
+        _l1_set(l1_key, {}, TRANSIENT_NEGATIVE_TTL)
+        return {}
+
+    try:
+        return await _singleflight(l1_key, _fetch)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug(f"search_tvdb_title singleflight('{clean_q}') failed: {_redact(e)}")
+        return {}
+
+
 def get_stats() -> dict:
     """Return safe, non-secret metadata provider health/cache telemetry."""
+    primary, fallback = _meta_provider_settings()
+    tvdb_on = tvdb_enabled()
+    cooldowns = {
+        p: round(_provider_cooldown_remaining(p), 1)
+        for p in _ALL_PROVIDERS
+        if p != "tvdb" or tvdb_on or _provider_cooldown_remaining(p) > 0
+    }
     return {
         "tmdb_configured": bool(Config.TMDB_API_KEY),
         "anime_enabled": bool(getattr(Config, "ENABLE_ANIME_KITSU", False)),
-        "provider_cooldown_s": {
-            p: round(_provider_cooldown_remaining(p), 1)
-            for p in _ALL_PROVIDERS
-        },
+        "tvdb_enabled": tvdb_on,
+        "meta_provider": primary,
+        "meta_fallback_provider": fallback,
+        "provider_cooldown_s": cooldowns,
         "l1_cache_entries": len(_l1_cache),
         "hits": _stats["hits"],
         "misses": _stats["misses"],

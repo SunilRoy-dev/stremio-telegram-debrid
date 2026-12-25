@@ -147,6 +147,47 @@
     "MONTHLY_BANDWIDTH_CAP_GB": {
       "description": "Optional monthly outbound bandwidth cap in GB (0-100000, default: 0 = unlimited)",
       "required": false
+    },
+    "META_PROVIDER": {
+      "description": "Primary metadata provider: auto, tmdb, cinemeta, tvdb, kitsu, anilist, or mal (default: auto)",
+      "required": false,
+      "value": "auto"
+    },
+    "META_FALLBACK_PROVIDER": {
+      "description": "Fallback metadata provider: cinemeta, tmdb, tvdb, kitsu, anilist, mal, or none (default: cinemeta)",
+      "required": false,
+      "value": "cinemeta"
+    },
+    "ENABLE_TVDB": {
+      "description": "Enable optional TheTVDB v4 metadata lookup (true/false, default: false; requires TVDB_API_KEY)",
+      "required": false,
+      "value": "false"
+    },
+    "TVDB_API_KEY": {
+      "description": "Optional TheTVDB v4 API key (secret, default: empty)",
+      "required": false
+    },
+    "TVDB_PIN": {
+      "description": "Optional TheTVDB subscriber PIN (secret, default: empty)",
+      "required": false
+    },
+    "CF_STREAM_MODE": {
+      "description": "Optional self-hosted Cloudflare Worker stream mode: off, cloudflare, or both (default: off)",
+      "required": false,
+      "value": "off"
+    },
+    "CF_STREAM_URL": {
+      "description": "Optional HTTPS URL of your self-hosted deployment/cloudflare/worker.js Worker (default: empty)",
+      "required": false
+    },
+    "CF_STREAM_SECRET": {
+      "description": "Optional HMAC signing secret shared with your Cloudflare Worker (secret, min 16 chars when enabled, default: empty)",
+      "required": false
+    },
+    "CF_STREAM_TTL_HOURS": {
+      "description": "Expiry lifetime in hours for signed Cloudflare proxy stream links (1-168, default: 24)",
+      "required": false,
+      "value": "24"
     }
   },
   "buildpacks": [

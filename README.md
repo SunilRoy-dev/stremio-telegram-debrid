@@ -44,9 +44,13 @@ Found a bug, or is something in this guide confusing? Please open an Issue. Pull
 - **512 MB low-memory mode** — runs comfortably on small free-tier servers by automatically trimming caches and buffers (or force `low` mode inside `/configure`).
 - **Videos grouped cleanly** — episodes and multi-part files stay grouped under one card in the right order (`Part 1` to `Part 10`), instead of cluttering your screen as loose files.
 - **Posters and titles in your language** — add a free TMDB key and pick your language (like `hi-IN` or `es-ES`) to load posters, titles, and descriptions in that language.
+- **Pick your poster/metadata provider & fallback** — choose TMDB, Cinemeta/IMDb, optional Kitsu (or AniList/MAL), or optional TVDB with your own API key, and it automatically falls back if a key isn't set or nothing matches.
 - **Automatic subtitles that display cleanly** — upload a `.srt` or `.vtt` file next to your video and it shows up automatically in Stremio's subtitle menu. Older subtitle files with messy text encoding are cleaned up automatically, and you can pick a preferred subtitle language.
-- **Continue Watching, family profiles & play logs** — remembers where you paused across restarts, supports separate watch profiles when sharing one addon with family, and can optionally post play, seek, and stop logs to a Telegram channel you pick.
+- **Manual upload tagging session** — start a timed session in `/configure` before uploading a batch of files and the addon tags them locally without editing any Telegram messages. Undo the last tag with one click or quick-tag older uploads anytime.
+- **Continue Watching, Nuvio & family profiles** — remembers where you paused across restarts, gives each person a separate `/p/<name>/manifest.json` link so Stremio and Nuvio keep watch history apart, and can optionally post play, seek, and stop logs to a Telegram channel you pick.
+- **M3U playlist export** — grab a `/playlist.m3u` link straight from `/configure` to open your indexed videos in VLC, MPV, or Kodi.
 - **Monthly bandwidth meter & optional cap** — see how much data your addon has streamed this month inside `/configure`, get a clear warning before hitting your host's limit, or set a monthly GB cap.
+- **Optional self-hosted Cloudflare Worker proxy** — get faster routing, a custom domain, and signed expiring stream links using your own Cloudflare account ([setup guide](deployment/cloudflare/README.md)). It never shares your Telegram login and never caches video bytes.
 - **Built-in account safety** — automatically paces requests, slows down when Telegram is busy, remembers past lookups so it doesn't ask twice, and safely groups multi-file uploads so your account stays protected.
 - **Optional visitor rate limit** — off by default for personal use. Sharing your link with friends? Turn on one switch so nobody uses up all the bandwidth.
 
@@ -155,11 +159,13 @@ The easiest way to set up and manage everything — no editing config files need
 
 **Handy tools inside `/configure`:**
 
-- **Status alert banner:** explains in plain English if a Telegram session expired, Telegram asked for a short pause, pacing slowed down automatically, or your monthly bandwidth warning/cap was reached — along with what to do next.
+- **Status alert banner & configuration warnings:** explains in plain English if a Telegram session expired, Telegram asked for a short pause, pacing slowed down automatically, or your monthly bandwidth warning/cap was reached — plus helpful reminders if you use a bot token without a session string, set a bandwidth warning at or above your cap, turn on anime lookup, or leave `ADDON_URL` pointing at `localhost`.
+- **Family profile & playlist links:** type a profile name to copy a `/p/<name>/manifest.json` link for Stremio or Nuvio (so each person keeps separate watch history), or copy a `/playlist.m3u` link for VLC, MPV, or Kodi.
 - **Live status & health card:** see how many videos are indexed, whether fast search and video stitching are ready, when each channel was last updated, and your **monthly outbound bandwidth** usage against any warning or cap you set.
 - **Manual title, poster, anime & episode overrides:** fix the name, year, type, IMDb/anime ID (`kitsu:`, `anilist:`, `mal:`), custom poster link (`https://`), short description, or season/episode numbers of any video.
 - **Match tester ("Why didn't this match?"):** test a filename and caption locally to see the parsed title, season/episode, cleaned tags, media badges, override remap, and match score — with zero Telegram requests.
-- **Unmatched / no-poster files quick-fix:** spot files that didn't match or are missing a poster and click **Add Override** to pre-fill the form right away.
+- **Unmatched / no-poster files quick-fix:** spot files that didn't match or are missing a poster and click **Add Override** to pre-fill Section 7 or **Tag File** to pre-fill the quick-tag form in Section 13.
+- **Manual upload tagging session & quick-tag (Section 13):** start a timed session, upload files normally to Telegram, and let the addon tag them locally without editing Telegram messages (with **Undo Last**, **Stop Session**, and quick-tag for older uploads).
 - **Clear search cache:** refreshes search results right away **without** wiping your watch history, Continue Watching, saved videos, or title fixes.
 - **Resync channels:** checks for any uploads missed while your server was offline (with a safe cooldown so it can't be spammed).
 - **Clear persistent cache:** full reset of cached data and history (keeps you logged in).
@@ -167,6 +173,8 @@ The easiest way to set up and manage everything — no editing config files need
 - **Backup & restore title fixes / watch history:** save or restore your manual overrides, watch progress, and series mapping as a secret-free JSON file.
 - **Export / import basic settings:** download or upload your tuning settings as a small file to reuse on another server — passwords, keys, tokens, and channel IDs are **never** included.
 - **Advanced & safety settings (Section 6):** adjust pacing, search speed limit, memory mode (`auto` / `low` for 512 MB hosts / `standard`), optional Kitsu anime lookup (off by default), preferred subtitle language, monthly bandwidth warning/cap, separate channel rows, album grouping, and gap sync — the defaults are already safe for most people.
+- **Pick your poster/metadata provider & fallback (Section 6):** choose TMDB, Cinemeta/IMDb, optional Kitsu (or AniList/MAL), or optional TVDB with your own API key — automatically falls back if a key isn't set or nothing matches.
+- **Optional self-hosted Cloudflare Worker proxy (Section 6):** connect your own Cloudflare Worker ([deployment/cloudflare/README.md](deployment/cloudflare/README.md)) for faster routing, a custom domain, and signed expiring stream links without sharing your Telegram login or caching video bytes.
 
 > [!TIP]
 > **Uploaded a new video?** It shows up automatically right away. If you ever want to refresh older cached results, click **Clear search cache** (your watch history stays safe). If your server was offline during an upload, click **Resync channels**.
@@ -427,6 +435,15 @@ Settings saved in `/configure` override environment variables. Items marked `(en
 | `PREFERRED_SUB_LANG` | No | `""` | Optional preferred subtitle language code (2–3 lowercase letters, e.g. `en`, `hi`, `jpn`). |
 | `MONTHLY_BANDWIDTH_WARN_GB` | No | `0` (`0–100000`) | Monthly outbound bandwidth warning threshold in GB (`0` = disabled). |
 | `MONTHLY_BANDWIDTH_CAP_GB` | No | `0` (`0–100000`) | Optional monthly outbound bandwidth cap in GB (`0` = unlimited). |
+| `META_PROVIDER` | No | `auto` (`auto`/`tmdb`/`cinemeta`/`tvdb`/`kitsu`/`anilist`/`mal`) | Primary metadata provider (`auto` prefers TMDB when keyed, else Cinemeta). |
+| `META_FALLBACK_PROVIDER` | No | `cinemeta` (`cinemeta`/`tmdb`/`tvdb`/`kitsu`/`anilist`/`mal`/`none`) | Fallback metadata provider when the primary provider is unconfigured or misses. |
+| `ENABLE_TVDB` | No | `false` | Enables optional TheTVDB v4 metadata lookup (off by default; requires `TVDB_API_KEY`). |
+| `TVDB_API_KEY` | No | — | Optional TheTVDB v4 API key (secret; never echoed in `/configure`). |
+| `TVDB_PIN` | No | — | Optional TheTVDB subscriber PIN (secret; never echoed in `/configure`). |
+| `CF_STREAM_MODE` | No | `off` (`off`/`cloudflare`/`both`) | Stream link mode for optional self-hosted Cloudflare Worker proxy. |
+| `CF_STREAM_URL` | No | — | HTTPS URL of your own deployed `deployment/cloudflare/worker.js` Worker. |
+| `CF_STREAM_SECRET` | No | — | HMAC signing secret shared with your Worker (secret, min 16 chars when enabled; never echoed). |
+| `CF_STREAM_TTL_HOURS` | No | `24` (`1–168`) | Expiry lifetime in hours for HMAC-signed Cloudflare proxy stream links. |
 | `DATA_DIR` | No | `./data` | `(env only)` Persistent directory for SQLite DB and `config.json`. |
 | `PORT` | No | `7860` (`1–65535`) | `(env only)` HTTP listen port. |
 | `AUTO_UPDATE` | No | `false` | `(env only)` Pull latest repo code on Docker restart (fails open). |
@@ -436,7 +453,8 @@ Settings saved in `/configure` override environment variables. Items marked `(en
 
 ### Key HTTP endpoints
 
-- **Stremio:** `GET /manifest.json` (and `/<API_KEY>/manifest.json`), `GET /catalog/{type}/{id}[/{extra}].json`, `GET /meta/{type}/{id}.json`, `GET /stream/{type}/{id}.json`, `GET /subtitles/{type}/{id}.json` — all return `Cache-Control: no-store` and `cacheMaxAge: 0`. Append `?profile=<name>` on catalog/meta/stream/preview routes for separate watch-progress profiles (default `""` keeps legacy keys).
+- **Stremio / Nuvio:** `GET /manifest.json` (and `/<API_KEY>/manifest.json`), `GET /p/{profile}/manifest.json` (and `/{API_KEY}/p/{profile}/...` for catalog/meta/stream/subtitles), `GET /catalog/{type}/{id}[/{extra}].json`, `GET /meta/{type}/{id}.json`, `GET /stream/{type}/{id}.json`, `GET /subtitles/{type}/{id}.json` — all return `Cache-Control: no-store` and `cacheMaxAge: 0`. Append `?profile=<name>` or use the `/p/{profile}/` path prefix for separate watch-progress profiles (default `""` keeps legacy keys).
+- **M3U playlist export:** `GET /playlist.m3u` and `GET /{API_KEY}/playlist.m3u` — generates an M3U playlist for external players (VLC, MPV, Kodi).
 - **Browser preview:** `GET /preview/{chat}/{msg_id}` (and split/HLS variants under `/preview/...`) — browser preview player with keyboard shortcuts (`Space`, `Left`/`Right`, `F`, `M`, `N`), `0.5x–2x` speed, `localStorage` resume, **Up Next**, subtitles, track details, and plain-English `503` notices.
 - **Health & metrics:**
   - `GET /health` — unauthenticated liveness/degraded JSON (`ffmpeg_available`, `effective_rpc_gap`, `backoff_warning`, `backoff_message`, `telegram_alert`, `bandwidth`, plus `Retry-After` during cooldowns; no secrets, paths, channel IDs, or filenames).
@@ -450,12 +468,12 @@ Settings saved in `/configure` override environment variables. Items marked `(en
   - `GET /stream/hls/{chat}/{ids}/subs/{sub_idx}.m3u8` & `.vtt` — offset-aligned WebVTT subtitle extraction across parts.
   - `GET /stream/hls/{chat}/{ids}/chapters.json` — chapter markers from MP4 `moov/udta/chpl`, MKV EBML `Chapters` (`0x1043A770`), or `ffprobe -show_chapters`.
 - **Wizard API (`wizard.py`, auth-protected + CSRF-protected mutations):**
-  - `GET /configure/health` (includes `bandwidth` monthly usage and plain-English `alert`), `POST /configure/clear-search-cache`, `POST /configure/clear-cache`, `POST /configure/resync` (429 + `Retry-After` during cooldown), `POST /configure/test`, `GET/POST /configure/overrides` (accepts optional `poster_url` (`https://`, max 500), `description` (max 1000), `episode_map` (JSON, max 4096), and `anime_id` (`kitsu:`/`anilist:`/`mal:`)), `DELETE /configure/overrides/{match_key}`, `POST /configure/match-test` (local match debugger, 64 KB max, 0 Telegram/provider RPCs), `GET /configure/unmatched` (unmatched / no-poster local index list, 0 Telegram RPCs), `GET /configure/export` (strict non-secret `EXPORTABLE_KEYS` allowlist), `POST /configure/import` (64 KB max, drops unknown/secret keys), `GET /configure/duplicates` (local index duplicate scan, 0 Telegram RPCs), `GET /configure/backup` (secret-free overrides/watch-history JSON), `POST /configure/restore` (2 MB max, validated restore).
+  - `GET /configure/health` (includes `bandwidth` monthly usage, plain-English `alert`, and `config_warnings`), `POST /configure/clear-search-cache`, `POST /configure/clear-cache`, `POST /configure/resync` (429 + `Retry-After` during cooldown), `POST /configure/test`, `GET/POST /configure/overrides` (accepts optional `poster_url` (`https://`, max 500), `description` (max 1000), `episode_map` (JSON, max 4096), and `anime_id` (`kitsu:`/`anilist:`/`mal:`)), `DELETE /configure/overrides/{match_key}`, `GET /configure/upload-session`, `POST /configure/upload-session/start`, `POST /configure/upload-session/stop`, `POST /configure/upload-session/undo`, `GET/POST /configure/upload-tags`, `DELETE /configure/upload-tags/{channel_index}/{msg_id}` (channels masked as `Channel N`; never exposes raw private chat IDs), `POST /configure/match-test` (local match debugger, 64 KB max, 0 Telegram/provider RPCs), `GET /configure/unmatched` (unmatched / no-poster local index list, 0 Telegram RPCs), `GET /configure/export` (strict non-secret `EXPORTABLE_KEYS` allowlist), `POST /configure/import` (64 KB max, drops unknown/secret keys), `GET /configure/duplicates` (local index duplicate scan, 0 Telegram RPCs), `GET /configure/backup` (secret-free overrides, `upload_tags`, and watch-history JSON), `POST /configure/restore` (2 MB max, validated restore including `upload_tags`).
 
 ### Internals & safety architecture
 
 - **HLS stitching (`hls_plan` v4):** rolling `_PartSession` using `ffmpeg -f hls -hls_time 10 -hls_flags temp_file -muxdelay 0 -muxpreload 0`; MP4 `ctts`/`elst` and MKV `Cues`/tail-duration probing; `EXT-X-DISCONTINUITY` between parts; unified cross-part audio (stream-copied only when codec, sample rate, and channel count match identically across parts, else transcoded uniformly to AAC 48 kHz stereo with `aresample=async=1`); bounded runahead/disk/session caps, subprocess kill/reap, and disconnect checks.
-- **Database & indexing (`cache.py`, `PRAGMA user_version = 4`):** SQLite WAL mode with `busy_timeout=5000`, `quick_check` corruption recovery, `channel_messages_fts` (`unicode61 remove_diacritics 2`) with `norm_text` accent/apostrophe folding and Damerau-Levenshtein typo fallback (auto-falls back to `LIKE` if FTS5 is unavailable), `media_overrides` (posters, descriptions, episode maps, anime IDs), `watch_sessions.profile`, monthly outbound bandwidth tracking, `channel_cursors`, and revision-keyed cache entries (`(size, file_unique_id)`) so in-place Telegram media replacements invalidate stale `hls_plan`, `split_probe`, `_block_cache`, and `zip`/`zip_neg` caches.
+- **Database & indexing (`cache.py`, `PRAGMA user_version = 5`):** SQLite WAL mode with `busy_timeout=5000`, `quick_check` corruption recovery, `channel_messages_fts` (`unicode61 remove_diacritics 2`) with `norm_text` accent/apostrophe folding and Damerau-Levenshtein typo fallback (auto-falls back to `LIKE` if FTS5 is unavailable), `media_overrides` (posters, descriptions, episode maps, anime IDs), `upload_tags` and timed upload-tagging session state (stored locally without editing Telegram messages; included in backup/restore), `watch_sessions.profile`, monthly outbound bandwidth tracking, `channel_cursors`, and revision-keyed cache entries (`(size, file_unique_id)`) so in-place Telegram media replacements invalidate stale `hls_plan`, `split_probe`, `_block_cache`, and `zip`/`zip_neg` caches.
 - **Telegram & provider anti-ban (`tg_client.py`, `metadata.py`, `ratelimit.py`):** always-on global `FloodWait`/`SlowmodeWait` circuit breakers, fatal auth/ban stop, adaptive DC backoff (relaxes `effective_rpc_gap` up to `min(base*4, 10s)` when `flood_streak >= 2`, decaying after clean RPCs), `sleep_threshold=0` chunk-paced `_patched_get_file`, capped `CdnFileReuploadNeeded` retries, singleflight coalescing, passive `filters.channel | filters.group` message/edit handlers with `_index_version` race guard, `media_group_id` debouncing, one-shot gap catch-up sync, and rate-limited shared `httpx.AsyncClient` for TMDB/Cinemeta (plus opt-in Kitsu/AniList/MAL) with `Retry-After` backoff and 6h negative caching.
 - **Wizard security (`config_store.py`, `wizard.py`):** versioned `pbkdf2$120000$<salt>$<digest>` password hashing, atomic `0600` writes with `fsync`, owner-only first-run claiming via `CONFIG_PASSWORD` or a one-time setup token at `data/.setup_token` (`0600`, deleted after claim; overridable with `SETUP_TOKEN`), fail-closed claiming on corrupt `config.json`, `HttpOnly` `/configure`-scoped cookies, SHA-256 hashed 12h SQLite sessions rotated on password change, CSRF/Origin + JSON content-type checks, and iframe-safe `sessionStorage` + `x-wizard-token` auth (no tokens in URLs).
 - **Platform notes:**
@@ -491,6 +509,7 @@ Built on top of great open source software:
 - **[FFmpeg](https://ffmpeg.org/)** — smooth split-video stitching and audio sync.
 - **[Cinemeta](https://github.com/Stremio/stremio-cinemeta)** — Stremio's built-in metadata fallback.
 - **[TMDB](https://www.themoviedb.org/)** — posters, titles, and genres. This product uses the TMDB API but is not endorsed or certified by TMDB.
+- **[TheTVDB](https://thetvdb.com/)** — optional metadata provider (when enabled with your own API key).
 
 ## License, Attribution and Stars
 

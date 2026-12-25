@@ -33,6 +33,8 @@ import streaming
 import utils as _utils
 import wizard
 from catalog import (
+    _coerce_int_opt,
+    apply_cf_stream_mode,
     build_continue_metas,
     build_preview_url,
     build_show_groups,
@@ -47,9 +49,14 @@ from catalog import (
     genre_matches,
     get_cached_hls_plan,
     get_media_override,
+    get_upload_tag,
+    get_upload_tags_map,
     group_tg_messages,
     is_smart_filter,
     list_media_overrides_for_imdb,
+    list_upload_tags_for_id,
+    lookup_tag_in_map,
+    merge_tag_and_override,
     msg_date_epoch,
     normalize_profile_safe,
     parse_catalog_extra,
@@ -112,11 +119,63 @@ _MSG_IDS_PARAM_RE = re.compile(r"^\d+(?:,\d+)*$")
 _CHAT_ID_PARAM_RE = re.compile(r"^-?\d{1,20}$|^@[A-Za-z0-9_]{3,64}$|^[A-Za-z0-9_]{3,64}$")
 _SUB_EXTRA_SPLIT_RE = re.compile(r"/((?:filename|videoHash|videoSize)=.*)$")
 _SEASON_TAG_RE = re.compile(r"(?<![a-z0-9])(?:s|season[.\-_ ]*)(\d{1,2})(?![a-z0-9])", re.IGNORECASE)
+_PROFILE_PATH_RE = re.compile(
+    r"^(?P<prefix>/[^/]+)?"
+    r"/p/(?P<profile>[^/]+)"
+    r"(?P<rest>/(?:manifest\.json|playlist\.m3u|(?:catalog|meta|subtitles|preview)/.+|"
+    r"stream/(?!file(?:/|$)|hls(?:/|$)|split(?:/|$)|zip(?:/|$)|subtitle(?:/|$))[^/]+/.+))$"
+)
+_RESERVED_PATH_PREFIXES = frozenset({
+    "/p", "/configure", "/health", "/status", "/stream", "/catalog", "/meta", "/subtitles", "/preview",
+})
+_M3U_STRIP_RE = re.compile(r'[\r\n\x00"]+')
 
 _background_tasks = set()
 _finalizer_task = None
 _template_cache = {}
 _alias_chat_cache = {}
+
+
+class _ProfilePathMiddleware:
+    """Pure ASGI middleware rewriting safe /p/{profile}/... prefixes before routing."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path") or ""
+            m = _PROFILE_PATH_RE.match(path) if "\x00" not in path else None
+            if m:
+                prefix = m.group("prefix") or ""
+                raw_profile = m.group("profile") or ""
+                rest = m.group("rest") or ""
+                normalized = normalize_profile_safe(raw_profile)
+                if (
+                    raw_profile
+                    and raw_profile == normalized
+                    and prefix not in _RESERVED_PATH_PREFIXES
+                    and prefix not in ("/.", "/..")
+                    and "/../" not in rest
+                    and not rest.endswith("/..")
+                ):
+                    scope = dict(scope)
+                    scope["path"] = f"{prefix}{rest}"
+                    raw_path = scope.get("raw_path")
+                    if raw_path:
+                        try:
+                            raw_text = raw_path.decode("latin-1")
+                            rm = _PROFILE_PATH_RE.match(raw_text)
+                            if rm and rm.group("profile") == raw_profile:
+                                r_prefix = rm.group("prefix") or ""
+                                r_rest = rm.group("rest") or ""
+                                scope["raw_path"] = f"{r_prefix}{r_rest}".encode("latin-1")
+                        except Exception:
+                            pass
+                    state = dict(scope.get("state") or {})
+                    state["profile"] = normalized
+                    scope["state"] = state
+        await self.app(scope, receive, send)
 
 
 def _addon_url() -> str:
@@ -157,6 +216,98 @@ def _keys_equal(provided: str, expected: str) -> bool:
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
+_CF_PROXY_STREAM_PREFIXES = (
+    "/stream/file/",
+    "/stream/split/",
+    "/stream/zip/",
+    "/stream/subtitle/",
+    "/stream/hls/",
+)
+
+
+def _is_cf_proxy_stream_path(path: str) -> bool:
+    if not isinstance(path, str) or ".." in path or "\\" in path or "\x00" in path:
+        return False
+    return path.startswith(_CF_PROXY_STREAM_PREFIXES)
+
+
+def _has_valid_cf_proxy_secret(request: Request) -> bool:
+    """Validate X-CF-Proxy-Secret header against Config.CF_STREAM_SECRET (min 16 chars)."""
+    if request is None:
+        return False
+    expected = str(getattr(Config, "CF_STREAM_SECRET", "") or "").strip()
+    if len(expected) < 16:
+        return False
+    provided = request.headers.get("x-cf-proxy-secret", "")
+    if not provided:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _meta_primary_provider_safe() -> str:
+    return str(getattr(Config, "META_PROVIDER", "auto") or "auto").strip().lower()
+
+
+def _meta_fallback_provider_safe() -> str:
+    return str(getattr(Config, "META_FALLBACK_PROVIDER", "cinemeta") or "cinemeta").strip().lower()
+
+
+def _tvdb_enabled_safe() -> bool:
+    fn = getattr(meta_enricher, "tvdb_enabled", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return bool(getattr(Config, "ENABLE_TVDB", False)) and bool(str(getattr(Config, "TVDB_API_KEY", "") or "").strip())
+
+
+def _is_tvdb_id(raw_id: str) -> bool:
+    return bool(raw_id) and raw_id.lower().startswith("tvdb:")
+
+
+def _parse_tvdb_request(raw_id: str, media_type: str) -> tuple:
+    """Parse tvdb:ID[:EP|:S:EP] via metadata.parse_tvdb_id."""
+    if media_type not in ("movie", "series") or not _is_tvdb_id(raw_id):
+        return "", None, None
+    fn = getattr(meta_enricher, "parse_tvdb_id", None)
+    if not callable(fn):
+        return "", None, None
+    try:
+        parsed = fn(raw_id)
+    except Exception:
+        return "", None, None
+    if not parsed or len(parsed) < 3:
+        return "", None, None
+    return str(parsed[0] or "").strip(), parsed[1], parsed[2]
+
+
+async def _call_get_tvdb_meta(tvdb_id: str, media_type: str = "series") -> dict:
+    fn = getattr(meta_enricher, "get_tvdb_meta", None)
+    if not callable(fn) or not tvdb_id:
+        return {}
+    try:
+        res = fn(tvdb_id, media_type)
+        if asyncio.iscoroutine(res):
+            res = await res
+    except Exception:
+        return {}
+    return res if isinstance(res, dict) else {}
+
+
+async def _call_search_tvdb_title(query: str, media_type: str = "series", year=None) -> dict:
+    fn = getattr(meta_enricher, "search_tvdb_title", None)
+    if not callable(fn) or not query:
+        return {}
+    try:
+        res = fn(query, media_type, year=year)
+        if asyncio.iscoroutine(res):
+            res = await res
+    except Exception:
+        return {}
+    return res if isinstance(res, dict) else {}
+
+
 def _is_tg_cooldown_error(exc: Exception) -> bool:
     return type(exc).__name__ == "TelegramCooldownError"
 
@@ -177,6 +328,9 @@ def _is_tg_circuit_error(exc: Exception) -> bool:
 def _request_profile(request: Request) -> str:
     if request is None:
         return ""
+    state_profile = normalize_profile_safe(getattr(getattr(request, "state", None), "profile", ""))
+    if state_profile:
+        return state_profile
     return normalize_profile_safe(request.query_params.get("profile", ""))
 
 
@@ -1208,6 +1362,8 @@ async def addon_middleware(request: Request, call_next):
         and not request.headers.get("x-real-ip")
     )
     path = request.url.path
+    if _is_cf_proxy_stream_path(path) and _has_valid_cf_proxy_secret(request):
+        request.state.cf_proxy_authed = True
     if Config.RATE_LIMIT_ENABLED and not is_internal:
         bucket = None
         if (
@@ -1218,11 +1374,18 @@ async def addon_middleware(request: Request, call_next):
             or "/stream/hls/" in path
         ):
             bucket = "stream"
-        elif path.endswith(".json") and (
-            "/catalog/" in path
-            or "/meta/" in path
-            or "/subtitles/" in path
-            or "/stream/" in path
+        elif (
+            path == "/playlist.m3u"
+            or path.endswith("/playlist.m3u")
+            or (
+                path.endswith(".json")
+                and (
+                    "/catalog/" in path
+                    or "/meta/" in path
+                    or "/subtitles/" in path
+                    or "/stream/" in path
+                )
+            )
         ):
             bucket = "api"
         if bucket:
@@ -1259,6 +1422,10 @@ async def addon_middleware(request: Request, call_next):
     return response
 
 
+# Added last so Starlette LIFO middleware ordering runs path rewriting first (outermost).
+app.add_middleware(_ProfilePathMiddleware)
+
+
 def verify_api_key(request: Request):
     if Config.API_KEY:
         api_key = request.query_params.get("api_key", "") or request.path_params.get("api_key", "")
@@ -1266,8 +1433,9 @@ def verify_api_key(request: Request):
             raise HTTPException(status_code=403, detail="Unauthorized: Invalid API Key")
 
 
-def get_manifest():
+def get_manifest(profile: str = ""):
     base_url = _addon_url()
+    clean_profile = normalize_profile_safe(profile)
     catalogs = [
         {
             "id": "tg-movies",
@@ -1321,11 +1489,24 @@ def get_manifest():
         anime_prefixes = ["kitsu:", "anilist:", "mal:"]
         stream_prefixes.extend(anime_prefixes)
         sub_prefixes.extend(anime_prefixes)
+    if _tvdb_enabled_safe():
+        stream_prefixes.append("tvdb:")
+        sub_prefixes.append("tvdb:")
 
+    manifest_id = (
+        f"community.telegram.stremio.addon.p.{clean_profile}"
+        if clean_profile
+        else "community.telegram.stremio.addon"
+    )
+    manifest_name = (
+        f"Telegram Addon by SunilRoy-dev ({clean_profile})"
+        if clean_profile
+        else "Telegram Addon by SunilRoy-dev"
+    )
     manifest = {
-        "id": "community.telegram.stremio.addon",
+        "id": manifest_id,
         "version": ADDON_VERSION,
-        "name": "Telegram Addon by SunilRoy-dev",
+        "name": manifest_name,
         "description": (
             "Personal Telegram streaming proxy with catalogs, TMDB posters, genre rows, "
             "Continue Watching and split-file stitching. For educational & personal testing only."
@@ -1487,7 +1668,156 @@ async def manifest_endpoint(request: Request, api_key: str = ""):
     actual_key = api_key or request.query_params.get("api_key", "")
     if Config.API_KEY and not _keys_equal(actual_key, Config.API_KEY):
         return JSONResponse({"detail": "Unauthorized: Invalid API Key"}, status_code=403)
-    return get_manifest()
+    return get_manifest(profile=_request_profile(request))
+
+
+def _sanitize_m3u_field(val: str, max_len: int = 200) -> str:
+    if not val:
+        return ""
+    cleaned = _M3U_STRIP_RE.sub(" ", str(val))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_len]
+
+
+def _pick_first_tag(tags_map: dict, msgs: list) -> dict:
+    for m in msgs:
+        chat = getattr(m, "chat", None)
+        mid = getattr(m, "id", None)
+        if chat is None or mid is None:
+            continue
+        t = lookup_tag_in_map(tags_map, chat.id, mid)
+        if t:
+            return t
+    return {}
+
+
+@app.get("/playlist.m3u", dependencies=[Depends(verify_api_key)])
+@app.get("/{api_key}/playlist.m3u", dependencies=[Depends(verify_api_key)])
+async def playlist_m3u(request: Request, api_key: str = ""):
+    """Read-only M3U playlist export built purely from local SQLite metadata (0 Telegram RPCs)."""
+    actual_key = api_key or request.query_params.get("api_key", "")
+    profile = _request_profile(request)
+    base_url = _addon_url() or str(request.base_url).rstrip("/")
+    base_url = re.sub(r"[\r\n\x00]+", "", base_url)
+
+    _flush_albums_safe()
+    recent_fn = getattr(cache, "channel_recent_messages", None) or getattr(cache, "channel_get_recent", None)
+    raw_rows = []
+    if callable(recent_fn):
+        try:
+            raw_rows = recent_fn(limit=500, offset=0) or []
+        except TypeError:
+            try:
+                raw_rows = recent_fn(500) or []
+            except Exception:
+                raw_rows = []
+        except Exception:
+            raw_rows = []
+
+    video_msgs = []
+    for row in raw_rows:
+        msg = coerce_to_message(row)
+        if msg is None or getattr(msg, "chat", None) is None or getattr(msg, "id", None) is None:
+            continue
+        fn = get_message_filename(msg)
+        if is_video_media(msg, fn):
+            video_msgs.append(msg)
+
+    grouped = group_tg_messages(video_msgs)
+    tags_map = get_upload_tags_map()
+    hls_ready = bool(hls.is_available())
+
+    entries = []
+    for item in grouped:
+        if isinstance(item, tuple):
+            base_name, parts = item
+            if not parts:
+                continue
+            first_msg = parts[0]
+            if not is_video_media(first_msg, base_name):
+                continue
+            raw_name = base_name
+            cap = getattr(first_msg, "caption", None) or ""
+            tag = _pick_first_tag(tags_map, parts)
+            sort_date = max(msg_date_epoch(p) for p in parts)
+            sort_id = max(int(getattr(p, "id", 0) or 0) for p in parts)
+            ids = ",".join(str(p.id) for p in parts)
+            safe_chat = urllib.parse.quote(str(first_msg.chat.id), safe="")
+            safe_ids = urllib.parse.quote(ids, safe=",")
+            is_split = True
+        else:
+            msg = item
+            raw_name = get_message_filename(msg) or f"video_{msg.id}.mp4"
+            if not is_video_media(msg, get_message_filename(msg)):
+                continue
+            cap = getattr(msg, "caption", None) or ""
+            tag = lookup_tag_in_map(tags_map, msg.chat.id, msg.id) or {}
+            sort_date = msg_date_epoch(msg)
+            sort_id = int(getattr(msg, "id", 0) or 0)
+            safe_chat = urllib.parse.quote(str(msg.chat.id), safe="")
+            safe_ids = str(msg.id)
+            is_split = False
+
+        ov = get_media_override(f"{raw_name} {cap}") or get_media_override(raw_name)
+        eff = merge_tag_and_override(tag, ov)
+        eff_type = str(eff.get("media_type") or "").strip().lower()
+        tag_s = _coerce_int_opt(tag.get("season"))
+        tag_e = _coerce_int_opt(tag.get("episode"))
+        parsed_s, parsed_e = parse_season_episode(raw_name)
+        if eff_type == "movie":
+            media_type = "movie"
+        elif eff_type == "series" or (tag_s is not None and tag_e is not None) or parsed_s is not None:
+            media_type = "series"
+        else:
+            media_type = "movie"
+
+        group_title = "Series" if media_type == "series" else "Movies"
+        eff_title = (eff.get("title") or "").strip()
+        if eff_title:
+            disp_title = eff_title
+        else:
+            guess_title, _ = _local_display_title(raw_name)
+            disp_title = guess_title or raw_name
+        if media_type == "series":
+            s_num = tag_s if tag_s is not None else parsed_s
+            e_num = tag_e if tag_e is not None else parsed_e
+            if s_num is not None and e_num is not None:
+                ep_code = f"S{s_num:02d}E{e_num:02d}"
+                if ep_code.lower() not in disp_title.lower():
+                    disp_title = f"{disp_title} {ep_code}"
+        eff_year = _coerce_int_opt(eff.get("year"))
+        if eff_year is not None and str(eff_year) not in disp_title:
+            disp_title = f"{disp_title} ({eff_year})"
+
+        qs = stream_qs(actual_key, media_type, profile=profile)
+        if is_split:
+            if hls_ready:
+                stream_url = f"{base_url}/stream/hls/{safe_chat}/{safe_ids}/playlist.m3u8{qs}"
+            else:
+                stream_url = f"{base_url}/stream/split/{safe_chat}/{safe_ids}/{urllib.parse.quote(raw_name, safe='')}{qs}"
+        else:
+            stream_url = f"{base_url}/stream/file/{safe_chat}/{safe_ids}/{urllib.parse.quote(raw_name, safe='')}{qs}"
+
+        safe_title = _sanitize_m3u_field(disp_title) or f"Video {safe_ids}"
+        safe_group = _sanitize_m3u_field(group_title, max_len=64) or "Movies"
+        safe_url = re.sub(r"[\r\n\x00]+", "", stream_url)
+        entries.append((sort_date, sort_id, safe_title, safe_group, safe_url))
+
+    entries.sort(key=lambda e: (e[0], e[1]), reverse=True)
+    lines = ["#EXTM3U"]
+    for _, _, safe_title, safe_group, safe_url in entries[:500]:
+        lines.append(f'#EXTINF:-1 tvg-name="{safe_title}" group-title="{safe_group}",{safe_title}')
+        lines.append(safe_url)
+
+    return Response(
+        content="\n".join(lines) + "\n",
+        media_type="audio/x-mpegurl; charset=utf-8",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": 'inline; filename="playlist.m3u"',
+        },
+    )
 
 
 @app.get("/stremio_telegram_logo.png")
@@ -1682,6 +2012,7 @@ async def _render_series_catalog(
         if not ov and s["episodes_list"]:
             ov = get_media_override(s["episodes_list"][0]["filename"])
         s["_override"] = ov
+        s["_eff"] = merge_tag_and_override(s.get("_tag"), ov)
 
     if search_tokens:
         shows = [
@@ -1689,7 +2020,9 @@ async def _render_series_catalog(
             if _matches_search_tokens(
                 search_tokens,
                 s["name"],
+                (s["_eff"] or {}).get("title", ""),
                 (s["_override"] or {}).get("title", ""),
+                (s.get("_tag") or {}).get("description", ""),
                 " ".join(e["filename"] for e in s["episodes_list"]),
             )
         ]
@@ -1708,8 +2041,8 @@ async def _render_series_catalog(
     titles = []
     lookup_key_by_meta = {}
     for s in lookup_shows:
-        ov = s.get("_override") or {}
-        ltitle = (ov.get("title") or "").strip() or s["name"]
+        eff = s.get("_eff") or {}
+        ltitle = (eff.get("title") or "").strip() or s["name"]
         lookup_key_by_meta[s["meta_id"]] = ltitle.lower()
         titles.append(ltitle)
 
@@ -1722,7 +2055,9 @@ async def _render_series_catalog(
     metas = []
     mapped_shows = []
     for show in shows_to_render:
+        tag = show.get("_tag") or {}
         ov = show.get("_override") or {}
+        eff = show.get("_eff") or {}
         lkey = lookup_key_by_meta.get(show["meta_id"], show["name"].lower())
         info = enriched.get(lkey) or {}
         genres = info.get("genres") or []
@@ -1732,8 +2067,8 @@ async def _render_series_catalog(
         mapped_shows.append(show)
         seasons = sorted({e["season"] for e in show["episodes_list"]})
         total_eps = len(show["episodes_list"])
-        display_name = (ov.get("title") or "").strip() or info.get("name") or show["name"]
-        display_year = ov.get("year") or info.get("year")
+        display_name = (eff.get("title") or "").strip() or info.get("name") or show["name"]
+        display_year = eff.get("year") or info.get("year")
 
         desc = f"📺 Series · {total_eps} episode(s) · Season: {', '.join(map(str, seasons))}"
         if display_year:
@@ -1751,17 +2086,17 @@ async def _render_series_catalog(
             desc += f"\n🏷 {' · '.join(badge_bits)}"
         if genres:
             desc += f"\n\n🎭 {', '.join(genres[:6])}"
-        ov_desc = str(ov.get("description") or "").strip()
-        disp_desc = ov_desc or (info.get("description") or "")
+        eff_desc = str(eff.get("description") or "").strip()
+        disp_desc = eff_desc or (info.get("description") or "")
         if disp_desc:
             desc += f"\n\n{disp_desc[:400]}"
 
-        ov_poster = safe_https_url(ov.get("poster_url"))
+        eff_poster = safe_https_url(tag.get("poster_url")) or safe_https_url(ov.get("poster_url"))
         meta = {
             "id": show["meta_id"],
             "type": "series",
             "name": display_name,
-            "poster": ov_poster or info.get("poster") or logo_url,
+            "poster": eff_poster or info.get("poster") or logo_url,
             "description": desc,
         }
         if info.get("background"):
@@ -1785,6 +2120,7 @@ async def _collect_catalog_pending(
 ) -> tuple:
     """Build catalog entries (strictly videos or video-bearing ZIPs). Returns (pending_list, shows_to_map)."""
     grouped_items = group_tg_messages(messages)
+    tags_map = get_upload_tags_map()
     pending = []
     seen_tg_ids = set()
     hls_ready = hls.is_available()
@@ -1792,7 +2128,7 @@ async def _collect_catalog_pending(
     ep_to_show = {}
     shows_to_map = []
     if include_series_items:
-        shows = build_show_groups(messages)
+        shows = build_show_groups(messages, tags_map=tags_map)
         for show in shows:
             shows_to_map.append(show)
             for ep in show["episodes_list"]:
@@ -1814,6 +2150,7 @@ async def _collect_catalog_pending(
         sort_id: int = 0,
         hls_summary: str = "",
         override=None,
+        tag=None,
     ):
         if tg_id not in seen_tg_ids:
             seen_tg_ids.add(tg_id)
@@ -1831,6 +2168,7 @@ async def _collect_catalog_pending(
                 "sort_id": int(sort_id or 0),
                 "hls_summary": hls_summary,
                 "override": override,
+                "tag": tag,
             })
 
     for item in grouped_items:
@@ -1846,7 +2184,16 @@ async def _collect_catalog_pending(
             first_media = getattr(first_msg, "video", None) or getattr(first_msg, "document", None) or getattr(first_msg, "audio", None)
             first_mime = (getattr(first_media, "mime_type", None) or "") if first_media else ""
 
-            is_ep = parse_season_episode(base_name)[0] is not None
+            tag = _pick_first_tag(tags_map, parts)
+            tag_type = str(tag.get("media_type") or "").strip().lower()
+            tag_s = _coerce_int_opt(tag.get("season"))
+            tag_e = _coerce_int_opt(tag.get("episode"))
+            if tag_type == "movie":
+                is_ep = False
+            elif tag_type == "series" or (tag_s is not None and tag_e is not None):
+                is_ep = True
+            else:
+                is_ep = parse_season_episode(base_name)[0] is not None
             if not include_series_items and is_ep:
                 continue
 
@@ -1863,7 +2210,14 @@ async def _collect_catalog_pending(
                     continue
                 for entry in video_entries:
                     ov = get_media_override(entry.filename) or get_media_override(f"{base_name} {first_cap}")
-                    if not _matches_search_tokens(search_tokens, entry.filename, base_name, first_cap, (ov or {}).get("title", "")):
+                    if not _matches_search_tokens(
+                        search_tokens,
+                        entry.filename,
+                        base_name,
+                        first_cap,
+                        tag.get("title", ""),
+                        (ov or {}).get("title", ""),
+                    ):
                         continue
                     tg_id = f"tgfile_splitzip_{chat_id}_{msg_ids}//{entry.filename}"
                     _add_pending(
@@ -1879,13 +2233,21 @@ async def _collect_catalog_pending(
                         date_val=newest_dt,
                         sort_id=max_mid,
                         override=ov,
+                        tag=tag or None,
                     )
                 continue
 
             if not is_video_media(first_msg, base_name):
                 continue
             ov = get_media_override(f"{base_name} {first_cap}") or get_media_override(base_name)
-            if not _matches_search_tokens(search_tokens, base_name, first_cap, (ov or {}).get("title", "")):
+            if not _matches_search_tokens(
+                search_tokens,
+                base_name,
+                first_cap,
+                tag.get("title", ""),
+                tag.get("description", ""),
+                (ov or {}).get("title", ""),
+            ):
                 continue
             show_info = ep_to_show.get((str(chat_id), int(first_msg.id))) if (include_series_items and is_ep) else None
             if show_info:
@@ -1912,6 +2274,7 @@ async def _collect_catalog_pending(
                 sort_id=max_mid,
                 hls_summary=hls_sum,
                 override=ov,
+                tag=tag or None,
             )
         else:
             msg = item
@@ -1925,7 +2288,16 @@ async def _collect_catalog_pending(
 
             if is_subtitle_file(file_name) or getattr(msg, "audio", None):
                 continue
-            is_ep = parse_season_episode(file_name)[0] is not None
+            tag = lookup_tag_in_map(tags_map, msg.chat.id, mid_int) or {}
+            tag_type = str(tag.get("media_type") or "").strip().lower()
+            tag_s = _coerce_int_opt(tag.get("season"))
+            tag_e = _coerce_int_opt(tag.get("episode"))
+            if tag_type == "movie":
+                is_ep = False
+            elif tag_type == "series" or (tag_s is not None and tag_e is not None):
+                is_ep = True
+            else:
+                is_ep = parse_season_episode(file_name)[0] is not None
             if not include_series_items and is_ep:
                 continue
 
@@ -1942,7 +2314,14 @@ async def _collect_catalog_pending(
                     continue
                 for entry in video_entries:
                     ov = get_media_override(entry.filename) or get_media_override(f"{file_name} {caption}")
-                    if not _matches_search_tokens(search_tokens, entry.filename, file_name, caption, (ov or {}).get("title", "")):
+                    if not _matches_search_tokens(
+                        search_tokens,
+                        entry.filename,
+                        file_name,
+                        caption,
+                        tag.get("title", ""),
+                        (ov or {}).get("title", ""),
+                    ):
                         continue
                     tg_id = f"tgfile_zip_{msg.chat.id}_{msg.id}//{entry.filename}"
                     _add_pending(
@@ -1958,24 +2337,33 @@ async def _collect_catalog_pending(
                         date_val=msg_dt,
                         sort_id=mid_int,
                         override=ov,
+                        tag=tag or None,
                     )
                 continue
 
             if not is_video_media(msg, file_name):
                 continue
             ov = get_media_override(f"{file_name} {caption}") or get_media_override(file_name)
-            if not _matches_search_tokens(search_tokens, file_name, caption, (ov or {}).get("title", "")):
+            if not _matches_search_tokens(
+                search_tokens,
+                file_name,
+                caption,
+                tag.get("title", ""),
+                tag.get("description", ""),
+                (ov or {}).get("title", ""),
+            ):
                 continue
             show_info = ep_to_show.get((str(msg.chat.id), mid_int)) if (include_series_items and is_ep) else None
+            eff_fn = file_name or (tag.get("title") or f"video_{mid_int}").strip()
             if show_info:
                 tg_id = show_info[0]
                 meta_type = "series"
                 disp_title = show_info[1]
-                desc = f"📺 Series · Latest: {file_name}\n📦 Size: {format_size(file_size)}"
+                desc = f"📺 Series · Latest: {eff_fn}\n📦 Size: {format_size(file_size)}"
             else:
                 tg_id = f"tgfile_{msg.chat.id}_{msg.id}"
                 meta_type = "series" if is_ep else "movie"
-                disp_title = file_name
+                disp_title = eff_fn
                 desc = f"💾 Telegram File\n📦 Size: {format_size(file_size)}"
                 if caption and caption != file_name:
                     desc += f"\n💬 {caption}"
@@ -1985,8 +2373,8 @@ async def _collect_catalog_pending(
                 disp_title,
                 desc,
                 meta_type=meta_type,
-                res=parse_video_resolution(f"{file_name} {caption}"),
-                container=get_container_badge(file_name, mime_type),
+                res=parse_video_resolution(f"{eff_fn} {caption}"),
+                container=get_container_badge(eff_fn, mime_type),
                 is_split=False,
                 part_count=1,
                 size=file_size,
@@ -1994,6 +2382,7 @@ async def _collect_catalog_pending(
                 sort_id=mid_int,
                 hls_summary=hls_sum,
                 override=ov,
+                tag=tag or None,
             )
 
     return pending, shows_to_map
@@ -2132,11 +2521,13 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
     movie_pairs = []
     series_pairs = []
     for entry in lookup_pool:
+        tag = entry.get("tag") or {}
         ov = entry.get("override") or {}
+        eff = merge_tag_and_override(tag, ov)
         clean_title, tg_year = _local_display_title(entry["name"])
         local_by_id[entry["tg_id"]] = (clean_title, tg_year)
-        lookup_title = (ov.get("title") or "").strip() or clean_title
-        lookup_year = ov.get("year") if ov.get("year") else tg_year
+        lookup_title = (eff.get("title") or "").strip() or clean_title
+        lookup_year = eff.get("year") if eff.get("year") else tg_year
         pair = (lookup_title.lower(), lookup_year)
         key_by_id[entry["tg_id"]] = pair
         if entry.get("meta_type") == "series":
@@ -2158,7 +2549,9 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
     for entry in entries_to_render:
         tg_id = entry["tg_id"]
         mtype = entry.get("meta_type") or "movie"
+        tag = entry.get("tag") or {}
         ov = entry.get("override") or {}
+        eff = merge_tag_and_override(tag, ov)
         pair = key_by_id.get(tg_id)
         pool_map = enriched_series if mtype == "series" else enriched_movie
         info = (pool_map.get(pair) if pair else None) or {}
@@ -2167,8 +2560,8 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
             continue
 
         clean_title, tg_year = local_by_id.get(tg_id) or _local_display_title(entry["name"])
-        display_name = (ov.get("title") or "").strip() or info.get("name") or clean_title
-        display_year = ov.get("year") or info.get("year") or tg_year
+        display_name = (eff.get("title") or "").strip() or info.get("name") or clean_title
+        display_year = eff.get("year") or info.get("year") or tg_year
 
         final_desc = entry["desc"]
         badge_line = _format_badges(
@@ -2185,18 +2578,18 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
             final_desc += f"\n📆 {display_year}"
         if genres:
             final_desc += f"\n🎭 {', '.join(genres[:6])}"
-        ov_desc = str(ov.get("description") or "").strip()
-        disp_desc = ov_desc or (info.get("description") or "")
+        eff_desc = str(eff.get("description") or "").strip()
+        disp_desc = eff_desc or (info.get("description") or "")
         if disp_desc:
             final_desc += f"\n\n{disp_desc[:300]}"
 
-        ov_poster = safe_https_url(ov.get("poster_url"))
+        eff_poster = safe_https_url(tag.get("poster_url")) or safe_https_url(ov.get("poster_url"))
         meta = {
             "id": tg_id,
             "type": mtype,
             "name": display_name,
             "description": final_desc,
-            "poster": ov_poster or info.get("poster") or logo_url,
+            "poster": eff_poster or info.get("poster") or logo_url,
         }
         if info.get("background"):
             meta["background"] = info["background"]
@@ -2236,11 +2629,13 @@ async def meta_handler(type: str, meta_id: str, request: Request = None, api_key
             if not show:
                 return {"meta": {}}
 
+            tag = show.get("_tag") or {}
             ov = get_media_override(show["name"])
             if not ov and show["episodes_list"]:
                 ov = get_media_override(show["episodes_list"][0]["filename"])
             ov = ov or {}
-            lookup_title = (ov.get("title") or "").strip() or show["name"]
+            eff = merge_tag_and_override(tag, ov)
+            lookup_title = (eff.get("title") or "").strip() or show["name"]
 
             try:
                 info = await meta_enricher.enrich(lookup_title, "series")
@@ -2266,8 +2661,8 @@ async def meta_handler(type: str, meta_id: str, request: Request = None, api_key
                 videos.append(v_item)
 
             seasons = sorted({e["season"] for e in show["episodes_list"]})
-            display_name = (ov.get("title") or "").strip() or info.get("name") or show["name"]
-            display_year = ov.get("year") or info.get("year")
+            display_name = (eff.get("title") or "").strip() or info.get("name") or show["name"]
+            display_year = eff.get("year") or info.get("year")
 
             desc = f"📺 Series · {len(videos)} episode(s) · Season: {', '.join(map(str, seasons))}"
             if display_year:
@@ -2283,18 +2678,18 @@ async def meta_handler(type: str, meta_id: str, request: Request = None, api_key
                 badge_bits.append("Split/HLS")
             if badge_bits:
                 desc += f"\n🏷 {' · '.join(badge_bits)}"
-            ov_desc = str(ov.get("description") or "").strip()
-            disp_desc = ov_desc or (info.get("description") or "")
+            eff_desc = str(eff.get("description") or "").strip()
+            disp_desc = eff_desc or (info.get("description") or "")
             if disp_desc:
                 desc += f"\n\n{disp_desc[:500]}"
 
-            ov_poster = safe_https_url(ov.get("poster_url"))
+            eff_poster = safe_https_url(tag.get("poster_url")) or safe_https_url(ov.get("poster_url"))
             meta = {
                 "id": meta_id,
                 "type": "series",
                 "name": display_name,
                 "description": desc,
-                "poster": ov_poster or info.get("poster") or logo_url,
+                "poster": eff_poster or info.get("poster") or logo_url,
                 "videos": videos,
             }
             bg = info.get("background") or banner_url
@@ -2315,6 +2710,16 @@ async def meta_handler(type: str, meta_id: str, request: Request = None, api_key
 
         if is_split:
             messages = _order_messages_if_split(messages)
+
+        tag = {}
+        for m in messages:
+            mc = getattr(m, "chat", None)
+            mid = getattr(m, "id", None)
+            if mc is not None and mid is not None:
+                found_tag = get_upload_tag(mc.id, mid)
+                if found_tag:
+                    tag = found_tag
+                    break
 
         first_msg = messages[0]
         first_fn = get_message_filename(first_msg)
@@ -2372,12 +2777,13 @@ async def meta_handler(type: str, meta_id: str, request: Request = None, api_key
         if badge_line:
             description = f"{description}\n🏷 {badge_line}"
 
+        eff = merge_tag_and_override(tag, ov)
         poster = logo_url
         background = banner_url
         title_guess, year_guess = meta_enricher.derive_title_year(file_name)
-        lookup_title = (ov.get("title") or "").strip() or (title_guess if title_guess and len(title_guess) >= 2 else "")
-        lookup_year = ov.get("year") if ov.get("year") else year_guess
-        release_info = str(ov["year"]) if ov.get("year") else ""
+        lookup_title = (eff.get("title") or "").strip() or (title_guess if title_guess and len(title_guess) >= 2 else "")
+        lookup_year = eff.get("year") if eff.get("year") else year_guess
+        release_info = str(eff["year"]) if eff.get("year") else ""
         info_desc = ""
 
         try:
@@ -2389,7 +2795,7 @@ async def meta_handler(type: str, meta_id: str, request: Request = None, api_key
                     if not release_info and info.get("year"):
                         release_info = str(info["year"])
                     bits = []
-                    disp_year = ov.get("year") or info.get("year")
+                    disp_year = eff.get("year") or info.get("year")
                     if disp_year:
                         bits.append(f"📆 {disp_year}")
                     if info.get("genres"):
@@ -2397,23 +2803,23 @@ async def meta_handler(type: str, meta_id: str, request: Request = None, api_key
                     if bits:
                         description = f"{description}\n" + "\n".join(bits)
                     info_desc = info.get("description") or ""
-                elif ov.get("year"):
-                    description = f"{description}\n📆 {ov['year']}"
+                elif eff.get("year"):
+                    description = f"{description}\n📆 {eff['year']}"
         except Exception as e:
             logger.debug(f"Meta enrichment failed for {meta_id}: {e}")
 
-        ov_desc = str(ov.get("description") or "").strip()
-        disp_desc = ov_desc or info_desc
+        eff_desc = str(eff.get("description") or "").strip()
+        disp_desc = eff_desc or info_desc
         if disp_desc:
             description = f"{description}\n\n{disp_desc[:400]}"
-        ov_poster = safe_https_url(ov.get("poster_url"))
-        if ov_poster:
-            poster = ov_poster
+        eff_poster = safe_https_url(tag.get("poster_url")) or safe_https_url(ov.get("poster_url"))
+        if eff_poster:
+            poster = eff_poster
 
         if not release_info and year_guess:
             release_info = str(year_guess)
 
-        display_name = (ov.get("title") or "").strip() or file_name
+        display_name = (eff.get("title") or "").strip() or file_name
         meta = {
             "id": meta_id,
             "type": type,
@@ -2429,9 +2835,15 @@ async def meta_handler(type: str, meta_id: str, request: Request = None, api_key
             meta["releaseInfo"] = release_info
 
         if type == "series" and not is_zip_entry:
-            season, episode = parse_season_episode(file_name)
+            parsed_s, parsed_e = parse_season_episode(file_name)
+            tag_s = _coerce_int_opt(tag.get("season"))
+            tag_e = _coerce_int_opt(tag.get("episode"))
+            season = tag_s if tag_s is not None else parsed_s
+            episode = tag_e if tag_e is not None else parsed_e
             if season is None:
-                season, episode = 1, 1
+                season = 1
+            if episode is None:
+                episode = 1
             vid_item = {"id": meta_id, "title": display_name, "season": season, "episode": episode}
             rel_iso = epoch_to_iso(msg_date_epoch(first_msg))
             if rel_iso:
@@ -2624,6 +3036,126 @@ def _find_local_override_messages(imdb_id: str, media_type: str) -> tuple:
     return _find_local_override_messages_for_rows(list_media_overrides_for_imdb(imdb_id, media_type))
 
 
+def _fetch_local_messages_by_pairs(pairs: list) -> list:
+    """Resolve (chat_id, msg_id) pairs purely from local caches/SQLite (0 Telegram RPCs)."""
+    if not pairs:
+        return []
+    deduped = []
+    seen_pairs = set()
+    for cid, mid in pairs:
+        mid_int = _coerce_int_opt(mid)
+        if cid is None or mid_int is None:
+            continue
+        key = (str(cid), mid_int)
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            deduped.append((to_int_chat(cid), str(cid), mid_int))
+        if len(deduped) >= 200:
+            break
+    if not deduped:
+        return []
+
+    by_key = {}
+    missing_by_chat = {}
+    for cid_val, cid_str, mid_int in deduped:
+        cached_msg = None
+        try:
+            cached_msg = cache.message_cache_get(cid_val, mid_int)
+        except Exception:
+            cached_msg = None
+        if cached_msg is not None:
+            by_key[(cid_str, mid_int)] = cached_msg
+        else:
+            missing_by_chat.setdefault(cid_str, []).append(mid_int)
+
+    if missing_by_chat:
+        fetch_fn = getattr(cache, "channel_get_messages_by_ids", None)
+        if callable(fetch_fn):
+            flat_pairs = [(cid_str, mid_int) for cid_str, mids in missing_by_chat.items() for mid_int in mids]
+            try:
+                rows = fetch_fn(flat_pairs) or []
+                for item in rows:
+                    msg = coerce_to_message(item)
+                    if (
+                        msg is not None
+                        and getattr(msg, "chat", None) is not None
+                        and getattr(msg, "id", None) is not None
+                    ):
+                        by_key[(str(msg.chat.id), int(msg.id))] = msg
+            except Exception:
+                pass
+            missing_by_chat = {
+                cid_str: [m for m in mids if (cid_str, m) not in by_key]
+                for cid_str, mids in missing_by_chat.items()
+            }
+            missing_by_chat = {k: v for k, v in missing_by_chat.items() if v}
+
+    if missing_by_chat:
+        db_conn = getattr(cache, "conn", None)
+        db_lock = getattr(cache, "_db_lock", None)
+        row_conv = getattr(cache, "_row_to_cached_msg", None)
+        if db_conn is not None and db_lock is not None:
+            try:
+                with db_lock:
+                    for cid_str, mids in missing_by_chat.items():
+                        for i in range(0, len(mids), 100):
+                            chunk = mids[i:i + 100]
+                            placeholders = ",".join("?" for _ in chunk)
+                            rows = db_conn.execute(
+                                "SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, "
+                                "COALESCE(file_unique_id, '') "
+                                f"FROM channel_messages WHERE chat_id=? AND msg_id IN ({placeholders})",
+                                [cid_str] + chunk,
+                            ).fetchall()
+                            for r in rows:
+                                if callable(row_conv):
+                                    msg = row_conv(r)
+                                else:
+                                    msg = coerce_to_message({
+                                        "chat_id": r[0], "msg_id": r[1], "kind": r[2],
+                                        "file_name": r[3], "file_size": r[4], "mime_type": r[5],
+                                        "caption": r[6], "date": r[7], "file_unique_id": r[8],
+                                    })
+                                if (
+                                    msg is not None
+                                    and getattr(msg, "chat", None) is not None
+                                    and getattr(msg, "id", None) is not None
+                                ):
+                                    by_key[(str(msg.chat.id), int(msg.id))] = msg
+            except Exception as e:
+                logger.debug(f"Local tagged message SQL lookup failed: {e}")
+
+    return [by_key[(cid_str, mid_int)] for _, cid_str, mid_int in deduped if (cid_str, mid_int) in by_key]
+
+
+def _find_local_tagged_messages(target_id: str, media_type: str = "", season=None, episode=None) -> tuple:
+    """Look up indexed local messages explicitly tagged for target_id (0 Telegram RPCs)."""
+    raw_rows = list_upload_tags_for_id(target_id, media_type=media_type, season=season, episode=episode)
+    if not raw_rows:
+        return [], []
+    matched_rows = []
+    pairs = []
+    for row in raw_rows:
+        if season is not None:
+            ts = _coerce_int_opt(row.get("season"))
+            if ts is not None and ts != int(season):
+                continue
+        if episode is not None:
+            te = _coerce_int_opt(row.get("episode"))
+            if te is not None and te != int(episode):
+                continue
+        cid = row.get("chat_id")
+        mid = row.get("msg_id") if row.get("msg_id") is not None else row.get("id")
+        if cid is None or _coerce_int_opt(mid) is None:
+            continue
+        matched_rows.append(row)
+        pairs.append((cid, mid))
+    if not pairs:
+        return [], []
+    _flush_albums_safe()
+    return matched_rows, _fetch_local_messages_by_pairs(pairs)
+
+
 def _override_target_id_matches(ov: dict, target_id: str) -> tuple:
     """Return (has_id_constraint, matched) comparing override IMDb/anime IDs against target_id."""
     if not ov or not target_id:
@@ -2800,6 +3332,7 @@ async def _score_and_build_streams(
     profile: str = "",
     alt_titles=None,
     abs_episode=None,
+    skip_match_check: bool = False,
 ) -> list:
     valid_streams = []
 
@@ -2823,34 +3356,35 @@ async def _score_and_build_streams(
             caption = first_msg.caption or ""
             is_zip = base_name.lower().endswith(".zip")
 
-            decision, ov = _override_matches_imdb(base_name, caption, imdb_id, season, episode)
-            if require_override_match:
-                if decision != "match":
-                    continue
-            else:
-                if decision == "reject":
-                    continue
-                if decision != "match":
-                    if is_zip:
-                        if not _zip_could_match_request(base_name, caption, movie_name, season=season):
-                            continue
-                    else:
-                        score = _score_match(
-                            matcher, base_name, caption, movie_name,
-                            year=year, season=season, episode=episode,
-                            alt_titles=alt_titles, abs_episode=abs_episode,
-                        )
-                        if ov.get("title"):
-                            score = max(
-                                score,
-                                _score_match(
-                                    matcher, ov["title"], caption, movie_name,
-                                    year=ov.get("year") or year, season=season, episode=episode,
-                                    alt_titles=alt_titles, abs_episode=abs_episode,
-                                ),
+            if not skip_match_check:
+                decision, ov = _override_matches_imdb(base_name, caption, imdb_id, season, episode)
+                if require_override_match:
+                    if decision != "match":
+                        continue
+                else:
+                    if decision == "reject":
+                        continue
+                    if decision != "match":
+                        if is_zip:
+                            if not _zip_could_match_request(base_name, caption, movie_name, season=season):
+                                continue
+                        else:
+                            score = _score_match(
+                                matcher, base_name, caption, movie_name,
+                                year=year, season=season, episode=episode,
+                                alt_titles=alt_titles, abs_episode=abs_episode,
                             )
-                        if score < matcher.score_threshold:
-                            continue
+                            if ov.get("title"):
+                                score = max(
+                                    score,
+                                    _score_match(
+                                        matcher, ov["title"], caption, movie_name,
+                                        year=ov.get("year") or year, season=season, episode=episode,
+                                        alt_titles=alt_titles, abs_episode=abs_episode,
+                                    ),
+                                )
+                            if score < matcher.score_threshold:
+                                continue
 
             if not is_zip and not is_video_file(base_name):
                 updated = _ensure_video_ext_if_video_msg(first_msg, base_name)
@@ -2861,7 +3395,7 @@ async def _score_and_build_streams(
 
             resolution = parse_video_resolution(f"{base_name} {caption}")
             entry_filter = None
-            if is_zip and movie_name:
+            if is_zip and movie_name and not skip_match_check:
                 entry_filter = _entry_matches
             built = await build_streams_for_split(
                 first_msg.chat.id,
@@ -2883,37 +3417,38 @@ async def _score_and_build_streams(
                 file_name = _ensure_video_ext_if_video_msg(msg, file_name or movie_name)
             is_zip = file_name.lower().endswith(".zip")
 
-            decision, ov = _override_matches_imdb(file_name, caption, imdb_id, season, episode)
-            if require_override_match:
-                if decision != "match":
-                    continue
-            else:
-                if decision == "reject":
-                    continue
-                if decision != "match":
-                    if is_zip:
-                        if not _zip_could_match_request(file_name, caption, movie_name, season=season):
-                            continue
-                    else:
-                        score = _score_match(
-                            matcher, file_name, caption, movie_name,
-                            year=year, season=season, episode=episode,
-                            alt_titles=alt_titles, abs_episode=abs_episode,
-                        )
-                        if ov.get("title"):
-                            score = max(
-                                score,
-                                _score_match(
-                                    matcher, ov["title"], caption, movie_name,
-                                    year=ov.get("year") or year, season=season, episode=episode,
-                                    alt_titles=alt_titles, abs_episode=abs_episode,
-                                ),
+            if not skip_match_check:
+                decision, ov = _override_matches_imdb(file_name, caption, imdb_id, season, episode)
+                if require_override_match:
+                    if decision != "match":
+                        continue
+                else:
+                    if decision == "reject":
+                        continue
+                    if decision != "match":
+                        if is_zip:
+                            if not _zip_could_match_request(file_name, caption, movie_name, season=season):
+                                continue
+                        else:
+                            score = _score_match(
+                                matcher, file_name, caption, movie_name,
+                                year=year, season=season, episode=episode,
+                                alt_titles=alt_titles, abs_episode=abs_episode,
                             )
-                        if score < matcher.score_threshold:
-                            continue
+                            if ov.get("title"):
+                                score = max(
+                                    score,
+                                    _score_match(
+                                        matcher, ov["title"], caption, movie_name,
+                                        year=ov.get("year") or year, season=season, episode=episode,
+                                        alt_titles=alt_titles, abs_episode=abs_episode,
+                                    ),
+                                )
+                            if score < matcher.score_threshold:
+                                continue
 
             if is_zip:
-                entry_filter = _entry_matches if movie_name else None
+                entry_filter = _entry_matches if (movie_name and not skip_match_check) else None
                 try:
                     zip_streams = await _expand_standalone_zip_streams(
                         msg.chat.id, msg, file_name, type_str, actual_key,
@@ -2962,7 +3497,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
     if stream_id.startswith("tgfile_"):
         try:
             streams = await _handle_direct_tgfile_stream(stream_id, type, actual_key, profile=profile)
-            return {"streams": streams, "cacheMaxAge": 0}
+            return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
         except Exception as e:
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"streams": []})
@@ -2980,6 +3515,31 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
         anime_key = f"{provider}:{ext_id}"
         eff_season = season if season is not None else (1 if episode is not None else None)
         try:
+            tag_rows, tag_local_msgs = _find_local_tagged_messages(
+                anime_key, type, season=eff_season, episode=episode
+            )
+            if tag_local_msgs:
+                tag_title = (tag_rows[0].get("title") or "").strip() if tag_rows else ""
+                tag_year = _coerce_int_opt(tag_rows[0].get("year")) if tag_rows else None
+                tag_streams = await _score_and_build_streams(
+                    group_tg_messages(tag_local_msgs),
+                    anime_key,
+                    tag_title,
+                    tag_year,
+                    eff_season,
+                    episode,
+                    type,
+                    actual_key,
+                    VideoMatcher(),
+                    tag_local_msgs,
+                    require_override_match=False,
+                    profile=profile,
+                    abs_episode=episode,
+                    skip_match_check=True,
+                )
+                if tag_streams:
+                    return {"streams": apply_cf_stream_mode(tag_streams), "cacheMaxAge": 0}
+
             ov_rows = _call_override_list_for_anime(provider, ext_id, type)
             ov_matches, ov_local_msgs = _find_local_override_messages_for_rows(ov_rows)
             if ov_local_msgs:
@@ -3002,10 +3562,19 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     abs_episode=episode,
                 )
                 if ov_streams:
-                    return {"streams": ov_streams, "cacheMaxAge": 0}
+                    return {"streams": apply_cf_stream_mode(ov_streams), "cacheMaxAge": 0}
 
             meta = await _call_get_anime_meta(provider, ext_id, type)
             movie_name = str(meta.get("name") or meta.get("title") or "").strip()
+            fallback_prov = _meta_fallback_provider_safe()
+            meta_imdb = str(meta.get("imdb_id") or "").strip()
+            if not movie_name and IMDB_ID_RE.match(meta_imdb) and fallback_prov == "cinemeta":
+                cm = await get_metadata_from_cinemeta(type, meta_imdb)
+                if cm:
+                    movie_name = str(cm.get("name") or "").strip()
+                    if not meta.get("year") and cm.get("year"):
+                        meta = dict(meta)
+                        meta["year"] = cm["year"]
             if not movie_name and ov_matches:
                 movie_name = (ov_matches[0].get("title") or "").strip()
             year = None
@@ -3016,6 +3585,12 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
             if year is None and ov_matches and ov_matches[0].get("year"):
                 year = ov_matches[0]["year"]
             alt_titles = list(meta.get("alt_titles") or meta.get("aliases") or [])
+            if movie_name and not (meta.get("name") or meta.get("title")) and fallback_prov == "tvdb" and _tvdb_enabled_safe():
+                tvdb_fb = await _call_search_tvdb_title(movie_name, type, year=year)
+                if tvdb_fb:
+                    if year is None and tvdb_fb.get("year"):
+                        year = tvdb_fb["year"]
+                    alt_titles.extend(tvdb_fb.get("alt_titles") or [])
             abs_ep = meta.get("abs_episode") if meta.get("abs_episode") is not None else episode
             if movie_name:
                 matcher = VideoMatcher()
@@ -3077,7 +3652,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     alt_titles=alt_titles,
                     abs_episode=abs_ep,
                 )
-                return {"streams": streams, "cacheMaxAge": 0}
+                return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
         except Exception as e:
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"streams": []})
@@ -3088,6 +3663,171 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
             logger.error(f"Anime metadata search/resolve failed for {stream_id}: {e}")
         return {"streams": [], "cacheMaxAge": 0}
 
+    if _tvdb_enabled_safe() and _is_tvdb_id(stream_id):
+        tvdb_num, season, episode = _parse_tvdb_request(stream_id, type)
+        if not tvdb_num:
+            return {"streams": []}
+        tvdb_key = f"tvdb:{tvdb_num}"
+        eff_season = season if season is not None else (1 if episode is not None else None)
+        try:
+            matcher = VideoMatcher()
+            tag_rows, tag_local_msgs = _find_local_tagged_messages(
+                tvdb_key, type, season=eff_season, episode=episode
+            )
+            if tag_local_msgs:
+                tag_title = (tag_rows[0].get("title") or "").strip() if tag_rows else ""
+                tag_year = _coerce_int_opt(tag_rows[0].get("year")) if tag_rows else None
+                tag_streams = await _score_and_build_streams(
+                    group_tg_messages(tag_local_msgs),
+                    tvdb_key,
+                    tag_title,
+                    tag_year,
+                    eff_season,
+                    episode,
+                    type,
+                    actual_key,
+                    matcher,
+                    tag_local_msgs,
+                    require_override_match=False,
+                    profile=profile,
+                    skip_match_check=True,
+                )
+                if tag_streams:
+                    return {"streams": apply_cf_stream_mode(tag_streams), "cacheMaxAge": 0}
+
+            meta = await _call_get_tvdb_meta(tvdb_num, type)
+            imdb_id = str(meta.get("imdb_id") or "").strip()
+            has_imdb = bool(IMDB_ID_RE.match(imdb_id))
+            if has_imdb:
+                imdb_tag_rows, imdb_tag_msgs = _find_local_tagged_messages(
+                    imdb_id, type, season=eff_season, episode=episode
+                )
+                if imdb_tag_msgs:
+                    it_title = (imdb_tag_rows[0].get("title") or "").strip() if imdb_tag_rows else ""
+                    it_year = _coerce_int_opt(imdb_tag_rows[0].get("year")) if imdb_tag_rows else None
+                    it_streams = await _score_and_build_streams(
+                        group_tg_messages(imdb_tag_msgs),
+                        imdb_id,
+                        it_title,
+                        it_year,
+                        eff_season,
+                        episode,
+                        type,
+                        actual_key,
+                        matcher,
+                        imdb_tag_msgs,
+                        require_override_match=False,
+                        profile=profile,
+                        skip_match_check=True,
+                    )
+                    if it_streams:
+                        return {"streams": apply_cf_stream_mode(it_streams), "cacheMaxAge": 0}
+
+                ov_matches, ov_local_msgs = _find_local_override_messages(imdb_id, type)
+                if ov_local_msgs:
+                    ov_title = (ov_matches[0].get("title") or "").strip() if ov_matches else ""
+                    ov_year = ov_matches[0].get("year") if ov_matches else None
+                    ov_streams = await _score_and_build_streams(
+                        group_tg_messages(ov_local_msgs),
+                        imdb_id,
+                        ov_title,
+                        ov_year,
+                        eff_season,
+                        episode,
+                        type,
+                        actual_key,
+                        matcher,
+                        ov_local_msgs,
+                        require_override_match=True,
+                        profile=profile,
+                    )
+                    if ov_streams:
+                        return {"streams": apply_cf_stream_mode(ov_streams), "cacheMaxAge": 0}
+
+            movie_name = str(meta.get("name") or "").strip()
+            year = None
+            if meta.get("year"):
+                ym = _YEAR_ANY_RE.search(str(meta["year"]))
+                if ym:
+                    year = int(ym.group(1))
+            alt_titles = list(meta.get("alt_titles") or [])
+            if not movie_name and has_imdb and _meta_fallback_provider_safe() != "none":
+                cm = await get_metadata_from_cinemeta(type, imdb_id)
+                movie_name = str((cm or {}).get("name") or "").strip()
+                if year is None and (cm or {}).get("year"):
+                    ym = _YEAR_ANY_RE.search(str(cm["year"]))
+                    if ym:
+                        year = int(ym.group(1))
+
+            if movie_name:
+                queries_to_run = _pick_bounded_anime_queries(
+                    matcher, movie_name, alt_titles, year, type, eff_season, episode
+                )
+                logger.info(f"Resolved TVDB {tvdb_key} -> '{movie_name}'. Searching index ({len(queries_to_run)} queries)...")
+                search_results_lists = []
+                cooldown_wait = 0
+                fatal_auth = False
+                bw_cap = False
+                for q in queries_to_run:
+                    try:
+                        res = await tg_client_manager.search_messages(query=q, limit=100)
+                        search_results_lists.append(res)
+                    except Exception as se:
+                        if _is_tg_cooldown_error(se):
+                            cooldown_wait = max(cooldown_wait, getattr(se, "retry_after", _tg_cooldown_seconds()) or 1)
+                            break
+                        if _is_tg_fatal_error(se):
+                            fatal_auth = True
+                            break
+                        if _is_bandwidth_cap_error(se):
+                            bw_cap = True
+                            break
+                        search_results_lists.append(se)
+
+                seen_messages = set()
+                tg_results_flat = []
+                for res_list in search_results_lists:
+                    if isinstance(res_list, list):
+                        for msg in res_list:
+                            if msg and getattr(msg, "chat", None) and (msg.chat.id, msg.id) not in seen_messages:
+                                seen_messages.add((msg.chat.id, msg.id))
+                                tg_results_flat.append(msg)
+
+                if not tg_results_flat:
+                    if fatal_auth:
+                        return _cooldown_response(300, {"streams": []}, kind="fatal")
+                    if bw_cap:
+                        return _cooldown_response(3600, {"streams": []}, kind="bandwidth")
+                    wait_s = cooldown_wait or _tg_cooldown_seconds()
+                    if wait_s > 0:
+                        return _cooldown_response(wait_s, {"streams": []})
+
+                streams = await _score_and_build_streams(
+                    group_tg_messages(tg_results_flat),
+                    imdb_id if has_imdb else tvdb_key,
+                    movie_name,
+                    year,
+                    eff_season,
+                    episode,
+                    type,
+                    actual_key,
+                    matcher,
+                    tg_results_flat,
+                    require_override_match=False,
+                    profile=profile,
+                    alt_titles=alt_titles,
+                )
+                return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
+        except Exception as e:
+            if _is_tg_cooldown_error(e):
+                return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"streams": []})
+            if _is_tg_fatal_error(e):
+                return _cooldown_response(300, {"streams": []}, kind="fatal")
+            if _is_bandwidth_cap_error(e):
+                return _cooldown_response(getattr(e, "retry_after", 3600), {"streams": []}, kind="bandwidth")
+            logger.error(f"TVDB metadata search/resolve failed for {stream_id}: {e}")
+        return {"streams": [], "cacheMaxAge": 0}
+
     if stream_id.startswith("tt"):
         imdb_id, season, episode = _parse_imdb_request(stream_id, type)
         if not imdb_id:
@@ -3095,6 +3835,30 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
 
         try:
             matcher = VideoMatcher()
+            tag_rows, tag_local_msgs = _find_local_tagged_messages(
+                imdb_id, type, season=season, episode=episode
+            )
+            if tag_local_msgs:
+                tag_title = (tag_rows[0].get("title") or "").strip() if tag_rows else ""
+                tag_year = _coerce_int_opt(tag_rows[0].get("year")) if tag_rows else None
+                tag_streams = await _score_and_build_streams(
+                    group_tg_messages(tag_local_msgs),
+                    imdb_id,
+                    tag_title,
+                    tag_year,
+                    season,
+                    episode,
+                    type,
+                    actual_key,
+                    matcher,
+                    tag_local_msgs,
+                    require_override_match=False,
+                    profile=profile,
+                    skip_match_check=True,
+                )
+                if tag_streams:
+                    return {"streams": apply_cf_stream_mode(tag_streams), "cacheMaxAge": 0}
+
             ov_matches, ov_local_msgs = _find_local_override_messages(imdb_id, type)
             if ov_local_msgs:
                 ov_title = (ov_matches[0].get("title") or "").strip() if ov_matches else ""
@@ -3114,9 +3878,14 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     profile=profile,
                 )
                 if ov_streams:
-                    return {"streams": ov_streams, "cacheMaxAge": 0}
+                    return {"streams": apply_cf_stream_mode(ov_streams), "cacheMaxAge": 0}
 
-            meta = await get_metadata_from_cinemeta(type, imdb_id)
+            primary_prov = _meta_primary_provider_safe()
+            fallback_prov = _meta_fallback_provider_safe()
+            if fallback_prov == "none" and primary_prov not in ("auto", "cinemeta"):
+                meta = {}
+            else:
+                meta = await get_metadata_from_cinemeta(type, imdb_id)
             movie_name = meta.get("name")
             if not movie_name and ov_matches:
                 movie_name = (ov_matches[0].get("title") or "").strip()
@@ -3127,6 +3896,13 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     year = int(ym.group(1))
             if year is None and ov_matches and ov_matches[0].get("year"):
                 year = ov_matches[0]["year"]
+            alt_titles = []
+            if movie_name and not meta.get("name") and fallback_prov == "tvdb" and _tvdb_enabled_safe():
+                tvdb_fb = await _call_search_tvdb_title(movie_name, type, year=year)
+                if tvdb_fb:
+                    if year is None and tvdb_fb.get("year"):
+                        year = tvdb_fb["year"]
+                    alt_titles = list(tvdb_fb.get("alt_titles") or [])
 
             if movie_name:
                 if type == "series" and season is not None and episode is not None:
@@ -3187,8 +3963,9 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     tg_results_flat,
                     require_override_match=False,
                     profile=profile,
+                    alt_titles=alt_titles or None,
                 )
-                return {"streams": streams, "cacheMaxAge": 0}
+                return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
 
         except Exception as e:
             if _is_tg_cooldown_error(e):
@@ -3200,6 +3977,28 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
             logger.error(f"Cinemeta search/resolve failed: {e}")
 
     return {"streams": [], "cacheMaxAge": 0}
+
+
+async def _resolve_tagged_subtitles(tag_local_msgs: list, actual_key: str) -> list:
+    """Resolve companion/local subtitles for explicitly tagged messages with 0 Telegram RPCs."""
+    found = []
+    seen_ids = set()
+    seen_fns = set()
+    for msg in tag_local_msgs or []:
+        fn = get_message_filename(msg)
+        if not fn or not is_video_media(msg, fn):
+            continue
+        fn_key = fn.strip().lower()
+        if fn_key in seen_fns:
+            continue
+        seen_fns.add(fn_key)
+        subs = await find_subtitles_for_video(fn, api_key=actual_key, cached_messages=tag_local_msgs)
+        for s in subs or []:
+            sid = s.get("id")
+            if sid and sid not in seen_ids:
+                seen_ids.add(sid)
+                found.append(s)
+    return found
 
 
 @app.get("/subtitles/{type}/{id_and_extra:path}.json")
@@ -3242,9 +4041,17 @@ async def subtitles_handler(type: str, id_and_extra: str, request: Request, api_
         provider, ext_id, season, episode = _parse_anime_request(item_id, type)
         if not provider or not ext_id:
             return {"subtitles": []}
+        anime_key = f"{provider}:{ext_id}"
         eff_season = season if season is not None else (1 if episode is not None else None)
         try:
             video_filename = _parse_subtitle_filename(effective_extra)
+            _, tag_local_msgs = _find_local_tagged_messages(
+                anime_key, type, season=eff_season, episode=episode
+            )
+            if tag_local_msgs:
+                subtitles = await _resolve_tagged_subtitles(tag_local_msgs, actual_key)
+                if subtitles or not video_filename:
+                    return {"subtitles": subtitles, "cacheMaxAge": 0}
             if video_filename:
                 subtitles = await find_subtitles_for_video(video_filename, api_key=actual_key)
             else:
@@ -3310,6 +4117,100 @@ async def subtitles_handler(type: str, id_and_extra: str, request: Request, api_
                 return _cooldown_response(getattr(e, "retry_after", 3600), {"subtitles": []}, kind="bandwidth")
             logger.error(f"Failed to resolve subtitles for anime ID {item_id}: {e}")
 
+    elif _tvdb_enabled_safe() and _is_tvdb_id(item_id):
+        tvdb_num, season, episode = _parse_tvdb_request(item_id, type)
+        if not tvdb_num:
+            return {"subtitles": []}
+        tvdb_key = f"tvdb:{tvdb_num}"
+        eff_season = season if season is not None else (1 if episode is not None else None)
+        try:
+            video_filename = _parse_subtitle_filename(effective_extra)
+            _, tag_local_msgs = _find_local_tagged_messages(
+                tvdb_key, type, season=eff_season, episode=episode
+            )
+            if tag_local_msgs:
+                subtitles = await _resolve_tagged_subtitles(tag_local_msgs, actual_key)
+                if subtitles or not video_filename:
+                    return {"subtitles": subtitles, "cacheMaxAge": 0}
+            if video_filename:
+                subtitles = await find_subtitles_for_video(video_filename, api_key=actual_key)
+            else:
+                meta = await _call_get_tvdb_meta(tvdb_num, type)
+                imdb_id = str(meta.get("imdb_id") or "").strip()
+                has_imdb = bool(IMDB_ID_RE.match(imdb_id))
+                if has_imdb:
+                    _, imdb_tag_msgs = _find_local_tagged_messages(
+                        imdb_id, type, season=eff_season, episode=episode
+                    )
+                    if imdb_tag_msgs:
+                        subtitles = await _resolve_tagged_subtitles(imdb_tag_msgs, actual_key)
+                        if subtitles:
+                            return {"subtitles": subtitles, "cacheMaxAge": 0}
+                    ov_matches, ov_local_msgs = _find_local_override_messages(imdb_id, type)
+                    for msg in ov_local_msgs:
+                        fn = get_message_filename(msg)
+                        if not is_video_media(msg, fn):
+                            continue
+                        if type == "series" and eff_season is not None and episode is not None:
+                            ov_for_msg = get_media_override(f"{fn} {getattr(msg, 'caption', '') or ''}") or get_media_override(fn) or (ov_matches[0] if ov_matches else {})
+                            if not _episode_matches_override(fn, ov_for_msg, eff_season, episode):
+                                continue
+                        video_filename = fn
+                        break
+                    if video_filename:
+                        subtitles = await find_subtitles_for_video(
+                            video_filename, api_key=actual_key, cached_messages=ov_local_msgs
+                        )
+                if not subtitles and not video_filename:
+                    movie_name = str(meta.get("name") or "").strip()
+                    year = None
+                    if meta.get("year"):
+                        ym = _YEAR_ANY_RE.search(str(meta["year"]))
+                        if ym:
+                            year = int(ym.group(1))
+                    alt_titles = list(meta.get("alt_titles") or [])
+                    if not movie_name and has_imdb and _meta_fallback_provider_safe() != "none":
+                        cm = await get_metadata_from_cinemeta(type, imdb_id)
+                        movie_name = str((cm or {}).get("name") or "").strip()
+                        if year is None and (cm or {}).get("year"):
+                            ym = _YEAR_ANY_RE.search(str(cm["year"]))
+                            if ym:
+                                year = int(ym.group(1))
+                    if movie_name:
+                        matcher = VideoMatcher()
+                        tg_results = await tg_client_manager.search_messages(query=movie_name, limit=50)
+                        best_fn = ""
+                        best_score = -1
+                        for msg in tg_results or []:
+                            fn = get_message_filename(msg)
+                            if not is_video_media(msg, fn):
+                                continue
+                            sc = _score_match(
+                                matcher,
+                                fn,
+                                getattr(msg, "caption", "") or "",
+                                movie_name,
+                                year=year,
+                                season=eff_season,
+                                episode=episode,
+                                alt_titles=alt_titles,
+                            )
+                            if sc >= matcher.score_threshold and sc > best_score:
+                                best_score = sc
+                                best_fn = fn
+                        if best_fn:
+                            subtitles = await find_subtitles_for_video(
+                                best_fn, api_key=actual_key, cached_messages=tg_results
+                            )
+        except Exception as e:
+            if _is_tg_cooldown_error(e):
+                return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"subtitles": []})
+            if _is_tg_fatal_error(e):
+                return _cooldown_response(300, {"subtitles": []}, kind="fatal")
+            if _is_bandwidth_cap_error(e):
+                return _cooldown_response(getattr(e, "retry_after", 3600), {"subtitles": []}, kind="bandwidth")
+            logger.error(f"Failed to resolve subtitles for TVDB ID {item_id}: {e}")
+
     elif item_id.startswith("tt"):
         imdb_id, season, episode = _parse_imdb_request(item_id, type)
         if not imdb_id:
@@ -3317,6 +4218,13 @@ async def subtitles_handler(type: str, id_and_extra: str, request: Request, api_
 
         try:
             video_filename = _parse_subtitle_filename(effective_extra)
+            _, tag_local_msgs = _find_local_tagged_messages(
+                imdb_id, type, season=season, episode=episode
+            )
+            if tag_local_msgs:
+                subtitles = await _resolve_tagged_subtitles(tag_local_msgs, actual_key)
+                if subtitles or not video_filename:
+                    return {"subtitles": subtitles, "cacheMaxAge": 0}
             if video_filename:
                 subtitles = await find_subtitles_for_video(video_filename, api_key=actual_key)
             else:
@@ -3336,7 +4244,12 @@ async def subtitles_handler(type: str, id_and_extra: str, request: Request, api_
                         video_filename, api_key=actual_key, cached_messages=ov_local_msgs
                     )
                 else:
-                    meta = await get_metadata_from_cinemeta(type, imdb_id)
+                    primary_prov = _meta_primary_provider_safe()
+                    fallback_prov = _meta_fallback_provider_safe()
+                    if fallback_prov == "none" and primary_prov not in ("auto", "cinemeta"):
+                        meta = {}
+                    else:
+                        meta = await get_metadata_from_cinemeta(type, imdb_id)
                     movie_name = meta.get("name")
                     year = None
                     if meta.get("year"):

@@ -34,6 +34,9 @@ WIZARD_KEYS = [
     "FAST_SEARCH_BUDGET_S", "ENABLE_CHANNEL_CATALOGS", "ALBUM_DEBOUNCE_S", "ENABLE_GAP_SYNC",
     "MEMORY_MODE",
     "ENABLE_ANIME_KITSU", "PREFERRED_SUB_LANG",
+    "META_PROVIDER", "META_FALLBACK_PROVIDER",
+    "ENABLE_TVDB", "TVDB_API_KEY", "TVDB_PIN",
+    "CF_STREAM_MODE", "CF_STREAM_URL", "CF_STREAM_SECRET", "CF_STREAM_TTL_HOURS",
     "MONTHLY_BANDWIDTH_WARN_GB", "MONTHLY_BANDWIDTH_CAP_GB",
     "WATCH_LOG_EVENTS", "CONFIG_PASSWORD",
 ]
@@ -60,6 +63,11 @@ EXPORTABLE_KEYS = (
     "MEMORY_MODE",
     "ENABLE_ANIME_KITSU",
     "PREFERRED_SUB_LANG",
+    "META_PROVIDER",
+    "META_FALLBACK_PROVIDER",
+    "ENABLE_TVDB",
+    "CF_STREAM_MODE",
+    "CF_STREAM_TTL_HOURS",
     "MONTHLY_BANDWIDTH_WARN_GB",
     "MONTHLY_BANDWIDTH_CAP_GB",
     "WATCH_LOG_EVENTS",
@@ -67,6 +75,13 @@ EXPORTABLE_KEYS = (
 
 MEMORY_MODES = ("auto", "low", "standard")
 _MEMORY_MODE_SET = set(MEMORY_MODES)
+
+META_PROVIDERS = ("auto", "tmdb", "cinemeta", "tvdb", "kitsu", "anilist", "mal")
+_META_PROVIDER_SET = set(META_PROVIDERS)
+META_FALLBACK_PROVIDERS = ("cinemeta", "tmdb", "tvdb", "kitsu", "anilist", "mal", "none")
+_META_FALLBACK_PROVIDER_SET = set(META_FALLBACK_PROVIDERS)
+CF_STREAM_MODES = ("off", "cloudflare", "both")
+_CF_STREAM_MODE_SET = set(CF_STREAM_MODES)
 
 _INT_BOUNDS = {
     "CACHE_TTL": (60, 604_800),
@@ -76,6 +91,7 @@ _INT_BOUNDS = {
     "RATE_LIMIT_STREAM_REQUESTS": (1, 200_000),
     "TG_MAX_CONCURRENT_MEDIA": (1, 4),
     "TG_SYNC_COOLDOWN": (30, 86_400),
+    "CF_STREAM_TTL_HOURS": (1, 168),
 }
 _FLOAT_BOUNDS = {
     "TG_MIN_RPC_GAP": (0.25, 30.0),
@@ -94,9 +110,12 @@ _BOOL_KEYS = {
     "ENABLE_CHANNEL_CATALOGS",
     "ENABLE_GAP_SYNC",
     "ENABLE_ANIME_KITSU",
+    "ENABLE_TVDB",
 }
 _SECRET_KEYS = {
-    "API_HASH", "BOT_TOKEN", "USER_SESSION_STRING", "API_KEY", "TMDB_API_KEY", "CONFIG_PASSWORD", "SETUP_TOKEN",
+    "API_HASH", "BOT_TOKEN", "USER_SESSION_STRING", "API_KEY", "TMDB_API_KEY",
+    "TVDB_API_KEY", "TVDB_PIN", "CF_STREAM_SECRET",
+    "CONFIG_PASSWORD", "SETUP_TOKEN",
 }
 
 PBKDF2_PREFIX = "pbkdf2$"
@@ -116,6 +135,27 @@ _CHANNEL_RE = re.compile(r"^(?:-?\d+|@?[A-Za-z][A-Za-z0-9_]{3,63})$")
 _SUB_LANG_RE = re.compile(r"^[a-z]{2,3}$")
 _CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _is_valid_cf_stream_url(url: str) -> bool:
+    """Validate an https:// Cloudflare Worker URL without userinfo, query, or fragment."""
+    if len(url) > 300 or _CTRL_OR_WS_RE.search(url):
+        return False
+    if "@" in url or "?" in url or "#" in url:
+        return False
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and not parsed.query
+        and not parsed.fragment
+    )
 
 _file_lock = threading.RLock()
 
@@ -294,6 +334,41 @@ def sanitize_file_config(data: dict) -> dict:
             if mode not in _MEMORY_MODE_SET:
                 continue
             v = mode
+        elif k == "META_PROVIDER":
+            if not isinstance(v, str):
+                continue
+            prov = v.strip().lower()
+            if prov not in _META_PROVIDER_SET:
+                continue
+            v = prov
+        elif k == "META_FALLBACK_PROVIDER":
+            if not isinstance(v, str):
+                continue
+            prov = v.strip().lower()
+            if prov not in _META_FALLBACK_PROVIDER_SET:
+                continue
+            v = prov
+        elif k == "CF_STREAM_MODE":
+            if not isinstance(v, str):
+                continue
+            mode = v.strip().lower()
+            if mode not in _CF_STREAM_MODE_SET:
+                continue
+            v = mode
+        elif k == "CF_STREAM_URL":
+            if not isinstance(v, str):
+                continue
+            url = v.strip().rstrip("/")
+            if url and not _is_valid_cf_stream_url(url):
+                continue
+            v = url
+        elif k in ("CF_STREAM_SECRET", "TVDB_API_KEY", "TVDB_PIN"):
+            if not isinstance(v, str):
+                continue
+            val = v.strip()
+            if val and (len(val) > 256 or _CTRL_OR_WS_RE.search(val)):
+                continue
+            v = val
         elif k == "PREFERRED_SUB_LANG":
             if not isinstance(v, str):
                 continue
@@ -649,6 +724,68 @@ def validate_config_dict(data: dict) -> list:
         if mem_mode not in _MEMORY_MODE_SET:
             errors.append("MEMORY_MODE must be one of: auto, low, standard.")
 
+    raw_meta = data.get("META_PROVIDER")
+    if raw_meta not in (None, ""):
+        if not isinstance(raw_meta, str) or raw_meta.strip().lower() not in _META_PROVIDER_SET:
+            errors.append(f"META_PROVIDER must be one of: {', '.join(META_PROVIDERS)}.")
+
+    raw_meta_fb = data.get("META_FALLBACK_PROVIDER")
+    if raw_meta_fb not in (None, ""):
+        if not isinstance(raw_meta_fb, str) or raw_meta_fb.strip().lower() not in _META_FALLBACK_PROVIDER_SET:
+            errors.append(f"META_FALLBACK_PROVIDER must be one of: {', '.join(META_FALLBACK_PROVIDERS)}.")
+
+    cf_mode = "off"
+    raw_cf_mode = data.get("CF_STREAM_MODE")
+    if raw_cf_mode not in (None, ""):
+        if not isinstance(raw_cf_mode, str) or raw_cf_mode.strip().lower() not in _CF_STREAM_MODE_SET:
+            errors.append(f"CF_STREAM_MODE must be one of: {', '.join(CF_STREAM_MODES)}.")
+        else:
+            cf_mode = raw_cf_mode.strip().lower()
+
+    cf_url = ""
+    raw_cf_url = data.get("CF_STREAM_URL")
+    if raw_cf_url not in (None, ""):
+        if not isinstance(raw_cf_url, str):
+            errors.append("CF_STREAM_URL must be an https:// URL without query, fragment, or credentials.")
+        else:
+            candidate_url = raw_cf_url.strip().rstrip("/")
+            if candidate_url:
+                if not _is_valid_cf_stream_url(candidate_url):
+                    errors.append(
+                        "CF_STREAM_URL must be an https:// URL (max 300 chars) without whitespace, credentials, query, or fragment."
+                    )
+                else:
+                    cf_url = candidate_url
+
+    cf_secret = ""
+    raw_cf_secret = data.get("CF_STREAM_SECRET")
+    if raw_cf_secret not in (None, ""):
+        if not isinstance(raw_cf_secret, str):
+            errors.append("CF_STREAM_SECRET must be a string without whitespace or control characters.")
+        else:
+            candidate_secret = raw_cf_secret.strip()
+            if candidate_secret and (len(candidate_secret) > 256 or _CTRL_OR_WS_RE.search(candidate_secret)):
+                errors.append(
+                    "CF_STREAM_SECRET must be at most 256 characters without whitespace or control characters."
+                )
+            else:
+                cf_secret = candidate_secret
+
+    if cf_mode in ("cloudflare", "both") and cf_url and len(cf_secret) < 16:
+        errors.append("CF_STREAM_SECRET must be at least 16 characters when CF_STREAM_MODE is enabled with CF_STREAM_URL.")
+
+    for tvdb_key in ("TVDB_API_KEY", "TVDB_PIN"):
+        raw_tvdb = data.get(tvdb_key)
+        if raw_tvdb not in (None, ""):
+            if not isinstance(raw_tvdb, str):
+                errors.append(f"{tvdb_key} must be a string without whitespace or control characters.")
+            else:
+                tvdb_val = raw_tvdb.strip()
+                if tvdb_val and (len(tvdb_val) > 256 or _CTRL_OR_WS_RE.search(tvdb_val)):
+                    errors.append(
+                        f"{tvdb_key} must be at most 256 characters without whitespace or control characters."
+                    )
+
     sub_lang_raw = data.get("PREFERRED_SUB_LANG")
     if sub_lang_raw not in (None, ""):
         if not isinstance(sub_lang_raw, str):
@@ -708,6 +845,18 @@ def export_tuning_settings() -> dict:
             val = str(raw).strip().lower()
             if val in _MEMORY_MODE_SET:
                 exported[key] = val
+        elif key == "META_PROVIDER":
+            val = str(raw).strip().lower()
+            if val in _META_PROVIDER_SET:
+                exported[key] = val
+        elif key == "META_FALLBACK_PROVIDER":
+            val = str(raw).strip().lower()
+            if val in _META_FALLBACK_PROVIDER_SET:
+                exported[key] = val
+        elif key == "CF_STREAM_MODE":
+            val = str(raw).strip().lower()
+            if val in _CF_STREAM_MODE_SET:
+                exported[key] = val
         elif key == "PREFERRED_SUB_LANG":
             if isinstance(raw, str):
                 val = raw.strip()
@@ -762,6 +911,33 @@ def validate_import_settings(payload: dict) -> tuple[dict, dict]:
             val = raw.strip().lower()
             if val not in _MEMORY_MODE_SET:
                 errors[key] = "MEMORY_MODE must be one of: auto, low, standard."
+            else:
+                clean[key] = val
+        elif key == "META_PROVIDER":
+            if not isinstance(raw, str):
+                errors[key] = f"META_PROVIDER must be one of: {', '.join(META_PROVIDERS)}."
+                continue
+            val = raw.strip().lower()
+            if val not in _META_PROVIDER_SET:
+                errors[key] = f"META_PROVIDER must be one of: {', '.join(META_PROVIDERS)}."
+            else:
+                clean[key] = val
+        elif key == "META_FALLBACK_PROVIDER":
+            if not isinstance(raw, str):
+                errors[key] = f"META_FALLBACK_PROVIDER must be one of: {', '.join(META_FALLBACK_PROVIDERS)}."
+                continue
+            val = raw.strip().lower()
+            if val not in _META_FALLBACK_PROVIDER_SET:
+                errors[key] = f"META_FALLBACK_PROVIDER must be one of: {', '.join(META_FALLBACK_PROVIDERS)}."
+            else:
+                clean[key] = val
+        elif key == "CF_STREAM_MODE":
+            if not isinstance(raw, str):
+                errors[key] = f"CF_STREAM_MODE must be one of: {', '.join(CF_STREAM_MODES)}."
+                continue
+            val = raw.strip().lower()
+            if val not in _CF_STREAM_MODE_SET:
+                errors[key] = f"CF_STREAM_MODE must be one of: {', '.join(CF_STREAM_MODES)}."
             else:
                 clean[key] = val
         elif key == "PREFERRED_SUB_LANG":

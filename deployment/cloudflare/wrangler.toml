@@ -1,0 +1,18 @@
+# Self-hosted Cloudflare Worker template for stremio-telegram-debrid.
+# PolyForm Noncommercial License 1.0.0 — Copyright (c) 2026 SunilRoy
+
+name = "stremio-tg-proxy"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Replace with the public HTTPS base URL of your addon server (no trailing slash).
+ORIGIN_URL = "https://your-addon.example.com"
+
+# Optional: restrict CORS to a specific origin instead of "*".
+# ALLOWED_ORIGIN = "https://web.stremio.com"
+
+# Do NOT put CF_STREAM_SECRET in this file.
+# Set it as an encrypted Worker secret after updating ORIGIN_URL:
+#   npx wrangler secret put CF_STREAM_SECRET
+# Use the exact same secret (minimum 16 characters) in your addon's /configure panel.

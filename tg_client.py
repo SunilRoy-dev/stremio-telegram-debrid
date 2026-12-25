@@ -1336,11 +1336,14 @@ class TelegramClientManager:
         cache.message_cache_set_many(msgs)
         any_missing = False
         any_replaced = False
+        new_album_msgs = []
         max_by_chat = {}
         for chat_id, msg, ts, was_missing, prev_sig, sig in entries:
             ck = f"{chat_id}:{msg.id}"
             _bounded_set(self._message_cache, ck, (ts, msg), _MAX_MSG_CACHE)
             if changed > 0:
+                if not getattr(msg, "edit_date", None) and prev_sig is None and ck not in self._indexed_sigs:
+                    new_album_msgs.append(msg)
                 _bounded_set(self._indexed_sigs, ck, sig, _MAX_SIG_CACHE)
             if was_missing:
                 any_missing = True
@@ -1351,6 +1354,15 @@ class TelegramClientManager:
                 self._invalidate_downstream_caches(chat_id, msg.id)
             prev_m, prev_t = max_by_chat.get(chat_id, (0, 0.0))
             max_by_chat[chat_id] = (max(prev_m, int(msg.id or 0)), max(prev_t, float(ts or 0.0)))
+
+        if new_album_msgs:
+            try:
+                apply_tags = getattr(cache, "upload_tag_apply_to_messages", None)
+                if callable(apply_tags):
+                    new_album_msgs.sort(key=lambda m: (str(m.chat.id), int(m.id)))
+                    apply_tags(new_album_msgs)
+            except Exception as e:
+                logger.debug(f"upload_tag_apply_to_messages failed in _flush_album_keys: {e}")
 
         for chat_id, (max_mid, max_ts) in max_by_chat.items():
             cache.channel_cursor_update(chat_id, last_msg_id=max_mid, last_event_at=max_ts)
@@ -1485,6 +1497,13 @@ class TelegramClientManager:
                 changed = cache.channel_upsert_messages([msg])
                 if changed > 0:
                     _bounded_set(self._indexed_sigs, ck, sig, _MAX_SIG_CACHE)
+                    if not is_edit:
+                        try:
+                            apply_tags = getattr(cache, "upload_tag_apply_to_messages", None)
+                            if callable(apply_tags):
+                                apply_tags([msg])
+                        except Exception as e:
+                            logger.debug(f"upload_tag_apply_to_messages failed in _on_channel_post: {e}")
                 cache.channel_cursor_update(chat_id, last_msg_id=msg_id, last_event_at=now)
                 _bounded_set(self._message_cache, ck, (now, msg), _MAX_MSG_CACHE)
                 cache.message_cache_set(msg)
@@ -1539,8 +1558,14 @@ class TelegramClientManager:
                     by_chat.setdefault(chat.id, []).append(mid)
             for cid, mids in by_chat.items():
                 cache.channel_delete_messages(cid, mids)
+                del_tag = getattr(cache, "upload_tag_delete", None)
                 for mid in mids:
                     ck = f"{cid}:{mid}"
+                    if callable(del_tag):
+                        try:
+                            del_tag(cid, mid)
+                        except Exception as e:
+                            logger.debug(f"upload_tag_delete failed for {ck}: {e}")
                     self._drop_pending_album_item(ck)
                     self._live_msg_cache.pop(ck, None)
                     self._message_cache.pop(ck, None)

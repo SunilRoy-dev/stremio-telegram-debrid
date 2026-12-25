@@ -81,5 +81,23 @@ services:
         value: "0" # Optional monthly outbound bandwidth warning threshold in GB (0 = off)
       - key: MONTHLY_BANDWIDTH_CAP_GB
         value: "0" # Optional monthly outbound bandwidth cap in GB (0 = unlimited)
+      - key: META_PROVIDER
+        value: "auto" # auto | tmdb | cinemeta | tvdb | kitsu | anilist | mal
+      - key: META_FALLBACK_PROVIDER
+        value: "cinemeta" # cinemeta | tmdb | tvdb | kitsu | anilist | mal | none
+      - key: ENABLE_TVDB
+        value: "false" # Optional TheTVDB v4 metadata lookup (requires TVDB_API_KEY)
+      - key: TVDB_API_KEY
+        sync: false # Optional TheTVDB v4 API key (secret)
+      - key: TVDB_PIN
+        sync: false # Optional TheTVDB subscriber PIN (secret)
+      - key: CF_STREAM_MODE
+        value: "off" # off | cloudflare | both (self-hosted Worker proxy)
+      - key: CF_STREAM_URL
+        value: "" # Optional HTTPS URL of your own deployment/cloudflare/worker.js Worker
+      - key: CF_STREAM_SECRET
+        sync: false # Optional HMAC signing secret (min 16 chars when enabled)
+      - key: CF_STREAM_TTL_HOURS
+        value: "24" # Signed Cloudflare stream link lifetime in hours (1-168)
       - key: DATA_DIR
         value: "/app/data"

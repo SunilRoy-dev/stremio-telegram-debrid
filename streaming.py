@@ -286,6 +286,8 @@ def get_stats() -> dict:
 
 
 def _check_api_key(request: Request, api_key: str = "") -> str:
+    if getattr(request.state, "cf_proxy_authed", False):
+        return ""
     actual_key = api_key or request.query_params.get("api_key", "")
     if Config.API_KEY and not hmac.compare_digest(actual_key.encode("utf-8"), Config.API_KEY.encode("utf-8")):
         raise HTTPException(status_code=403, detail="Unauthorized")

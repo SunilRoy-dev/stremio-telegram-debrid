@@ -1,4 +1,7 @@
+import hashlib
+import hmac
 import re
+import time
 import logging
 import urllib.parse
 from datetime import datetime, timezone
@@ -251,6 +254,96 @@ def list_media_overrides_for_imdb(imdb_id: str, media_type: str = "") -> list:
     return out
 
 
+def _coerce_int_opt(val):
+    """Parse an optional integer (rejecting booleans/empty strings), else return None."""
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def get_upload_tags_map() -> dict:
+    """Return {(str(chat_id), int(msg_id)): tag_dict} from cache.upload_tags_map when available."""
+    fn = getattr(cache, "upload_tags_map", None)
+    if not callable(fn):
+        return {}
+    try:
+        raw = fn()
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def get_upload_tag(chat_id, msg_id):
+    """Safely look up a per-upload tag for (chat_id, msg_id)."""
+    fn = getattr(cache, "upload_tag_get", None)
+    if not callable(fn) or chat_id is None or msg_id is None:
+        return None
+    try:
+        mid_int = _coerce_int_opt(msg_id)
+        if mid_int is None:
+            return None
+        res = fn(chat_id, mid_int)
+        return res if isinstance(res, dict) else None
+    except Exception:
+        return None
+
+
+def list_upload_tags_for_id(target_id: str, media_type: str = "", season=None, episode=None) -> list:
+    """Return per-upload tag rows linked to target_id (IMDb or anime ID) via cache.upload_tags_for_id."""
+    fn = getattr(cache, "upload_tags_for_id", None)
+    if not callable(fn) or not target_id:
+        return []
+    try:
+        rows = fn(target_id, media_type=media_type or "", season=season, episode=episode)
+        return [r for r in (rows or []) if isinstance(r, dict)]
+    except TypeError:
+        try:
+            rows = fn(target_id, media_type or "", season, episode)
+            return [r for r in (rows or []) if isinstance(r, dict)]
+        except Exception:
+            return []
+    except Exception:
+        return []
+
+
+def lookup_tag_in_map(tags_map: dict, chat_id, msg_id):
+    """O(1) lookup of a message tag in a preloaded tags_map dict."""
+    if not tags_map or chat_id is None or msg_id is None:
+        return None
+    mid_int = _coerce_int_opt(msg_id)
+    if mid_int is None:
+        return None
+    tag = tags_map.get((str(chat_id), mid_int))
+    return tag if isinstance(tag, dict) else None
+
+
+def merge_tag_and_override(tag, override) -> dict:
+    """Combine per-upload tag and fuzzy media_override, with tag taking precedence per field."""
+    t = tag if isinstance(tag, dict) else {}
+    o = override if isinstance(override, dict) else {}
+    if not t and not o:
+        return {}
+    merged = dict(o)
+    for key in ("title", "poster_url", "description", "media_type", "target_id", "imdb_id", "anime_id"):
+        val = t.get(key)
+        if isinstance(val, str) and val.strip():
+            merged[key] = val.strip()
+    yr = _coerce_int_opt(t.get("year"))
+    if yr is not None:
+        merged["year"] = yr
+    for key in ("season", "episode"):
+        iv = _coerce_int_opt(t.get(key))
+        if iv is not None:
+            merged[key] = iv
+    return merged
+
+
 def parse_media_id(base_meta_id: str) -> tuple:
     """Return (chat_id, msg_ids_str, is_split) from a tgfile_* or tgshow_* id."""
     m_show = _SHOW_ID_RE.match(base_meta_id)
@@ -339,6 +432,135 @@ def build_preview_url(chat_id, msg_ids_str: str, actual_key: str = "", profile: 
         params.append(f"profile={urllib.parse.quote(clean_prof, safe='')}")
     qs = ("?" + "&".join(params)) if params else ""
     return f"{base}/preview/{urllib.parse.quote(str(chat_id), safe='')}/{urllib.parse.quote(str(msg_ids_str), safe=',')}{qs}"
+
+
+_CF_STREAM_KINDS = frozenset({"file", "split", "zip", "subtitle", "hls"})
+
+
+def is_cf_stream_enabled() -> bool:
+    """Return True when Cloudflare Worker stream proxying is configured and active."""
+    mode = str(getattr(Config, "CF_STREAM_MODE", "off") or "off").strip().lower()
+    if mode not in ("cloudflare", "both"):
+        return False
+    cf_url = str(getattr(Config, "CF_STREAM_URL", "") or "").strip().rstrip("/")
+    if not cf_url.lower().startswith("https://") or not safe_https_url(cf_url):
+        return False
+    secret = str(getattr(Config, "CF_STREAM_SECRET", "") or "").strip()
+    return len(secret) >= 16
+
+
+def _cf_sign_prefix(path: str) -> str:
+    """
+    Extract the 4-segment HMAC signing prefix for supported /stream/{kind}/{chat}/{ids}/... paths.
+    Matches deployment/cloudflare/worker.js byte-for-byte.
+    """
+    if not isinstance(path, str) or not path or not path.startswith("/"):
+        return ""
+    if ".." in path or "\\" in path or "\x00" in path:
+        return ""
+    parts = [s for s in path.split("/") if s]
+    if len(parts) < 4 or parts[0] != "stream" or parts[1] not in _CF_STREAM_KINDS:
+        return ""
+    return "/" + "/".join(parts[:4])
+
+
+def sign_cf_stream_url(raw_url: str, ttl_hours: int = None) -> str:
+    """
+    Rewrite a /stream/... origin URL to an HMAC-signed Cloudflare Worker URL.
+    Strips api_key, clamps ttl_hours to 1..168, preserves non-secret query params,
+    and appends e=<exp>&s=<32-hex-hmac>. Returns '' if disabled or path is invalid.
+    """
+    if not is_cf_stream_enabled() or not isinstance(raw_url, str) or not raw_url.strip():
+        return ""
+    parsed = urllib.parse.urlsplit(raw_url.strip())
+    path = parsed.path
+    prefix = _cf_sign_prefix(path)
+    if not prefix:
+        return ""
+    secret = str(getattr(Config, "CF_STREAM_SECRET", "") or "").strip()
+    if len(secret) < 16:
+        return ""
+    cf_base = str(getattr(Config, "CF_STREAM_URL", "") or "").strip().rstrip("/")
+    raw_ttl = getattr(Config, "CF_STREAM_TTL_HOURS", 24) if ttl_hours is None else ttl_hours
+    if isinstance(raw_ttl, bool):
+        ttl = 24
+    else:
+        try:
+            ttl = int(raw_ttl)
+        except (TypeError, ValueError):
+            ttl = 24
+    ttl = max(1, min(168, ttl))
+    exp = int(time.time()) + ttl * 3600
+    sig = hmac.new(
+        secret.encode("utf-8"),
+        f"{prefix}:{exp}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    kept = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+        if k.lower() not in ("api_key", "e", "s")
+    ]
+    kept.append(("e", str(exp)))
+    kept.append(("s", sig))
+    return f"{cf_base}{path}?{urllib.parse.urlencode(kept)}"
+
+
+def apply_cf_stream_mode(streams: list) -> list:
+    """Apply CF_STREAM_MODE ('off' | 'cloudflare' | 'both') to Stremio stream entries."""
+    if not streams:
+        return streams
+    mode = str(getattr(Config, "CF_STREAM_MODE", "off") or "off").strip().lower()
+    if mode == "off" or not is_cf_stream_enabled():
+        return streams
+
+    out = []
+    seen_urls = set()
+    for item in streams:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        raw_url = item.get("url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            out.append(item)
+            continue
+        cf_url = sign_cf_stream_url(raw_url)
+        if not cf_url:
+            if raw_url not in seen_urls:
+                seen_urls.add(raw_url)
+                out.append(item)
+            continue
+
+        cf_item = dict(item)
+        cf_item["url"] = cf_url
+        orig_name = str(cf_item.get("name") or "")
+        if "[CF]" not in orig_name:
+            cf_item["name"] = f"{orig_name} [CF]".strip()
+        orig_title = str(cf_item.get("title") or "")
+        if orig_title and "[CF]" not in orig_title:
+            lines = orig_title.split("\n", 1)
+            if len(lines) == 2:
+                cf_item["title"] = f"{lines[0]}\n[CF] {lines[1]}"
+            else:
+                cf_item["title"] = f"{orig_title} [CF]"
+        if isinstance(item.get("behaviorHints"), dict):
+            bh = dict(item["behaviorHints"])
+            if bh.get("bingeGroup"):
+                bh["bingeGroup"] = f"{bh['bingeGroup']}-cf"
+            cf_item["behaviorHints"] = bh
+
+        if mode == "cloudflare":
+            if cf_url not in seen_urls:
+                seen_urls.add(cf_url)
+                out.append(cf_item)
+        else:
+            if cf_url not in seen_urls:
+                seen_urls.add(cf_url)
+                out.append(cf_item)
+            if raw_url not in seen_urls:
+                seen_urls.add(raw_url)
+                out.append(item)
+    return out
 
 
 def parse_catalog_extra(extra: str) -> dict:
@@ -506,10 +728,11 @@ def group_tg_messages(messages: list) -> list:
     return results
 
 
-def build_show_groups(messages: list) -> list:
+def build_show_groups(messages: list, tags_map: dict = None) -> list:
     """Group video episode messages into series entries with split parts ordered numerically."""
     shows = {}
     seen_msg_keys = set()
+    active_tags = tags_map if isinstance(tags_map, dict) else get_upload_tags_map()
 
     for msg in messages:
         chat = getattr(msg, "chat", None)
@@ -521,19 +744,42 @@ def build_show_groups(messages: list) -> list:
             continue
         seen_msg_keys.add(msg_key)
 
-        fn = get_message_filename(msg)
-        if not fn or not is_video_media(msg, fn):
-            continue
-        season, episode = parse_season_episode(fn)
-        if season is None or episode is None:
+        tag = lookup_tag_in_map(active_tags, chat.id, mid)
+        tag_type = str((tag or {}).get("media_type") or "").strip().lower()
+        if tag_type == "movie":
             continue
 
-        raw_prefix = clean_title_prefix(fn) or fn
-        base_prefix, _ = parse_split_info(raw_prefix)
-        if base_prefix:
-            raw_prefix = base_prefix
-        title = raw_prefix.replace(".", " ").replace("_", " ")
-        title = re.sub(r"\s+", " ", title).strip(" -–—.,([{)]}")
+        fn = get_message_filename(msg)
+        if not is_video_media(msg, fn):
+            continue
+        tag_title = str((tag or {}).get("title") or "").strip()
+        if not fn:
+            if not tag:
+                continue
+            fn = tag_title or f"video_{mid}"
+
+        parsed_s, parsed_e = parse_season_episode(fn)
+        tag_s = _coerce_int_opt((tag or {}).get("season"))
+        tag_e = _coerce_int_opt((tag or {}).get("episode"))
+        season = tag_s if tag_s is not None else parsed_s
+        episode = tag_e if tag_e is not None else parsed_e
+        if tag_type == "series":
+            if season is None:
+                season = 1
+            if episode is None:
+                episode = 1
+        elif season is None or episode is None:
+            continue
+
+        if tag_title:
+            title = tag_title
+        else:
+            raw_prefix = clean_title_prefix(fn) or fn
+            base_prefix, _ = parse_split_info(raw_prefix)
+            if base_prefix:
+                raw_prefix = base_prefix
+            title = raw_prefix.replace(".", " ").replace("_", " ")
+            title = re.sub(r"\s+", " ", title).strip(" -–—.,([{)]}")
         norm = normalize_title(title)
         if not norm:
             continue
@@ -543,12 +789,28 @@ def build_show_groups(messages: list) -> list:
             key,
             {"name": title, "norm": norm, "chat_id": chat.id, "episodes": [], "split_index": {}},
         )
+        if tag:
+            if tag_title:
+                show["name"] = tag_title
+            existing_tag = show.get("_tag") or {}
+            merged_tag = dict(existing_tag)
+            for tkey in ("title", "poster_url", "description", "media_type", "target_id", "imdb_id", "anime_id"):
+                tval = tag.get(tkey)
+                if isinstance(tval, str) and tval.strip() and not merged_tag.get(tkey):
+                    merged_tag[tkey] = tval.strip()
+            tyr = _coerce_int_opt(tag.get("year"))
+            if tyr is not None and not merged_tag.get("year"):
+                merged_tag["year"] = tyr
+            if merged_tag:
+                show["_tag"] = merged_tag
+
         base, part = parse_split_info(fn)
         ep_base = (base or fn).lower()
         size = media_size(msg)
         res = _msg_resolution_hint(msg, fn)
         mime = _explicit_video_mime(msg)
-        year = _msg_year_hint(fn)
+        tag_year = _coerce_int_opt((tag or {}).get("year"))
+        year = tag_year if tag_year is not None else _msg_year_hint(fn)
 
         if part is None:
             show["episodes"].append({

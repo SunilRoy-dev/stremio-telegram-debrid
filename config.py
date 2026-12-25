@@ -1,6 +1,7 @@
 import math
 import os
 import re
+from urllib.parse import urlparse
 
 try:
     from dotenv import load_dotenv
@@ -84,6 +85,44 @@ def _normalize_lang_code(val) -> str:
 
 
 _ALLOWED_MEMORY_MODES = frozenset({"auto", "low", "standard"})
+_ALLOWED_META_PROVIDERS = ("auto", "tmdb", "cinemeta", "tvdb", "kitsu", "anilist", "mal")
+_ALLOWED_META_FALLBACK_PROVIDERS = ("cinemeta", "tmdb", "tvdb", "kitsu", "anilist", "mal", "none")
+_ALLOWED_CF_STREAM_MODES = ("off", "cloudflare", "both")
+_CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+
+
+def _normalize_choice(val, allowed, default: str) -> str:
+    """Return a normalized lowercase choice if present in allowed, otherwise default."""
+    if val is None:
+        return default
+    s = str(val).strip().lower()
+    return s if s in allowed else default
+
+
+def _normalize_cf_stream_url(val) -> str:
+    """Return a normalized https:// URL without userinfo, query, or fragment, or '' if invalid."""
+    if not isinstance(val, str):
+        return ""
+    s = val.strip().rstrip("/")
+    if not s or len(s) > 300 or _CTRL_OR_WS_RE.search(s):
+        return ""
+    if "@" in s or "?" in s or "#" in s:
+        return ""
+    try:
+        parsed = urlparse(s)
+        _ = parsed.port
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return ""
+    return s
 _LOW_MEMORY_THRESHOLD_BYTES = 768 * 1024 * 1024
 _HUGE_CGROUP_LIMIT_SENTINEL = 1 << 50
 _CGROUP_MEMORY_PATHS = (
@@ -166,6 +205,17 @@ class Config:
     ENABLE_GAP_SYNC = _env_bool("ENABLE_GAP_SYNC", "true")
     ENABLE_ANIME_KITSU = _env_bool("ENABLE_ANIME_KITSU", "false")
     PREFERRED_SUB_LANG = _normalize_lang_code(os.getenv("PREFERRED_SUB_LANG") or "")
+    META_PROVIDER = _normalize_choice(os.getenv("META_PROVIDER"), _ALLOWED_META_PROVIDERS, "auto")
+    META_FALLBACK_PROVIDER = _normalize_choice(
+        os.getenv("META_FALLBACK_PROVIDER"), _ALLOWED_META_FALLBACK_PROVIDERS, "cinemeta"
+    )
+    ENABLE_TVDB = _env_bool("ENABLE_TVDB", "false")
+    TVDB_API_KEY = (os.getenv("TVDB_API_KEY") or "").strip()
+    TVDB_PIN = (os.getenv("TVDB_PIN") or "").strip()
+    CF_STREAM_MODE = _normalize_choice(os.getenv("CF_STREAM_MODE"), _ALLOWED_CF_STREAM_MODES, "off")
+    CF_STREAM_URL = _normalize_cf_stream_url(os.getenv("CF_STREAM_URL") or "")
+    CF_STREAM_SECRET = (os.getenv("CF_STREAM_SECRET") or "").strip()
+    CF_STREAM_TTL_HOURS = _env_int("CF_STREAM_TTL_HOURS", 24, min_val=1, max_val=168)
     MONTHLY_BANDWIDTH_WARN_GB = _env_float("MONTHLY_BANDWIDTH_WARN_GB", 0.0, min_val=0.0, max_val=100000.0)
     MONTHLY_BANDWIDTH_CAP_GB = _env_float("MONTHLY_BANDWIDTH_CAP_GB", 0.0, min_val=0.0, max_val=100000.0)
 
@@ -263,7 +313,11 @@ class Config:
             except (ValueError, TypeError):
                 pass
 
-        for attr in ("ADDON_URL", "API_KEY", "API_HASH", "BOT_TOKEN", "USER_SESSION_STRING", "TMDB_API_KEY", "TMDB_LANGUAGE", "TIMEZONE"):
+        for attr in (
+            "ADDON_URL", "API_KEY", "API_HASH", "BOT_TOKEN", "USER_SESSION_STRING",
+            "TMDB_API_KEY", "TMDB_LANGUAGE", "TIMEZONE",
+            "TVDB_API_KEY", "TVDB_PIN", "CF_STREAM_SECRET",
+        ):
             val = getattr(cls, attr, None)
             if isinstance(val, str):
                 stripped = val.strip()
@@ -294,6 +348,14 @@ class Config:
         cls.ENABLE_GAP_SYNC = _to_bool(cls.ENABLE_GAP_SYNC, True)
         cls.ENABLE_ANIME_KITSU = _to_bool(cls.ENABLE_ANIME_KITSU, False)
         cls.PREFERRED_SUB_LANG = _normalize_lang_code(cls.PREFERRED_SUB_LANG)
+        cls.META_PROVIDER = _normalize_choice(cls.META_PROVIDER, _ALLOWED_META_PROVIDERS, "auto")
+        cls.META_FALLBACK_PROVIDER = _normalize_choice(
+            cls.META_FALLBACK_PROVIDER, _ALLOWED_META_FALLBACK_PROVIDERS, "cinemeta"
+        )
+        cls.ENABLE_TVDB = _to_bool(cls.ENABLE_TVDB, False)
+        cls.CF_STREAM_MODE = _normalize_choice(cls.CF_STREAM_MODE, _ALLOWED_CF_STREAM_MODES, "off")
+        cls.CF_STREAM_URL = _normalize_cf_stream_url(cls.CF_STREAM_URL)
+        cls.CF_STREAM_TTL_HOURS = _to_int(cls.CF_STREAM_TTL_HOURS, 24, min_val=1, max_val=168)
         cls.MONTHLY_BANDWIDTH_WARN_GB = _to_float(cls.MONTHLY_BANDWIDTH_WARN_GB, 0.0, min_val=0.0, max_val=100000.0)
         cls.MONTHLY_BANDWIDTH_CAP_GB = _to_float(cls.MONTHLY_BANDWIDTH_CAP_GB, 0.0, min_val=0.0, max_val=100000.0)
         cls.DISABLE_WIZARD = _to_bool(cls.DISABLE_WIZARD, False)
