@@ -994,7 +994,13 @@ def test_hls_master_multiaudio_subtitles_chapters_and_stats(tmp_path, isolated_c
             assert set(s_stats.keys()) >= {"block_cache_items", "block_cache_bytes"}
             assert "/home/" not in json.dumps(s_stats) and "/tmp/" not in json.dumps(s_stats)
 
-        asyncio.run(_run())
+        async def _run_and_close():
+            try:
+                await _run()
+            finally:
+                await hls.close_all_sessions()
+
+        asyncio.run(_run_and_close())
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)

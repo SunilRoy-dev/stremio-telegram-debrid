@@ -2,6 +2,8 @@ import re
 import unicodedata
 from typing import List, Optional, Tuple
 
+from utils import parse_absolute_episode, strip_anime_noise
+
 # Quality constants
 RES_4K = "4K"
 RES_1080P = "1080p"
@@ -210,27 +212,41 @@ class VideoMatcher:
         year: Optional[int] = None,
         season: Optional[int] = None,
         episode: Optional[int] = None,
+        alt_titles: Optional[List[str]] = None,
+        abs_episode: Optional[int] = None,
     ) -> int:
-        combined = f"{filename or ''} {caption or ''}"
+        clean_fn = strip_anime_noise(filename or "")
+        clean_cap = strip_anime_noise(caption or "")
+        combined = f"{clean_fn} {clean_cap}"
         norm_combined = normalize_text(combined)
-        norm_title = normalize_text(title)
 
-        has_title = _has_title_match(norm_title, norm_combined)
-        if not has_title:
-            has_title = _has_title_match(
-                _normalize_compact_apostrophes(title),
-                _normalize_compact_apostrophes(combined),
-            )
+        candidate_titles = [title] if title else []
+        for alt in alt_titles or []:
+            if alt and str(alt).strip():
+                candidate_titles.append(str(alt).strip())
 
-        if not has_title:
+        best_title_score = 0
+        compact_combined = None
+        for cand in candidate_titles:
+            norm_cand = normalize_text(cand)
+            if _has_title_match(norm_cand, norm_combined):
+                best_title_score = 60
+                break
+            if compact_combined is None:
+                compact_combined = _normalize_compact_apostrophes(combined)
+            if _has_title_match(_normalize_compact_apostrophes(cand), compact_combined):
+                best_title_score = 60
+                break
+
+        if best_title_score == 0:
             return 0
 
-        score = 60
+        score = best_title_score
 
         if year is not None:
             # Prefer years extracted from the filename over caption notes when both are present
-            file_years = [int(y) for y in RE_YEAR.findall(filename or "")]
-            cap_years = [int(y) for y in RE_YEAR.findall(caption or "")]
+            file_years = [int(y) for y in RE_YEAR.findall(clean_fn)]
+            cap_years = [int(y) for y in RE_YEAR.findall(clean_cap)]
             found_years = file_years if file_years else cap_years
             if year in found_years:
                 score += 20
@@ -241,8 +257,8 @@ class VideoMatcher:
             else:
                 score -= 10
 
-        se_file_list = extract_season_episode_pairs(filename)
-        se_cap_list = extract_season_episode_pairs(caption)
+        se_file_list = extract_season_episode_pairs(clean_fn)
+        se_cap_list = extract_season_episode_pairs(clean_cap)
 
         if season is not None and episode is not None:
             target = (season, episode)
@@ -250,15 +266,39 @@ class VideoMatcher:
                 score += 20
             elif se_file_list or se_cap_list:
                 return 0
-            elif season == 1:
-                ep_file = extract_standalone_episode(filename)
-                ep_cap = extract_standalone_episode(caption)
-                if ep_file == episode or ep_cap == episode:
-                    score += 20
-                elif ep_file is not None or ep_cap is not None:
-                    return 0
-                else:
-                    score -= 10
+            else:
+                matched_ep = False
+                if abs_episode is not None:
+                    abs_file = parse_absolute_episode(clean_fn)
+                    abs_cap = parse_absolute_episode(clean_cap)
+                    if abs_file == abs_episode or abs_cap == abs_episode:
+                        score += 20
+                        matched_ep = True
+                    elif abs_file is not None or abs_cap is not None:
+                        return 0
+                if not matched_ep:
+                    if season == 1:
+                        ep_file = extract_standalone_episode(clean_fn)
+                        ep_cap = extract_standalone_episode(clean_cap)
+                        if ep_file == episode or ep_cap == episode:
+                            score += 20
+                        elif ep_file is not None or ep_cap is not None:
+                            return 0
+                        else:
+                            score -= 10
+                    else:
+                        score -= 10
+        elif abs_episode is not None:
+            abs_file = parse_absolute_episode(clean_fn)
+            abs_cap = parse_absolute_episode(clean_cap)
+            if abs_file == abs_episode or abs_cap == abs_episode:
+                score += 20
+            elif abs_file is not None or abs_cap is not None:
+                return 0
+            elif (1, abs_episode) in se_file_list or (1, abs_episode) in se_cap_list:
+                score += 20
+            elif se_file_list or se_cap_list:
+                return 0
             else:
                 score -= 10
         elif season is None:

@@ -8,6 +8,7 @@ from config import Config
 import metadata as meta_enricher
 from metadata import SMART_FILTER_OPTIONS
 from tg_client import tg_client_manager
+import utils as _utils
 from utils import (
     SUBTITLE_EXTS,
     behavior_hints,
@@ -62,10 +63,76 @@ _MEDIA_ID_RE = re.compile(r"^tgfile_(?:(splitzip|split|zip)_)?(.+)_(\d+(?:,\d+)*
 _SHOW_ID_RE = re.compile(r"^tgshow_(.+)_(\d+(?:,\d+)*)$")
 _YEAR_HINT_RE = re.compile(r"(?<![A-Za-z0-9])(19\d{2}|20[0-3]\d)(?![A-Za-z0-9])")
 _UNSUPPORTED_HLS_VCODECS = {"av1", "vp9", "av01", "vp09"}
+_FALLBACK_PROFILE_RE = re.compile(r"[^a-z0-9_-]+")
 
 # Backwards-compatible aliases
 _res_tag = res_tag
 _behavior_hints = behavior_hints
+
+
+def safe_https_url(url) -> str:
+    """Return a stripped URL only when it strictly uses https:// with a valid host."""
+    if not isinstance(url, str):
+        return ""
+    cleaned = url.strip()
+    if not cleaned or len(cleaned) > 1000 or not cleaned.lower().startswith("https://"):
+        return ""
+    if any(ord(c) <= 32 or c in ('"', "'", "<", ">") for c in cleaned):
+        return ""
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return ""
+    return cleaned
+
+
+def normalize_profile_safe(raw) -> str:
+    """Sanitize optional watch profile name via cache.normalize_profile when available."""
+    if raw is None:
+        return ""
+    val = str(raw).strip()
+    if not val:
+        return ""
+    fn = getattr(cache, "normalize_profile", None)
+    if callable(fn):
+        try:
+            return str(fn(val) or "").strip()
+        except Exception:
+            return ""
+    cleaned = _FALLBACK_PROFILE_RE.sub("", val.lower())[:32]
+    return "" if cleaned in ("", "default") else cleaned
+
+
+def playback_preset_hint(vcodec: str = "", acodec: str = "", container: str = "", hdr: str = "") -> str:
+    """Return '[Direct-Play]' or '[Modern Player]' when codec metadata is known, else ''."""
+    if not (vcodec or acodec or hdr):
+        return ""
+    fn = getattr(_utils, "is_direct_play_friendly", None)
+    if not callable(fn):
+        return ""
+    try:
+        result = fn(vcodec, acodec, bool(hdr))
+    except Exception:
+        return ""
+    if isinstance(result, tuple) and len(result) >= 2:
+        label = str(result[1] or "").strip()
+        return f"[{label}]" if label else ""
+    if isinstance(result, bool):
+        return "[Direct-Play]" if result else "[Modern Player]"
+    return ""
+
+
+def _normalize_sub_lang_safe(val: str) -> str:
+    if not val:
+        return ""
+    fn = getattr(_utils, "normalize_subtitle_lang", None)
+    if callable(fn):
+        try:
+            res = str(fn(val) or "").strip().lower()
+            if res:
+                return res
+        except Exception:
+            pass
+    return str(val).strip().lower()
 
 
 def msg_date_epoch(msg) -> float:
@@ -248,20 +315,29 @@ async def fetch_messages_by_ids(chat_id, msg_ids_str: str) -> list:
     return [by_id[mid] for mid in msg_id_list if mid in by_id]
 
 
-def stream_qs(actual_key: str, type_str: str = "") -> str:
+def stream_qs(actual_key: str, type_str: str = "", profile: str = "") -> str:
     params = []
     if actual_key:
         params.append(f"api_key={urllib.parse.quote(actual_key, safe='')}")
     if type_str in ("movie", "series"):
         params.append(f"type={type_str}")
+    clean_prof = normalize_profile_safe(profile)
+    if clean_prof:
+        params.append(f"profile={urllib.parse.quote(clean_prof, safe='')}")
     return ("?" + "&".join(params)) if params else ""
 
 
-def build_preview_url(chat_id, msg_ids_str: str, actual_key: str = "") -> str:
+def build_preview_url(chat_id, msg_ids_str: str, actual_key: str = "", profile: str = "") -> str:
     base = (getattr(Config, "ADDON_URL", "") or "").strip().rstrip("/")
     if not base:
         return ""
-    qs = f"?api_key={urllib.parse.quote(actual_key, safe='')}" if actual_key else ""
+    params = []
+    if actual_key:
+        params.append(f"api_key={urllib.parse.quote(actual_key, safe='')}")
+    clean_prof = normalize_profile_safe(profile)
+    if clean_prof:
+        params.append(f"profile={urllib.parse.quote(clean_prof, safe='')}")
+    qs = ("?" + "&".join(params)) if params else ""
     return f"{base}/preview/{urllib.parse.quote(str(chat_id), safe='')}/{urllib.parse.quote(str(msg_ids_str), safe=',')}{qs}"
 
 
@@ -630,12 +706,19 @@ def _resolve_latest_show_meta(meta_id: str, fallback_show_id: str, fallback_show
     return show_id, show_name
 
 
-def build_continue_metas(kind: str, logo_url: str) -> list:
+def build_continue_metas(kind: str, logo_url: str, profile: str = "") -> list:
     metas = []
     seen_ids = set()
     seen_show_names = set()
+    clean_prof = normalize_profile_safe(profile)
     try:
-        items = cache.get_continue_watching(kind, 20)
+        if clean_prof:
+            try:
+                items = cache.get_continue_watching(kind, 20, profile=clean_prof)
+            except TypeError:
+                items = cache.get_continue_watching(kind, 20)
+        else:
+            items = cache.get_continue_watching(kind, 20)
     except Exception:
         items = []
 
@@ -663,9 +746,14 @@ def build_continue_metas(kind: str, logo_url: str) -> list:
                     continue
                 if show_norm:
                     seen_show_names.add(show_norm)
+                ov_poster = ""
+                if not (it.get("show_poster") or it.get("poster")):
+                    ov_row = get_media_override(name)
+                    ov_poster = safe_https_url((ov_row or {}).get("poster_url"))
                 poster = (
                     it.get("show_poster")
                     or it.get("poster")
+                    or ov_poster
                     or _cached_poster_for_title(name, "series")
                     or logo_url
                 )
@@ -679,12 +767,20 @@ def build_continue_metas(kind: str, logo_url: str) -> list:
             else:
                 meta_id = raw_meta_id
                 name = it.get("display_name") or "Unknown file"
-                poster = it.get("poster") or _cached_poster_for_title(name, "series") or logo_url
+                ov_poster = ""
+                if not it.get("poster"):
+                    ov_row = get_media_override(name)
+                    ov_poster = safe_https_url((ov_row or {}).get("poster_url"))
+                poster = it.get("poster") or ov_poster or _cached_poster_for_title(name, "series") or logo_url
                 desc = f"▶ {pct:.0f}% watched · played {play_count}x"
         else:
             meta_id = it.get("meta_id")
             name = it.get("display_name") or "Unknown file"
-            poster = it.get("poster") or _cached_poster_for_title(name, "movie") or logo_url
+            ov_poster = ""
+            if not it.get("poster"):
+                ov_row = get_media_override(name)
+                ov_poster = safe_https_url((ov_row or {}).get("poster_url"))
+            poster = it.get("poster") or ov_poster or _cached_poster_for_title(name, "movie") or logo_url
             desc = f"▶ {pct:.0f}% watched · played {play_count}x"
 
         if not meta_id or meta_id in seen_ids:
@@ -840,6 +936,13 @@ async def find_subtitles_for_video(video_filename: str, api_key: str = "", cache
         if sub_fn and sub_fn.lower().endswith(SUBTITLE_EXTS) and matches_subtitle(video_filename, sub_fn):
             _add_sub(cid, mid, sub_fn)
 
+    pref_raw = (getattr(Config, "PREFERRED_SUB_LANG", "") or "").strip()
+    pref_lang = _normalize_sub_lang_safe(pref_raw) if pref_raw else ""
+    if pref_lang and len(subtitles) > 1:
+        subtitles.sort(
+            key=lambda s: 0 if _normalize_sub_lang_safe(s.get("lang", "")) == pref_lang else 1
+        )
+
     return subtitles
 
 
@@ -978,6 +1081,7 @@ async def build_streams_for_split(
     res_label: str = "",
     cached_messages=None,
     entry_filter=None,
+    profile: str = "",
 ) -> list:
     """
     Build Stremio stream entries for a multi-part file.
@@ -990,13 +1094,13 @@ async def build_streams_for_split(
         return []
 
     parts = _order_split_parts(parts)
-    qs = stream_qs(actual_key, type_str)
+    qs = stream_qs(actual_key, type_str, profile=profile)
     msg_ids = ",".join(str(m.id) for m in parts)
     rtag = res_tag(res_label)
     res_score = get_resolution_score(res_label) if res_label else 0
     container_badge = get_container_badge(base_name, _explicit_video_mime(parts[0]))
     container_suffix = f" · {container_badge}" if container_badge else ""
-    preview_url = build_preview_url(chat_id, msg_ids, actual_key)
+    preview_url = build_preview_url(chat_id, msg_ids, actual_key, profile=profile)
 
     if base_name.lower().endswith(".zip"):
         try:
@@ -1045,6 +1149,8 @@ async def build_streams_for_split(
         hls_plan = get_cached_hls_plan(chat_id, msg_ids)
         hls_diag = extract_hls_diagnostics(hls_plan)
         hls_meta = format_hls_plan_summary(hls_plan)
+        preset_hint = playback_preset_hint(hls_diag["vcodec"], hls_diag["acodec"], container_badge, hls_diag["hdr"])
+        preset_suffix = f" · {preset_hint}" if preset_hint else ""
         hls_ok = hls_diag["hls_supported"]
         warn_line = f"\n⚠ {hls_diag['warning']}" if hls_diag["warning"] else ""
 
@@ -1054,6 +1160,8 @@ async def build_streams_for_split(
             title_meta = f"🎬 HLS combined ({total_parts} parts){container_suffix}"
             if hls_meta:
                 title_meta += f" · {hls_meta}"
+            if preset_suffix:
+                title_meta += preset_suffix
             warn_tag = " ⚠" if not hls_ok else ""
             item = {
                 "name": f"▶ TG Play [HLS · {total_parts} Parts]{rtag}{warn_tag}",
@@ -1075,6 +1183,8 @@ async def build_streams_for_split(
                 master_meta = f"🎧 Multi-Audio HLS ({hls_diag['audio_count']} tracks · {total_parts} parts){container_suffix}"
                 if hls_meta:
                     master_meta += f" · {hls_meta}"
+                if preset_suffix:
+                    master_meta += preset_suffix
                 m_item = {
                     "name": f"▶ TG Play [Multi-Audio HLS · {hls_diag['audio_count']} Tracks]{rtag}{warn_tag}",
                     "title": f"{base_name}\n{master_meta} | 📦 {format_size(total_size)}{warn_line}",
@@ -1099,11 +1209,13 @@ async def build_streams_for_split(
             part_size = media_size(part_msg)
             part_cbadge = get_container_badge(part_fn, _explicit_video_mime(part_msg))
             part_csuf = f" · {part_cbadge}" if part_cbadge else ""
+            part_preset = playback_preset_hint(hls_diag["vcodec"], hls_diag["acodec"], part_cbadge, hls_diag["hdr"])
+            part_psuf = f" · {part_preset}" if part_preset else ""
             url = f"{Config.ADDON_URL}/stream/file/{chat_id}/{part_msg.id}/{urllib.parse.quote(part_fn, safe='')}{qs}"
             p_item = {
                 "name": f"▶ TG Play (Part {idx}/{total_parts}){rtag}",
                 "title": (
-                    f"{part_fn}\n💾 Part {idx} of {total_parts}{part_csuf}{hls_note}{rec_note} | "
+                    f"{part_fn}\n💾 Part {idx} of {total_parts}{part_csuf}{part_psuf}{hls_note}{rec_note} | "
                     f"📦 {format_size(part_size)} (total {format_size(total_size)})"
                 ),
                 "url": url,

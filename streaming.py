@@ -10,7 +10,7 @@ from collections import OrderedDict
 from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Request, HTTPException, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pyrogram.errors import FileReferenceExpired, FloodWait
 
 import cache
@@ -35,10 +35,13 @@ _MAX_CACHED_BLOCKS = 32
 _MAX_SUBTITLE_BYTES = 20 * 1024 * 1024
 _DEFAULT_SUB_CACHE_BYTES = 8 * 1024 * 1024
 _MAX_SUB_CACHE_ITEMS = 16
+_TEXT_SUB_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".sub")
+_VOBSUB_PACK_MAGIC = b"\x00\x00\x01\xba"
 _MAX_SPLIT_PARTS = 32
 _PROBE_FAIL_BACKOFF_S = 60.0
 _block_cache: OrderedDict = OrderedDict()
 _sub_cache: OrderedDict = OrderedDict()
+_sub_enc_cache: OrderedDict = OrderedDict()
 _probe_fail_until: dict = {}
 _background_tasks = set()
 
@@ -97,11 +100,21 @@ def _block_cache_put(key: tuple, data: bytes):
 def _sub_cache_get(key: tuple) -> Optional[bytes]:
     if key in _sub_cache:
         _sub_cache.move_to_end(key)
+        if key in _sub_enc_cache:
+            _sub_enc_cache.move_to_end(key)
         return _sub_cache[key]
     return None
 
 
-def _sub_cache_put(key: tuple, data: bytes):
+def _sub_cache_get_encoding(key: tuple) -> str:
+    enc = _sub_enc_cache.get(key)
+    if enc:
+        _sub_enc_cache.move_to_end(key)
+        return enc
+    return "utf-8"
+
+
+def _sub_cache_put(key: tuple, data: bytes, encoding: Optional[str] = None):
     max_bytes = _sub_cache_max_bytes()
     if not data or max_bytes <= 0 or len(data) > max_bytes:
         return
@@ -109,10 +122,159 @@ def _sub_cache_put(key: tuple, data: bytes):
         _sub_cache.pop(key, None)
     _sub_cache[key] = data
     _sub_cache.move_to_end(key)
+    if encoding:
+        _sub_enc_cache.pop(key, None)
+        _sub_enc_cache[key] = str(encoding)
+        _sub_enc_cache.move_to_end(key)
     total = sum(len(v) for v in _sub_cache.values())
     while (len(_sub_cache) > _MAX_SUB_CACHE_ITEMS or total > max_bytes) and _sub_cache:
-        _, evicted = _sub_cache.popitem(last=False)
+        evicted_key, evicted = _sub_cache.popitem(last=False)
+        _sub_enc_cache.pop(evicted_key, None)
         total -= len(evicted)
+    while len(_sub_enc_cache) > _MAX_SUB_CACHE_ITEMS:
+        _sub_enc_cache.popitem(last=False)
+
+
+def decode_subtitle_to_utf8(raw: bytes) -> Tuple[bytes, str]:
+    """Decode subtitle bytes into clean UTF-8 without BOM and return (utf8_bytes, source_encoding)."""
+    if not raw:
+        return b"", "utf-8"
+
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            text = raw.decode("utf-8-sig", errors="strict")
+            return text.encode("utf-8"), "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
+
+    if len(raw) >= 2 and raw.startswith(b"\xff\xfe") and not raw.startswith(b"\xff\xfe\x00\x00"):
+        try:
+            text = raw[2:].decode("utf-16-le", errors="strict")
+            return text.encode("utf-8"), "utf-16-le"
+        except UnicodeDecodeError:
+            pass
+
+    if len(raw) >= 2 and raw.startswith(b"\xfe\xff"):
+        try:
+            text = raw[2:].decode("utf-16-be", errors="strict")
+            return text.encode("utf-8"), "utf-16-be"
+        except UnicodeDecodeError:
+            pass
+
+    # Detect BOM-less UTF-16 before strict UTF-8 because NUL bytes are valid UTF-8.
+    sample = raw[:4096]
+    if len(sample) >= 4 and len(raw) % 2 == 0 and b"\x00" in sample:
+        even = sample[0::2]
+        odd = sample[1::2]
+        even_null_ratio = even.count(0) / len(even)
+        odd_null_ratio = odd.count(0) / len(odd)
+        candidate = None
+        if odd_null_ratio >= 0.2 and odd_null_ratio > even_null_ratio * 2:
+            candidate = "utf-16-le"
+        elif even_null_ratio >= 0.2 and even_null_ratio > odd_null_ratio * 2:
+            candidate = "utf-16-be"
+        if candidate is not None:
+            try:
+                text = raw.decode(candidate, errors="strict")
+                if text.startswith("\ufeff"):
+                    text = text[1:]
+                return text.encode("utf-8"), candidate
+            except UnicodeDecodeError:
+                pass
+
+    try:
+        text = raw.decode("utf-8", errors="strict")
+        return text.encode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+
+    try:
+        text = raw.decode("cp1252", errors="strict")
+        return text.encode("utf-8"), "cp1252"
+    except UnicodeDecodeError:
+        pass
+
+    text = raw.decode("iso-8859-1", errors="strict")
+    return text.encode("utf-8"), "iso-8859-1"
+
+
+def _get_bandwidth_cap_gb() -> float:
+    raw = getattr(Config, "MONTHLY_BANDWIDTH_CAP_GB", 0)
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return val
+
+
+def check_bandwidth_cap() -> Tuple[bool, dict]:
+    """Return (allowed, info). Blocks only when MONTHLY_BANDWIDTH_CAP_GB > 0 and status == 'cap_exceeded'."""
+    cap_gb = _get_bandwidth_cap_gb()
+    fn = getattr(cache, "get_monthly_bandwidth", None)
+    info: dict = {}
+    if callable(fn):
+        try:
+            res = fn()
+            if isinstance(res, dict):
+                info = res
+        except Exception as e:
+            logger.debug(f"get_monthly_bandwidth failed: {e}")
+            return True, {}
+    if cap_gb > 0.0 and info.get("status") == "cap_exceeded":
+        return False, info
+    return True, info
+
+
+def _bandwidth_exceeded_response(info: Optional[dict] = None) -> JSONResponse:
+    payload = {
+        "detail": (
+            "Monthly outbound bandwidth cap reached. "
+            "Raise MONTHLY_BANDWIDTH_CAP_GB in /configure or wait until next month."
+        ),
+        "action": "Check the bandwidth card in /configure.",
+        "bandwidth": info if isinstance(info, dict) else {},
+    }
+    headers = {
+        "Retry-After": "3600",
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    return JSONResponse(status_code=503, content=payload, headers=headers)
+
+
+def _record_bandwidth_bytes(num_bytes: int) -> None:
+    try:
+        n = int(num_bytes or 0)
+    except (TypeError, ValueError):
+        return
+    if n <= 0:
+        return
+    fn = getattr(cache, "add_bandwidth_bytes", None)
+    if not callable(fn):
+        return
+    try:
+        fn(n)
+    except Exception as e:
+        logger.debug(f"add_bandwidth_bytes failed: {e}")
+
+
+async def _count_stream_bytes(gen, is_internal: bool = False):
+    try:
+        async for chunk in gen:
+            if chunk and not is_internal:
+                _record_bandwidth_bytes(len(chunk))
+            yield chunk
+    finally:
+        if hasattr(gen, "aclose"):
+            try:
+                await gen.aclose()
+            except Exception:
+                pass
 
 
 def get_stats() -> dict:
@@ -455,6 +617,9 @@ def invalidate_message_caches(chat_id, msg_id: int) -> None:
     for k in list(_sub_cache.keys()):
         if len(k) >= 2 and k[0] == chat_str and k[1] == msg_id:
             _sub_cache.pop(k, None)
+    for k in list(_sub_enc_cache.keys()):
+        if len(k) >= 2 and k[0] == chat_str and k[1] == msg_id:
+            _sub_enc_cache.pop(k, None)
     prefix = f"{chat_val}:{msg_id}"
     for k in list(_probe_fail_until.keys()):
         if k == prefix or k.startswith(prefix + ":"):
@@ -579,12 +744,14 @@ def record_play(
     position: int,
     chat_id,
     msg_id,
+    profile: str = "",
 ):
     if request.method != "GET" or request.query_params.get("internal") == "1":
         return
     kind = request.query_params.get("type", "movie")
     if kind not in ("movie", "series"):
         kind = "movie"
+    eff_profile = str(profile or request.query_params.get("profile", "") or "").strip()[:64]
     try:
         event = cache.record_watch(
             file_key=file_key,
@@ -596,6 +763,7 @@ def record_play(
             chat_id=chat_id,
             msg_id=msg_id,
             poster=_cached_poster_for(display_name),
+            profile=eff_profile,
         )
     except Exception as e:
         logger.debug(f"record_watch failed: {e}")
@@ -891,6 +1059,7 @@ async def tg_subtitle_proxy(
         raise HTTPException(status_code=413, detail="Subtitle file exceeds maximum allowed size")
 
     lower = filename.lower()
+    is_text_sub = lower.endswith(_TEXT_SUB_EXTS)
     if lower.endswith(".srt"):
         content_type = "application/x-subrip; charset=utf-8"
     elif lower.endswith(".vtt"):
@@ -903,6 +1072,7 @@ async def tg_subtitle_proxy(
     headers = {
         "Content-Disposition": content_disposition(filename),
         "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "X-Subtitle-Encoding",
         "Cache-Control": "no-cache",
         "X-Content-Type-Options": "nosniff",
         "Content-Length": str(sub_size),
@@ -914,15 +1084,36 @@ async def tg_subtitle_proxy(
     cache_key = (str(chat_id_val), message_id, _media_sig(msg))
     cached = _sub_cache_get(cache_key)
     if cached is not None:
+        if is_text_sub:
+            if lower.endswith(".sub") and cached.startswith(_VOBSUB_PACK_MAGIC):
+                content_type = "application/octet-stream"
+                headers["X-Subtitle-Encoding"] = "binary"
+            else:
+                headers["X-Subtitle-Encoding"] = _sub_cache_get_encoding(cache_key)
         headers["Content-Length"] = str(len(cached))
+        _record_bandwidth_bytes(len(cached))
         return Response(content=cached, media_type=content_type, headers=headers)
 
     logger.info(f"Streaming subtitle '{filename}' (msg {message_id})")
-    content = await _stream_subtitle_bytes(msg, chat_id_val)
-    if not content and sub_size > 0:
+    raw_content = await _stream_subtitle_bytes(msg, chat_id_val)
+    if not raw_content and sub_size > 0:
         raise HTTPException(status_code=502, detail="Failed to retrieve subtitle media")
-    _sub_cache_put(cache_key, content)
+
+    if is_text_sub:
+        if lower.endswith(".sub") and raw_content.startswith(_VOBSUB_PACK_MAGIC):
+            content = raw_content
+            detected_enc = "binary"
+            content_type = "application/octet-stream"
+        else:
+            content, detected_enc = decode_subtitle_to_utf8(raw_content)
+        headers["X-Subtitle-Encoding"] = detected_enc
+        _sub_cache_put(cache_key, content, encoding=detected_enc)
+    else:
+        content = raw_content
+        _sub_cache_put(cache_key, content)
+
     headers["Content-Length"] = str(len(content))
+    _record_bandwidth_bytes(len(content))
     return Response(content=content, media_type=content_type, headers=headers)
 
 
@@ -935,6 +1126,11 @@ async def tg_stream_proxy(
     api_key: str = "",
 ):
     _check_api_key(request, api_key)
+    is_internal = request.query_params.get("internal") == "1"
+    if not is_internal:
+        allowed, bw_info = check_bandwidth_cap()
+        if not allowed:
+            return _bandwidth_exceeded_response(bw_info)
     chat_id_val = _to_int_chat(chat_id)
 
     try:
@@ -966,6 +1162,7 @@ async def tg_stream_proxy(
         start,
         chat_id_val,
         message_id,
+        profile=request.query_params.get("profile", ""),
     )
 
     headers = build_stream_headers(filename, start, end, file_size, is_partial)
@@ -986,7 +1183,7 @@ async def tg_stream_proxy(
 
     logger.info(f"Streaming '{filename}' (bytes {start}-{end}/{file_size}) [{status_code}]")
     return StreamingResponse(
-        stream_telegram_parts(chat_id_val, chunks, start, end),
+        _count_stream_bytes(stream_telegram_parts(chat_id_val, chunks, start, end), is_internal=is_internal),
         status_code=status_code,
         media_type=mime_type,
         headers=headers,
@@ -1002,6 +1199,11 @@ async def tg_split_stream_proxy(
     api_key: str = "",
 ):
     _check_api_key(request, api_key)
+    is_internal = request.query_params.get("internal") == "1"
+    if not is_internal:
+        allowed, bw_info = check_bandwidth_cap()
+        if not allowed:
+            return _bandwidth_exceeded_response(bw_info)
 
     msg_id_list = _parse_msg_ids(message_ids, reject_invalid=False, max_parts=_MAX_SPLIT_PARTS)
     chat_id_val = _to_int_chat(chat_id)
@@ -1046,6 +1248,7 @@ async def tg_split_stream_proxy(
         start,
         chat_id_val,
         msg_id_list[0],
+        profile=request.query_params.get("profile", ""),
     )
 
     mime_type = infer_video_mime(filename, getattr(chunks[0]["media"], "mime_type", None))
@@ -1061,7 +1264,7 @@ async def tg_split_stream_proxy(
         f"Streaming split '{filename}' ({len(chunks)} parts, bytes {start}-{end}/{total_size}) [{status_code}]"
     )
     return StreamingResponse(
-        stream_telegram_parts(chat_id_val, chunks, start, end),
+        _count_stream_bytes(stream_telegram_parts(chat_id_val, chunks, start, end), is_internal=is_internal),
         status_code=status_code,
         media_type=mime_type,
         headers=headers,
@@ -1077,6 +1280,11 @@ async def tg_zip_stream_proxy(
     api_key: str = "",
 ):
     _check_api_key(request, api_key)
+    is_internal = request.query_params.get("internal") == "1"
+    if not is_internal:
+        allowed, bw_info = check_bandwidth_cap()
+        if not allowed:
+            return _bandwidth_exceeded_response(bw_info)
 
     msg_id_list = _parse_msg_ids(message_ids, reject_invalid=False, max_parts=_MAX_SPLIT_PARTS)
     chat_id_val = _to_int_chat(chat_id)
@@ -1123,6 +1331,7 @@ async def tg_zip_stream_proxy(
         start,
         chat_id_val,
         msg_id_list[0],
+        profile=request.query_params.get("profile", ""),
     )
 
     headers = build_stream_headers(filename, start, end, file_size, is_partial)
@@ -1158,7 +1367,7 @@ async def tg_zip_stream_proxy(
         await _ensure_start_block_ready(chat_id_val, chunks, stream_start, stream_end)
         logger.info(f"Streaming stored ZIP entry '{filename}' (raw {stream_start}-{stream_end}) [{status_code}]")
         return StreamingResponse(
-            stream_telegram_parts(chat_id_val, chunks, stream_start, stream_end),
+            _count_stream_bytes(stream_telegram_parts(chat_id_val, chunks, stream_start, stream_end), is_internal=is_internal),
             status_code=status_code,
             media_type=mime_type,
             headers=headers,
@@ -1166,7 +1375,7 @@ async def tg_zip_stream_proxy(
 
     logger.info(f"Streaming compressed ZIP entry '{filename}' (type {target_entry.compress_type})")
     return StreamingResponse(
-        zip_compressed_generator(reader, filename, start, end),
+        _count_stream_bytes(zip_compressed_generator(reader, filename, start, end), is_internal=is_internal),
         status_code=status_code,
         media_type=mime_type,
         headers=headers,

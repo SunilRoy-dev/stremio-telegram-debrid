@@ -15,8 +15,9 @@ import threading
 import unicodedata
 from datetime import datetime, timezone
 from typing import List, Optional
+from urllib.parse import urlsplit
 
-from utils import parse_split_info, get_message_filename
+from utils import parse_split_info, get_message_filename, clean_title_prefix
 
 logger = logging.getLogger("cache")
 
@@ -128,7 +129,7 @@ def _max_cache_entries() -> int:
         return 5000
 
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _PRUNE_INTERVAL_S = 300.0
 _PRUNE_EVERY_WRITES = 100
 _CKPT_INTERVAL_S = 600.0
@@ -142,13 +143,47 @@ _writes_since_ckpt = 0
 _fts_enabled = False
 _overrides_cache: Optional[list] = None
 
+_BW_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+_BW_FLUSH_BYTES = 1024 * 1024  # 1 MB
+_BW_FLUSH_INTERVAL_S = 10.0
+_BYTES_PER_GB = float(1024 ** 3)
+_bw_lock = threading.Lock()
+_pending_bw_bytes: dict = {}
+_last_bw_flush_mono = 0.0
 
 _APOSTROPHE_RE = re.compile(r"['\u2019]+")
 _SEP_RE = re.compile(r"[._\-]+")
 _NON_WORD_SEP_RE = re.compile(r"[\W_]+", re.UNICODE)
 _IMDB_ID_RE = re.compile(r"^tt\d{4,12}$", re.IGNORECASE)
+_ANIME_ID_RE = re.compile(r"^(?:kitsu|anilist|mal):\d{1,12}$", re.IGNORECASE)
+_PROFILE_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_DESC_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_EP_KEY_EXACT_RE = re.compile(r"^(\d{1,4}):(\d{1,5})$")
+_EP_KEY_RANGE_RE = re.compile(r"^(\d{1,4}):(\d{1,5})-(\d{1,5})$")
+_EP_KEY_SEASON_RE = re.compile(r"^(\d{1,4})\*$")
+_EP_VAL_EXACT_RE = re.compile(r"^(\d{1,4}):(\d{1,5})$")
+_EP_VAL_RANGE_RE = re.compile(r"^(\d{1,4}):(\d{1,5})-(\d{1,5})$")
+_EP_VAL_ABS_RE = re.compile(r"^(\d{1,5})$")
+_EP_VAL_ABS_RANGE_RE = re.compile(r"^(\d{1,5})-(\d{1,5})$")
+_EP_VAL_OFFSET_RE = re.compile(r"^(abs:)?([+-]\d{1,5})$", re.IGNORECASE)
 _VIDEO_EXT_RE = re.compile(r"\.(?:mp4|mkv|avi|mov|wmv|flv|webm|ts|m2ts|m4v)$", re.IGNORECASE)
 _SUB_EXT_RE = re.compile(r"\.(?:srt|vtt)$", re.IGNORECASE)
+_NON_VIDEO_EXT_RE = re.compile(
+    r"\.(?:srt|vtt|ass|ssa|sub|idx|sup|nfo|txt|md|json|xml|jpg|jpeg|png|webp|gif|bmp|"
+    r"mp3|flac|aac|m4a|ogg|opus|wav|wma|zip|rar|7z|tar|gz|pdf)$",
+    re.IGNORECASE,
+)
+_RELEASE_TAG_TOKENS = frozenset({
+    "2160p", "1440p", "1080p", "720p", "576p", "480p", "360p", "4k", "8k", "uhd",
+    "sdr", "hdr", "hdr10", "hdr10plus", "dv", "dovi", "remux", "bluray", "bdrip",
+    "brrip", "webrip", "webdl", "web", "dl", "hdrip", "hdtv", "dvdrip", "tvrip",
+    "x264", "x265", "h264", "h265", "hevc", "avc", "av1", "vp9", "10bit", "8bit",
+    "aac", "aac2", "ac3", "eac3", "ddp", "dd5", "dts", "dtshd", "truehd", "atmos",
+    "flac", "mp3", "dual", "multi", "audio", "esub", "msub", "sub", "subs", "eng",
+    "hin", "tam", "tel", "mal", "kan", "jpn", "kor", "spa", "fre", "ger", "ita",
+    "rus", "por", "chi", "ara", "proper", "repack", "extended", "uncut", "unrated",
+})
 _COMPANION_SUB_TAG_RE = re.compile(
     r"(?:[._\- ]+(?:eng|en|en-us|en-gb|english|spa|es|es-419|spanish|fre|fr|fr-fr|french|"
     r"hin|hi|hi-in|hindi|tam|tel|mal|kan|por|pt|pt-br|ger|deu|de|de-de|ita|rus|jpn|kor|"
@@ -297,7 +332,8 @@ def _open_and_migrate(path: str) -> sqlite3.Connection:
                 last_seen REAL,
                 completed INTEGER,
                 seek_count INTEGER NOT NULL DEFAULT 0,
-                bytes_sent INTEGER NOT NULL DEFAULT 0
+                bytes_sent INTEGER NOT NULL DEFAULT 0,
+                profile TEXT NOT NULL DEFAULT ''
             )
         """)
         c.execute("""
@@ -331,7 +367,11 @@ def _open_and_migrate(path: str) -> sqlite3.Connection:
                 year INTEGER,
                 media_type TEXT NOT NULL DEFAULT '',
                 notes TEXT NOT NULL DEFAULT '',
-                updated_at REAL NOT NULL DEFAULT 0
+                updated_at REAL NOT NULL DEFAULT 0,
+                poster_url TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                episode_map TEXT NOT NULL DEFAULT '',
+                anime_id TEXT NOT NULL DEFAULT ''
             )
         """)
         c.execute("""
@@ -343,17 +383,32 @@ def _open_and_migrate(path: str) -> sqlite3.Connection:
                 indexed_count INTEGER NOT NULL DEFAULT 0
             )
         """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS bandwidth_monthly (
+                month TEXT PRIMARY KEY,
+                bytes_sent INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0
+            )
+        """)
 
         # Non-destructive schema migrations for existing DBs
         _ensure_column(c, "channel_messages", "file_unique_id", "TEXT DEFAULT ''")
         _ensure_column(c, "watch_sessions", "seek_count", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(c, "watch_sessions", "bytes_sent", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(c, "watch_sessions", "profile", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(c, "media_overrides", "poster_url", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(c, "media_overrides", "description", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(c, "media_overrides", "episode_map", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(c, "media_overrides", "anime_id", "TEXT NOT NULL DEFAULT ''")
 
         c.execute("CREATE INDEX IF NOT EXISTS idx_kv_expires ON kv_cache (expires)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_kv_ns_expires ON kv_cache (ns, expires)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_chan_date ON channel_messages (chat_id, date DESC, msg_id DESC)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_chan_all_date ON channel_messages (date DESC, msg_id DESC)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_watch_kind_seen ON watch_sessions (kind, last_seen DESC)")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_watch_profile_kind_seen ON watch_sessions (profile, kind, last_seen DESC)"
+        )
         try:
             c.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chan_file_uid ON channel_messages (file_unique_id) "
@@ -440,7 +495,7 @@ def _backup_corrupt_db(path: str):
 
 
 def init(db_path: str = None):
-    global conn, DB_PATH, _last_prune_mono, _writes_since_prune, _last_ckpt_mono, _writes_since_ckpt, _overrides_cache
+    global conn, DB_PATH, _last_prune_mono, _writes_since_prune, _last_ckpt_mono, _writes_since_ckpt, _overrides_cache, _last_bw_flush_mono
     if db_path:
         DB_PATH = db_path
     db_dir = os.path.dirname(DB_PATH)
@@ -464,6 +519,9 @@ def init(db_path: str = None):
         _last_ckpt_mono = now_mono
         _writes_since_ckpt = 0
         _overrides_cache = None
+        with _bw_lock:
+            _pending_bw_bytes.clear()
+            _last_bw_flush_mono = now_mono
         logger.info(f"Persistent cache initialized at {DB_PATH} (fts5={_fts_enabled})")
 
 
@@ -471,6 +529,10 @@ def close():
     global conn, _norm_conn_ref, _norm_conn_gen, _conn_seq, _fts_enabled, _overrides_cache
     with _db_lock:
         if conn is not None:
+            try:
+                _flush_bandwidth_locked()
+            except Exception:
+                pass
             try:
                 conn.commit()
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1306,6 +1368,231 @@ def channel_find_companion_subtitles(base_name: str, chat_id=None, limit: int = 
     return (exact_matches + base_matches)[:safe_limit]
 
 
+_OVERRIDE_SELECT_COLS = (
+    "match_key, title, imdb_id, year, media_type, notes, updated_at, "
+    "poster_url, description, episode_map, anime_id"
+)
+
+
+def _validate_poster_url(raw) -> str:
+    """Validate an optional HTTPS-only poster URL (max 500 chars, no control chars or whitespace)."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("poster_url must be a string")
+    s = raw.strip()
+    if not s:
+        return ""
+    if len(s) > 500:
+        raise ValueError("poster_url must be at most 500 characters")
+    if _CONTROL_CHAR_RE.search(s) or any(ch.isspace() for ch in s):
+        raise ValueError("poster_url must not contain control characters or whitespace")
+    low = s.lower()
+    if "javascript:" in low or not low.startswith("https://"):
+        raise ValueError("poster_url must use https://")
+    parts = urlsplit(s)
+    if parts.scheme.lower() != "https" or not parts.netloc or not parts.hostname:
+        raise ValueError("poster_url must include a valid HTTPS host")
+    if "\\" in parts.netloc or "\\" in parts.path:
+        raise ValueError("poster_url contains invalid path characters")
+    return s
+
+
+def validate_episode_map(raw) -> tuple:
+    """Validate an episode_map (dict, JSON string, or '') and return (canonical_json_str, error_msg)."""
+    if raw is None:
+        return "", ""
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return "", ""
+        if len(s) > 4096:
+            return "", "episode_map exceeds 4096 characters"
+        try:
+            obj = json.loads(s)
+        except Exception:
+            return "", "episode_map must be valid JSON"
+    elif isinstance(raw, dict):
+        obj = raw
+    else:
+        return "", "episode_map must be a JSON object"
+
+    if not isinstance(obj, dict):
+        return "", "episode_map must be a JSON object"
+    if not obj:
+        return "", ""
+
+    cleaned = {}
+    for raw_k, raw_v in obj.items():
+        if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+            return "", "episode_map keys and values must be strings"
+        k = raw_k.strip()
+        v = raw_v.strip()
+        if not k or not v:
+            return "", "episode_map keys and values must not be empty"
+
+        m_exact = _EP_KEY_EXACT_RE.match(k)
+        m_range = _EP_KEY_RANGE_RE.match(k) if not m_exact else None
+        m_season = _EP_KEY_SEASON_RE.match(k) if (not m_exact and not m_range) else None
+
+        if m_exact:
+            s_num, e_num = int(m_exact.group(1)), int(m_exact.group(2))
+            if s_num < 0 or e_num < 1:
+                return "", f"Invalid episode_map key: {k[:40]}"
+            k_canon = f"{s_num}:{e_num}"
+            vm_exact = _EP_VAL_EXACT_RE.match(v)
+            vm_abs = _EP_VAL_ABS_RE.match(v) if not vm_exact else None
+            if vm_exact:
+                ts_num, te_num = int(vm_exact.group(1)), int(vm_exact.group(2))
+                if ts_num < 0 or te_num < 1:
+                    return "", f"Invalid episode_map target for {k_canon}"
+                v_canon = f"{ts_num}:{te_num}"
+            elif vm_abs:
+                abs_num = int(vm_abs.group(1))
+                if abs_num < 1:
+                    return "", f"Invalid absolute episode target for {k_canon}"
+                v_canon = f"{abs_num}"
+            else:
+                return "", f"Invalid episode_map target for {k_canon}: expected 'S:E' or absolute episode"
+        elif m_range:
+            s_num, e1, e2 = int(m_range.group(1)), int(m_range.group(2)), int(m_range.group(3))
+            if s_num < 0 or e1 < 1 or e2 < e1:
+                return "", f"Invalid episode_map range key: {k[:40]}"
+            span = e2 - e1
+            k_canon = f"{s_num}:{e1}-{e2}"
+            vm_range = _EP_VAL_RANGE_RE.match(v)
+            vm_abs_range = _EP_VAL_ABS_RANGE_RE.match(v) if not vm_range else None
+            if vm_range:
+                ts_num, te1, te2 = int(vm_range.group(1)), int(vm_range.group(2)), int(vm_range.group(3))
+                if ts_num < 0 or te1 < 1 or te2 < te1 or (te2 - te1) != span:
+                    return "", f"Invalid episode_map range target for {k_canon}: span must match"
+                v_canon = f"{ts_num}:{te1}-{te2}"
+            elif vm_abs_range:
+                a1, a2 = int(vm_abs_range.group(1)), int(vm_abs_range.group(2))
+                if a1 < 1 or a2 < a1 or (a2 - a1) != span:
+                    return "", f"Invalid episode_map absolute range target for {k_canon}: span must match"
+                v_canon = f"{a1}-{a2}"
+            else:
+                return "", f"Invalid episode_map range target for {k_canon}: expected 'S:E1-E2' or 'ABS1-ABS2'"
+        elif m_season:
+            s_num = int(m_season.group(1))
+            if s_num < 0:
+                return "", f"Invalid episode_map season key: {k[:40]}"
+            k_canon = f"{s_num}*"
+            vm_off = _EP_VAL_OFFSET_RE.match(v)
+            if not vm_off:
+                return "", f"Invalid episode_map offset for {k_canon}: expected '+N', '-N', 'abs:+N', or 'abs:-N'"
+            prefix = (vm_off.group(1) or "").lower()
+            offset_str = vm_off.group(2)
+            v_canon = f"{prefix}{offset_str}"
+        else:
+            return "", f"Invalid episode_map key: {k[:40]}"
+
+        if k_canon in cleaned:
+            return "", f"Duplicate episode_map key: {k_canon}"
+        cleaned[k_canon] = v_canon
+
+    canonical = json.dumps(cleaned, sort_keys=True, separators=(",", ":"))
+    if len(canonical) > 4096:
+        return "", "episode_map exceeds 4096 characters"
+    return canonical, ""
+
+
+def resolve_override_episode(override: dict, season: int, episode: int) -> dict:
+    """Resolve (season, episode) against an override's episode_map (exact > range > season offset)."""
+    unmapped = {
+        "target_season": None,
+        "target_episode": None,
+        "target_abs": None,
+        "mapped": False,
+    }
+    if not isinstance(override, dict):
+        return unmapped
+    if isinstance(season, bool) or isinstance(episode, bool):
+        return unmapped
+    try:
+        s_num = int(season)
+        e_num = int(episode)
+    except (TypeError, ValueError):
+        return unmapped
+    if s_num < 0 or e_num < 1:
+        return unmapped
+
+    raw_map = override.get("episode_map")
+    if not raw_map:
+        return unmapped
+    if isinstance(raw_map, dict):
+        ep_map = raw_map
+    elif isinstance(raw_map, str):
+        try:
+            ep_map = json.loads(raw_map)
+        except Exception:
+            return unmapped
+        if not isinstance(ep_map, dict):
+            return unmapped
+    else:
+        return unmapped
+
+    # 1. Exact S:E match
+    exact_val = ep_map.get(f"{s_num}:{e_num}")
+    if isinstance(exact_val, str):
+        v = exact_val.strip()
+        vm_exact = _EP_VAL_EXACT_RE.match(v)
+        if vm_exact:
+            ts_num, te_num = int(vm_exact.group(1)), int(vm_exact.group(2))
+            if ts_num >= 0 and te_num >= 1:
+                return {"target_season": ts_num, "target_episode": te_num, "target_abs": None, "mapped": True}
+        vm_abs = _EP_VAL_ABS_RE.match(v)
+        if vm_abs:
+            abs_num = int(vm_abs.group(1))
+            if abs_num >= 1:
+                return {"target_season": None, "target_episode": None, "target_abs": abs_num, "mapped": True}
+
+    # 2. Range S:E1-E2 match (prefer narrowest matching span)
+    best_range = None
+    for k, raw_v in ep_map.items():
+        if not isinstance(k, str) or not isinstance(raw_v, str):
+            continue
+        m_range = _EP_KEY_RANGE_RE.match(k.strip())
+        if not m_range:
+            continue
+        ks, e1, e2 = int(m_range.group(1)), int(m_range.group(2)), int(m_range.group(3))
+        if ks == s_num and e1 >= 1 and e1 <= e_num <= e2:
+            span = e2 - e1
+            if best_range is None or span < best_range[0]:
+                best_range = (span, e1, raw_v.strip())
+    if best_range is not None:
+        _, e1, v = best_range
+        delta = e_num - e1
+        vm_range = _EP_VAL_RANGE_RE.match(v)
+        if vm_range:
+            ts_num, te1, te2 = int(vm_range.group(1)), int(vm_range.group(2)), int(vm_range.group(3))
+            target_ep = te1 + delta
+            if ts_num >= 0 and te1 >= 1 and te1 <= target_ep <= te2:
+                return {"target_season": ts_num, "target_episode": target_ep, "target_abs": None, "mapped": True}
+        vm_abs_range = _EP_VAL_ABS_RANGE_RE.match(v)
+        if vm_abs_range:
+            a1, a2 = int(vm_abs_range.group(1)), int(vm_abs_range.group(2))
+            target_abs = a1 + delta
+            if a1 >= 1 and a1 <= target_abs <= a2:
+                return {"target_season": None, "target_episode": None, "target_abs": target_abs, "mapped": True}
+
+    # 3. Season offset S* match
+    season_val = ep_map.get(f"{s_num}*")
+    if isinstance(season_val, str):
+        vm_off = _EP_VAL_OFFSET_RE.match(season_val.strip())
+        if vm_off:
+            is_abs = bool(vm_off.group(1))
+            offset = int(vm_off.group(2))
+            target = e_num + offset
+            if target >= 1:
+                if is_abs:
+                    return {"target_season": None, "target_episode": None, "target_abs": target, "mapped": True}
+                return {"target_season": s_num, "target_episode": target, "target_abs": None, "mapped": True}
+
+    return unmapped
+
+
 def _row_to_override(r) -> dict:
     return {
         "match_key": r[0],
@@ -1315,6 +1602,10 @@ def _row_to_override(r) -> dict:
         "media_type": r[4] or "",
         "notes": r[5] or "",
         "updated_at": float(r[6] or 0.0),
+        "poster_url": (r[7] or "") if len(r) > 7 else "",
+        "description": (r[8] or "") if len(r) > 8 else "",
+        "episode_map": (r[9] or "") if len(r) > 9 else "",
+        "anime_id": (r[10] or "") if len(r) > 10 else "",
     }
 
 
@@ -1325,6 +1616,10 @@ def _validate_override_fields(
     year=None,
     media_type: str = "",
     notes: str = "",
+    poster_url: str = "",
+    description: str = "",
+    episode_map="",
+    anime_id: str = "",
 ) -> tuple:
     norm_key = _norm_text_py(str(match_key or "").strip()[:200])
     if not norm_key:
@@ -1347,7 +1642,47 @@ def _validate_override_fields(
     if clean_type not in ("", "movie", "series"):
         raise ValueError("media_type must be '', 'movie', or 'series'")
     clean_notes = str(notes or "").strip()[:200]
-    return norm_key, clean_title, clean_imdb, clean_year, clean_type, clean_notes
+    clean_poster = _validate_poster_url(poster_url)
+    clean_desc = _DESC_CTRL_RE.sub("", str(description or "")).strip()[:1000]
+    clean_ep_map, ep_err = validate_episode_map(episode_map)
+    if ep_err:
+        raise ValueError(ep_err)
+    clean_anime_id = str(anime_id or "").strip().lower()
+    if clean_anime_id and not _ANIME_ID_RE.match(clean_anime_id):
+        raise ValueError("anime_id must match kitsu:<id>, anilist:<id>, or mal:<id>")
+    return (
+        norm_key,
+        clean_title,
+        clean_imdb,
+        clean_year,
+        clean_type,
+        clean_notes,
+        clean_poster,
+        clean_desc,
+        clean_ep_map,
+        clean_anime_id,
+    )
+
+
+def _load_overrides_cache() -> list:
+    global _overrides_cache
+    if conn is None:
+        return []
+    cached = _overrides_cache
+    if cached is not None:
+        return cached
+    try:
+        with _db_lock:
+            if _overrides_cache is None:
+                rows = conn.execute(
+                    f"SELECT {_OVERRIDE_SELECT_COLS} "
+                    "FROM media_overrides ORDER BY LENGTH(match_key) DESC, updated_at DESC"
+                ).fetchall()
+                _overrides_cache = [_row_to_override(r) for r in rows]
+            return _overrides_cache
+    except Exception as e:
+        logger.debug(f"_load_overrides_cache failed: {e}")
+        return []
 
 
 def override_set(
@@ -1357,11 +1692,35 @@ def override_set(
     year=None,
     media_type: str = "",
     notes: str = "",
+    poster_url: str = "",
+    description: str = "",
+    episode_map="",
+    anime_id: str = "",
 ) -> dict:
-    """Create or update a normalized manual title/IMDb override entry."""
+    """Create or update a normalized manual title/metadata override entry."""
     global _overrides_cache
-    norm_key, clean_title, clean_imdb, clean_year, clean_type, clean_notes = _validate_override_fields(
-        match_key, title=title, imdb_id=imdb_id, year=year, media_type=media_type, notes=notes
+    (
+        norm_key,
+        clean_title,
+        clean_imdb,
+        clean_year,
+        clean_type,
+        clean_notes,
+        clean_poster,
+        clean_desc,
+        clean_ep_map,
+        clean_anime_id,
+    ) = _validate_override_fields(
+        match_key,
+        title=title,
+        imdb_id=imdb_id,
+        year=year,
+        media_type=media_type,
+        notes=notes,
+        poster_url=poster_url,
+        description=description,
+        episode_map=episode_map,
+        anime_id=anime_id,
     )
     updated_at = time.time()
 
@@ -1371,9 +1730,22 @@ def override_set(
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO media_overrides "
-                "(match_key, title, imdb_id, year, media_type, notes, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (norm_key, clean_title, clean_imdb, clean_year, clean_type, clean_notes, updated_at),
+                "(match_key, title, imdb_id, year, media_type, notes, updated_at, "
+                "poster_url, description, episode_map, anime_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    norm_key,
+                    clean_title,
+                    clean_imdb,
+                    clean_year,
+                    clean_type,
+                    clean_notes,
+                    updated_at,
+                    clean_poster,
+                    clean_desc,
+                    clean_ep_map,
+                    clean_anime_id,
+                ),
             )
             conn.commit()
             _overrides_cache = None
@@ -1385,6 +1757,10 @@ def override_set(
                 "media_type": clean_type,
                 "notes": clean_notes,
                 "updated_at": updated_at,
+                "poster_url": clean_poster,
+                "description": clean_desc,
+                "episode_map": clean_ep_map,
+                "anime_id": clean_anime_id,
             }
         except Exception as e:
             _safe_rollback_locked()
@@ -1401,8 +1777,7 @@ def override_get(match_key: str) -> Optional[dict]:
     try:
         with _db_lock:
             row = conn.execute(
-                "SELECT match_key, title, imdb_id, year, media_type, notes, updated_at "
-                "FROM media_overrides WHERE match_key=?",
+                f"SELECT {_OVERRIDE_SELECT_COLS} FROM media_overrides WHERE match_key=?",
                 (norm_key,),
             ).fetchone()
         return _row_to_override(row) if row else None
@@ -1445,7 +1820,7 @@ def override_list(limit: int = 200) -> List[dict]:
     try:
         with _db_lock:
             rows = conn.execute(
-                "SELECT match_key, title, imdb_id, year, media_type, notes, updated_at "
+                f"SELECT {_OVERRIDE_SELECT_COLS} "
                 "FROM media_overrides ORDER BY updated_at DESC, match_key ASC LIMIT ?",
                 (safe_limit,),
             ).fetchall()
@@ -1457,27 +1832,13 @@ def override_list(limit: int = 200) -> List[dict]:
 
 def override_match_text(text: str) -> Optional[dict]:
     """Match normalized exact or token-bounded override key against text (longest match wins)."""
-    global _overrides_cache
     if conn is None or not text:
         return None
     norm_hay = _norm_text_py(text)
     if not norm_hay:
         return None
     padded_hay = f" {norm_hay} "
-    cached = _overrides_cache
-    if cached is None:
-        try:
-            with _db_lock:
-                if _overrides_cache is None:
-                    rows = conn.execute(
-                        "SELECT match_key, title, imdb_id, year, media_type, notes, updated_at "
-                        "FROM media_overrides ORDER BY LENGTH(match_key) DESC, updated_at DESC"
-                    ).fetchall()
-                    _overrides_cache = [_row_to_override(r) for r in rows]
-                cached = _overrides_cache
-        except Exception as e:
-            logger.debug(f"override_match_text failed: {e}")
-            return None
+    cached = _load_overrides_cache()
     for ov in cached:
         key = ov.get("match_key") or ""
         if not key:
@@ -1485,6 +1846,17 @@ def override_match_text(text: str) -> Optional[dict]:
         if key == norm_hay or f" {key} " in padded_hay:
             return dict(ov)
     return None
+
+
+def override_list_for_anime(anime_id: str) -> List[dict]:
+    """Return all overrides linked to the given kitsu:/anilist:/mal: ID using _overrides_cache."""
+    if conn is None or not anime_id:
+        return []
+    clean = str(anime_id).strip().lower()
+    if not _ANIME_ID_RE.match(clean):
+        return []
+    cached = _load_overrides_cache()
+    return [dict(ov) for ov in cached if (ov.get("anime_id") or "") == clean]
 
 
 def show_map_put(chat_id, msg_ids: list, show_meta_id: str, show_name: str):
@@ -1582,6 +1954,14 @@ def _safe_nonneg_int(val, default: int = 0) -> int:
         return default
 
 
+def normalize_profile(profile: str = "") -> str:
+    """Return a normalized lowercase profile slug matching ^[a-z0-9_-]{1,24}$, or '' if invalid."""
+    if not isinstance(profile, str):
+        return ""
+    s = profile.strip().lower()
+    return s if _PROFILE_RE.match(s) else ""
+
+
 def record_watch(
     file_key: str,
     meta_id: str,
@@ -1593,10 +1973,13 @@ def record_watch(
     msg_id=None,
     poster: str = None,
     bytes_sent: int = 0,
+    profile: str = "",
 ) -> dict:
     """Record a byte-range playback position while filtering EOF header probes."""
     if conn is None or not file_key:
         return {"type": None}
+    prof = normalize_profile(profile)
+    session_key = f"p:{prof}:{file_key}" if prof else file_key
     now = time.time()
     position = _safe_nonneg_int(position, 0)
     total_bytes = _safe_nonneg_int(total_bytes, 0)
@@ -1609,7 +1992,7 @@ def record_watch(
                 "SELECT total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, "
                 "display_name, poster, seek_count, bytes_sent "
                 "FROM watch_sessions WHERE file_key=?",
-                (file_key,),
+                (session_key,),
             ).fetchone()
 
             if row is None:
@@ -1622,10 +2005,10 @@ def record_watch(
                 conn.execute(
                     "INSERT INTO watch_sessions (file_key, meta_id, display_name, poster, kind, show_meta_id, "
                     "show_name, show_poster, total_bytes, max_pos, last_pos, play_count, started_at, last_seen, "
-                    "completed, seek_count, bytes_sent) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (file_key, meta_id, display_name, poster, kind, None, None, None,
-                     total_bytes, stored_pos, stored_pos, 1, now, now, 0, 0, delta_bytes),
+                    "completed, seek_count, bytes_sent, profile) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (session_key, meta_id, display_name, poster, kind, None, None, None,
+                     total_bytes, stored_pos, stored_pos, 1, now, now, 0, 0, delta_bytes, prof),
                 )
                 if is_probe:
                     event = {"type": "progress", "probe": True}
@@ -1658,8 +2041,8 @@ def record_watch(
                 if is_probe:
                     conn.execute(
                         "UPDATE watch_sessions SET meta_id=?, display_name=?, poster=?, kind=?, total_bytes=?, "
-                        "bytes_sent=?, last_seen=? WHERE file_key=?",
-                        (meta_id, name, eff_poster, kind, eff_total, cur_bytes_sent, now, file_key),
+                        "bytes_sent=?, last_seen=?, profile=? WHERE file_key=?",
+                        (meta_id, name, eff_poster, kind, eff_total, cur_bytes_sent, now, prof, session_key),
                     )
                     event = {"type": "progress", "probe": True}
                 else:
@@ -1681,9 +2064,9 @@ def record_watch(
                     conn.execute(
                         "UPDATE watch_sessions SET meta_id=?, display_name=?, poster=?, kind=?, total_bytes=?, "
                         "max_pos=?, last_pos=?, play_count=?, started_at=?, last_seen=?, completed=0, "
-                        "seek_count=?, bytes_sent=? WHERE file_key=?",
+                        "seek_count=?, bytes_sent=?, profile=? WHERE file_key=?",
                         (meta_id, name, eff_poster, kind, eff_total, max_pos, position,
-                         play_count or 1, started_at or now, now, cur_seek_count, cur_bytes_sent, file_key),
+                         play_count or 1, started_at or now, now, cur_seek_count, cur_bytes_sent, prof, session_key),
                     )
 
             if kind == "series" and chat_id is not None and msg_id is not None:
@@ -1694,7 +2077,7 @@ def record_watch(
                 if srow and srow[0]:
                     conn.execute(
                         "UPDATE watch_sessions SET show_meta_id=?, show_name=?, kind='series' WHERE file_key=?",
-                        (srow[0], srow[1], file_key),
+                        (srow[0], srow[1], session_key),
                     )
             conn.commit()
         except Exception as e:
@@ -1754,10 +2137,27 @@ def finalize_stale_sessions(idle_seconds: int = _STOP_IDLE) -> list:
     return finalized
 
 
-def get_continue_watching(kind: str = "movie", limit: int = 20) -> list:
+def list_profiles() -> List[str]:
+    """Return sorted distinct non-empty normalized watch profile names."""
+    if conn is None:
+        return []
+    try:
+        with _db_lock:
+            rows = conn.execute(
+                "SELECT DISTINCT profile FROM watch_sessions "
+                "WHERE profile IS NOT NULL AND profile != '' ORDER BY profile ASC"
+            ).fetchall()
+        return sorted({p for p in (normalize_profile(r[0]) for r in rows) if p})
+    except Exception as e:
+        logger.debug(f"list_profiles failed: {e}")
+        return []
+
+
+def get_continue_watching(kind: str = "movie", limit: int = 20, profile: str = "") -> list:
     """Return partially-watched items (0.5% - 95%), deduplicated by show/item, newest first."""
     if conn is None:
         return []
+    prof = normalize_profile(profile)
     if limit is None:
         safe_limit = 20
     else:
@@ -1773,13 +2173,13 @@ def get_continue_watching(kind: str = "movie", limit: int = 20) -> list:
         with _db_lock:
             rows = conn.execute(
                 "SELECT meta_id, display_name, poster, show_meta_id, show_name, show_poster, "
-                "total_bytes, max_pos, play_count, last_seen, kind "
+                "total_bytes, max_pos, play_count, last_seen, kind, profile "
                 "FROM watch_sessions "
-                "WHERE kind=? AND total_bytes > 0 "
+                "WHERE profile=? AND kind=? AND total_bytes > 0 "
                 "AND (CAST(max_pos AS REAL) * 100.0 / total_bytes) >= 0.5 "
                 "AND (CAST(max_pos AS REAL) * 100.0 / total_bytes) <= 95.0 "
                 "ORDER BY last_seen DESC LIMIT ?",
-                (kind, scan_limit),
+                (prof, kind, scan_limit),
             ).fetchall()
         items = []
         seen_ids = set()
@@ -1804,6 +2204,7 @@ def get_continue_watching(kind: str = "movie", limit: int = 20) -> list:
                 "play_count": r[8] or 1,
                 "last_seen": r[9],
                 "kind": r[10],
+                "profile": normalize_profile(r[11] or ""),
             })
             if len(items) >= safe_limit:
                 break
@@ -1939,6 +2340,287 @@ def find_duplicate_messages(limit: int = 100) -> dict:
     }
 
 
+def _current_month_key(month: str = "") -> str:
+    if isinstance(month, str):
+        s = month.strip()
+        if _BW_MONTH_RE.match(s):
+            return s
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def _flush_bandwidth_locked() -> None:
+    """Flush buffered outbound bandwidth bytes while caller holds _db_lock."""
+    global _last_bw_flush_mono
+    if conn is None:
+        return
+    with _bw_lock:
+        if not _pending_bw_bytes:
+            _last_bw_flush_mono = time.monotonic()
+            return
+        snapshot = dict(_pending_bw_bytes)
+        _pending_bw_bytes.clear()
+        _last_bw_flush_mono = time.monotonic()
+    now_wall = time.time()
+    rows = [(m, int(b), now_wall) for m, b in snapshot.items() if b > 0]
+    if not rows:
+        return
+    try:
+        conn.executemany(
+            "INSERT INTO bandwidth_monthly (month, bytes_sent, updated_at) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(month) DO UPDATE SET "
+            "bytes_sent = bandwidth_monthly.bytes_sent + excluded.bytes_sent, "
+            "updated_at = excluded.updated_at",
+            rows,
+        )
+        conn.commit()
+    except Exception as e:
+        _safe_rollback_locked()
+        with _bw_lock:
+            for m, b, _ in rows:
+                _pending_bw_bytes[m] = _pending_bw_bytes.get(m, 0) + b
+        logger.debug(f"flush_bandwidth failed: {e}")
+
+
+def flush_bandwidth() -> None:
+    """Persist buffered monthly outbound bandwidth counters to SQLite."""
+    if conn is None:
+        return
+    with _bw_lock:
+        if not _pending_bw_bytes:
+            return
+    with _db_lock:
+        _flush_bandwidth_locked()
+
+
+def _bandwidth_thresholds() -> tuple:
+    try:
+        from config import Config
+        warn_gb = max(0.0, float(getattr(Config, "MONTHLY_BANDWIDTH_WARN_GB", 0.0) or 0.0))
+        cap_gb = max(0.0, float(getattr(Config, "MONTHLY_BANDWIDTH_CAP_GB", 0.0) or 0.0))
+        if not math.isfinite(warn_gb):
+            warn_gb = 0.0
+        if not math.isfinite(cap_gb):
+            cap_gb = 0.0
+        return warn_gb, cap_gb
+    except Exception:
+        return 0.0, 0.0
+
+
+def get_monthly_bandwidth(month: str = "") -> dict:
+    """Return outbound bandwidth usage and warning/cap status for a UTC month (YYYY-MM)."""
+    m = _current_month_key(month)
+    db_bytes = 0
+    pending_bytes = 0
+    if conn is not None:
+        try:
+            with _db_lock:
+                row = conn.execute(
+                    "SELECT bytes_sent FROM bandwidth_monthly WHERE month=?",
+                    (m,),
+                ).fetchone()
+                db_bytes = _safe_nonneg_int(row[0], 0) if row else 0
+                with _bw_lock:
+                    pending_bytes = _safe_nonneg_int(_pending_bw_bytes.get(m, 0), 0)
+        except Exception as e:
+            logger.debug(f"get_monthly_bandwidth failed: {e}")
+            with _bw_lock:
+                pending_bytes = _safe_nonneg_int(_pending_bw_bytes.get(m, 0), 0)
+    else:
+        with _bw_lock:
+            pending_bytes = _safe_nonneg_int(_pending_bw_bytes.get(m, 0), 0)
+
+    total_bytes = db_bytes + pending_bytes
+    warn_gb, cap_gb = _bandwidth_thresholds()
+    raw_gb = total_bytes / _BYTES_PER_GB
+    if cap_gb > 0.0 and raw_gb >= cap_gb:
+        status = "cap_exceeded"
+    elif warn_gb > 0.0 and raw_gb >= warn_gb:
+        status = "warn"
+    else:
+        status = "ok"
+    return {
+        "month": m,
+        "bytes_sent": int(total_bytes),
+        "gb_sent": round(raw_gb, 4),
+        "warn_gb": round(warn_gb, 4),
+        "cap_gb": round(cap_gb, 4),
+        "status": status,
+    }
+
+
+def add_bandwidth_bytes(n: int, month: str = "") -> int:
+    """Buffer outbound bytes for a UTC month and flush every >= 1 MB or >= 10s."""
+    global _last_bw_flush_mono
+    m = _current_month_key(month)
+    delta = _safe_nonneg_int(n, 0)
+    if delta <= 0:
+        return int(get_monthly_bandwidth(m)["bytes_sent"])
+    should_flush = False
+    with _bw_lock:
+        _pending_bw_bytes[m] = _pending_bw_bytes.get(m, 0) + delta
+        total_pending = sum(_pending_bw_bytes.values())
+        now_mono = time.monotonic()
+        if _last_bw_flush_mono == 0.0:
+            _last_bw_flush_mono = now_mono
+        if total_pending >= _BW_FLUSH_BYTES or (now_mono - _last_bw_flush_mono) >= _BW_FLUSH_INTERVAL_S:
+            should_flush = True
+    if should_flush and conn is not None:
+        flush_bandwidth()
+    return int(get_monthly_bandwidth(m)["bytes_sent"])
+
+
+def _is_video_candidate(kind: str, file_name: str, mime_type: str) -> bool:
+    fname = (file_name or "").strip()
+    if fname and _NON_VIDEO_EXT_RE.search(fname):
+        return False
+    if (kind or "").strip().lower() == "video":
+        return True
+    mime = (mime_type or "").strip().lower()
+    if mime.startswith("video/"):
+        return True
+    return bool(fname and _VIDEO_EXT_RE.search(fname))
+
+
+def _suggested_match_key(file_name: str, caption: str) -> str:
+    source = (file_name or "").strip()
+    if not source and caption:
+        source = str(caption).strip().splitlines()[0].strip()
+    if not source:
+        return ""
+    stem = _VIDEO_EXT_RE.sub("", source).strip()
+    try:
+        from utils import strip_anime_noise
+        stem = strip_anime_noise(stem) or stem
+    except Exception:
+        pass
+    prefix = clean_title_prefix(stem) or stem
+    tokens = _norm_text_py(prefix).split()
+    while tokens and tokens[-1] in _RELEASE_TAG_TOKENS:
+        tokens.pop()
+    return " ".join(tokens)[:120].strip()
+
+
+def _collect_cached_meta_titles_locked(now_wall: float) -> set:
+    titles = set()
+    rows = conn.execute(
+        "SELECT ns, key, value FROM kv_cache "
+        "WHERE ns IN ('meta_tmdb', 'meta_cinemeta', 'meta') "
+        "AND (expires = 0 OR expires > ?)",
+        (now_wall,),
+    ).fetchall()
+    for ns, key, raw_val in rows:
+        key_str = str(key or "").strip()
+        if ns == "meta" and key_str.startswith("tmdbgenres:"):
+            continue
+        try:
+            val = json.loads(raw_val)
+        except Exception:
+            continue
+        if not isinstance(val, dict) or not val:
+            continue
+        if ns == "meta":
+            poster = val.get("poster")
+            if not (isinstance(poster, str) and poster.strip()):
+                continue
+        for field in ("name", "title"):
+            fval = val.get(field)
+            if isinstance(fval, str) and fval.strip():
+                norm = _norm_text_py(fval)
+                if norm:
+                    titles.add(norm)
+        if ns == "meta":
+            parts = key_str.split(":", 3)
+            if len(parts) == 4 and parts[0] in ("movie", "series") and parts[3].strip():
+                norm = _norm_text_py(parts[3])
+                if norm:
+                    titles.add(norm)
+        else:
+            rem = key_str
+            for pfx in ("movie:", "series:"):
+                if rem.lower().startswith(pfx):
+                    rem = rem[len(pfx):].strip()
+                    break
+            if rem and not _IMDB_ID_RE.match(rem):
+                norm = _norm_text_py(rem)
+                if norm:
+                    titles.add(norm)
+    return titles
+
+
+def list_unmatched_media(limit: int = 100) -> List[dict]:
+    """
+    Scan indexed video messages locally (0 Telegram RPCs) and return items matching
+    neither media_overrides nor cached meta_tmdb/meta_cinemeta (or postered meta) entries.
+    Never exposes raw private chat IDs.
+    """
+    if conn is None:
+        return []
+    try:
+        safe_limit = 100 if limit is None else int(limit)
+    except (TypeError, ValueError):
+        safe_limit = 100
+    if safe_limit <= 0:
+        return []
+    safe_limit = min(safe_limit, 500)
+
+    now_wall = time.time()
+    try:
+        overrides = _load_overrides_cache()
+        ov_keys = [ov["match_key"] for ov in overrides if ov.get("match_key")]
+        with _db_lock:
+            cached_titles = _collect_cached_meta_titles_locked(now_wall)
+            rows = conn.execute(
+                "SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date "
+                "FROM channel_messages ORDER BY date DESC, msg_id DESC"
+            ).fetchall()
+    except Exception as e:
+        logger.debug(f"list_unmatched_media failed: {e}")
+        return []
+
+    if not rows:
+        return []
+
+    ch_idx_map = _channel_index_map({str(r[0]) for r in rows})
+    results = []
+    for cid, mid, kind, fname, fsize, mime, caption, date_val in rows:
+        if not _is_video_candidate(kind, fname, mime):
+            continue
+        fname_str = fname or ""
+        caption_str = caption or ""
+        suggested = _suggested_match_key(fname_str, caption_str)
+        norm_hay = _norm_text_py(f"{fname_str} {caption_str}")
+        padded_hay = f" {norm_hay} " if norm_hay else ""
+        padded_sugg = f" {suggested} " if suggested else ""
+
+        matched_override = False
+        for key in ov_keys:
+            if (
+                (norm_hay and (key == norm_hay or f" {key} " in padded_hay))
+                or (suggested and (key == suggested or f" {key} " in padded_sugg))
+            ):
+                matched_override = True
+                break
+        if matched_override:
+            continue
+
+        if suggested and suggested in cached_titles:
+            continue
+
+        results.append({
+            "channel_index": ch_idx_map[str(cid)],
+            "msg_id": int(mid),
+            "file_name": fname_str,
+            "caption": caption_str[:300],
+            "file_size": _safe_nonneg_int(fsize, 0),
+            "date": float(date_val or 0.0),
+            "suggested_match_key": suggested,
+        })
+        if len(results) >= safe_limit:
+            break
+    return results
+
+
 _USER_DATA_VERSION = 1
 _MAX_EXPORT_OVERRIDES = 500
 _MAX_EXPORT_WATCH_SESSIONS = 1000
@@ -1961,13 +2643,14 @@ def export_user_data() -> dict:
         return {"version": _USER_DATA_VERSION, "media_overrides": [], "watch_sessions": [], "show_map": []}
     with _db_lock:
         ov_rows = conn.execute(
-            "SELECT match_key, title, imdb_id, year, media_type, notes, updated_at "
+            f"SELECT {_OVERRIDE_SELECT_COLS} "
             "FROM media_overrides ORDER BY updated_at DESC, match_key ASC LIMIT ?",
             (_MAX_EXPORT_OVERRIDES,),
         ).fetchall()
         ws_rows = conn.execute(
             "SELECT file_key, meta_id, display_name, poster, kind, show_meta_id, show_name, show_poster, "
-            "total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, seek_count, bytes_sent "
+            "total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, "
+            "seek_count, bytes_sent, profile "
             "FROM watch_sessions ORDER BY last_seen DESC LIMIT ?",
             (_MAX_EXPORT_WATCH_SESSIONS,),
         ).fetchall()
@@ -1998,6 +2681,7 @@ def export_user_data() -> dict:
                 "completed": 1 if r[14] else 0,
                 "seek_count": _safe_nonneg_int(r[15], 0),
                 "bytes_sent": _safe_nonneg_int(r[16], 0),
+                "profile": normalize_profile(r[17] or "") if len(r) > 17 else "",
             }
             for r in ws_rows
         ],
@@ -2041,16 +2725,43 @@ def import_user_data(payload: dict) -> dict:
     for idx, item in enumerate(raw_overrides):
         if not isinstance(item, dict):
             raise ValueError(f"media_overrides[{idx}] must be an object")
-        norm_key, clean_title, clean_imdb, clean_year, clean_type, clean_notes = _validate_override_fields(
+        (
+            norm_key,
+            clean_title,
+            clean_imdb,
+            clean_year,
+            clean_type,
+            clean_notes,
+            clean_poster,
+            clean_desc,
+            clean_ep_map,
+            clean_anime_id,
+        ) = _validate_override_fields(
             item.get("match_key", ""),
             title=item.get("title", ""),
             imdb_id=item.get("imdb_id", ""),
             year=item.get("year"),
             media_type=item.get("media_type", ""),
             notes=item.get("notes", ""),
+            poster_url=item.get("poster_url", ""),
+            description=item.get("description", ""),
+            episode_map=item.get("episode_map", ""),
+            anime_id=item.get("anime_id", ""),
         )
         updated_at = _safe_finite_float(item.get("updated_at"), time.time())
-        ov_params.append((norm_key, clean_title, clean_imdb, clean_year, clean_type, clean_notes, updated_at))
+        ov_params.append((
+            norm_key,
+            clean_title,
+            clean_imdb,
+            clean_year,
+            clean_type,
+            clean_notes,
+            updated_at,
+            clean_poster,
+            clean_desc,
+            clean_ep_map,
+            clean_anime_id,
+        ))
 
     ws_params = []
     for idx, item in enumerate(raw_sessions):
@@ -2071,6 +2782,7 @@ def import_user_data(payload: dict) -> dict:
         show_poster = item.get("show_poster")
         show_poster_val = str(show_poster).strip()[:500] if isinstance(show_poster, str) and show_poster.strip() else None
         completed = 1 if bool(item.get("completed")) else 0
+        prof = normalize_profile(item.get("profile") or "")
         ws_params.append((
             file_key,
             str(item.get("meta_id") or "").strip()[:300],
@@ -2089,6 +2801,7 @@ def import_user_data(payload: dict) -> dict:
             completed,
             _safe_nonneg_int(item.get("seek_count"), 0),
             _safe_nonneg_int(item.get("bytes_sent"), 0),
+            prof,
         ))
 
     sm_params = []
@@ -2122,16 +2835,18 @@ def import_user_data(payload: dict) -> dict:
             if ov_params:
                 conn.executemany(
                     "INSERT OR REPLACE INTO media_overrides "
-                    "(match_key, title, imdb_id, year, media_type, notes, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "(match_key, title, imdb_id, year, media_type, notes, updated_at, "
+                    "poster_url, description, episode_map, anime_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     ov_params,
                 )
             if ws_params:
                 conn.executemany(
                     "INSERT OR REPLACE INTO watch_sessions "
                     "(file_key, meta_id, display_name, poster, kind, show_meta_id, show_name, show_poster, "
-                    "total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, seek_count, bytes_sent) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, "
+                    "seek_count, bytes_sent, profile) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     ws_params,
                 )
             if sm_params:
@@ -2163,10 +2878,14 @@ def get_stats() -> dict:
                 "SELECT COUNT(*) FROM kv_cache WHERE expires > 0 AND expires < ?", (now_wall,)
             ).fetchone()[0]
             n_sessions = conn.execute("SELECT COUNT(*) FROM watch_sessions").fetchone()[0]
+            n_profiles = conn.execute(
+                "SELECT COUNT(DISTINCT profile) FROM watch_sessions WHERE profile IS NOT NULL AND profile != ''"
+            ).fetchone()[0]
             n_shows = conn.execute("SELECT COUNT(DISTINCT show_meta_id) FROM show_map").fetchone()[0]
             n_indexed = conn.execute("SELECT COUNT(*) FROM channel_messages").fetchone()[0]
             n_overrides = conn.execute("SELECT COUNT(*) FROM media_overrides").fetchone()[0]
             n_cursors = conn.execute("SELECT COUNT(*) FROM channel_cursors").fetchone()[0]
+        bw = get_monthly_bandwidth()
         db_size = 0
         for suffix in ("", "-wal"):
             p = DB_PATH + suffix
@@ -2179,11 +2898,13 @@ def get_stats() -> dict:
             "cached_entries": n_cache,
             "expired_entries": n_expired,
             "watch_sessions": n_sessions,
+            "profiles_count": n_profiles,
             "tracked_shows": n_shows,
             "indexed_messages": n_indexed,
             "fts_enabled": bool(_fts_enabled),
             "overrides_count": n_overrides,
             "channel_cursors_count": n_cursors,
+            "bandwidth": bw,
             "db_size_bytes": db_size,
             "db_path": DB_PATH,
         }

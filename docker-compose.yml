@@ -11,6 +11,10 @@ services:
     environment:
       - DATA_DIR=/app/data
       - MEMORY_MODE=${MEMORY_MODE:-auto}
+      - ENABLE_ANIME_KITSU=${ENABLE_ANIME_KITSU:-false}
+      - PREFERRED_SUB_LANG=${PREFERRED_SUB_LANG:-}
+      - MONTHLY_BANDWIDTH_WARN_GB=${MONTHLY_BANDWIDTH_WARN_GB:-0}
+      - MONTHLY_BANDWIDTH_CAP_GB=${MONTHLY_BANDWIDTH_CAP_GB:-0}
     volumes:
       # Persistent SQLite cache + wizard config (survives restarts; ensure UID 1000 can write)
       - ./data:/app/data

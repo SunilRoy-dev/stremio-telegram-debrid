@@ -9,6 +9,7 @@ Metadata enrichment for the Telegram Stremio addon.
 """
 
 import re
+import html
 import math
 import time
 import random
@@ -25,7 +26,7 @@ import httpx
 
 import cache
 from config import Config
-from utils import IMDB_ID_RE, clean_title_prefix, parse_split_info
+from utils import IMDB_ID_RE, clean_title_prefix, is_ascii_digits, parse_split_info
 
 logger = logging.getLogger("metadata")
 
@@ -42,9 +43,15 @@ _AUTH_COOLDOWN_S = 300.0
 _MAX_RETRY_AFTER_COOLDOWN_S = 120.0
 _INLINE_RETRY_AFTER_MAX_S = 5.0
 
+_ANIME_PROVIDERS = ("kitsu", "anilist", "mal")
+_ALL_PROVIDERS = ("tmdb", "cinemeta") + _ANIME_PROVIDERS
+
 _PROVIDER_LIMITS = {
     "tmdb": {"concurrency": 3, "min_gap": 0.25},
     "cinemeta": {"concurrency": 2, "min_gap": 0.35},
+    "kitsu": {"concurrency": 2, "min_gap": 0.40},
+    "anilist": {"concurrency": 1, "min_gap": 0.70},
+    "mal": {"concurrency": 1, "min_gap": 0.80},
 }
 
 _RETRYABLE_STATUSES = {500, 502, 503, 504}
@@ -64,10 +71,10 @@ _loop_sems: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _loop_locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _loop_inflight: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
-_provider_last_call = {"tmdb": 0.0, "cinemeta": 0.0}
-_provider_cooldown_until = {"tmdb": 0.0, "cinemeta": 0.0}
-_provider_cooldown_kind = {"tmdb": "", "cinemeta": ""}
-_provider_consec_errors = {"tmdb": 0, "cinemeta": 0}
+_provider_last_call = {p: 0.0 for p in _ALL_PROVIDERS}
+_provider_cooldown_until = {p: 0.0 for p in _ALL_PROVIDERS}
+_provider_cooldown_kind = {p: "" for p in _ALL_PROVIDERS}
+_provider_consec_errors = {p: 0 for p in _ALL_PROVIDERS}
 
 _l1_cache: "OrderedDict[str, tuple]" = OrderedDict()  # key -> (expires_monotonic, value)
 
@@ -265,9 +272,16 @@ async def close_client():
             pass
 
 
-async def _http_get_json(provider: str, url: str, params: dict = None) -> tuple:
+async def _http_request_json(
+    provider: str,
+    method: str,
+    url: str,
+    params: dict = None,
+    json_body: dict = None,
+    headers: dict = None,
+) -> tuple:
     """
-    Protected GET returning (status_code, json_or_none).
+    Protected GET/POST returning (status_code, json_or_none).
     status_code == 0 indicates local cooldown or transport error.
     """
     if _provider_cooldown_remaining(provider) > 0:
@@ -282,7 +296,16 @@ async def _http_get_json(provider: str, url: str, params: dict = None) -> tuple:
 
             await _pace_provider(provider)
             try:
-                resp = await client.get(url, params=params)
+                if method == "POST":
+                    kwargs = {"json": json_body}
+                    if headers:
+                        kwargs["headers"] = headers
+                    resp = await client.post(url, **kwargs)
+                else:
+                    kwargs = {"params": params}
+                    if headers:
+                        kwargs["headers"] = headers
+                    resp = await client.get(url, **kwargs)
             except (httpx.TimeoutException, httpx.TransportError) as e:
                 _stats["errors"] += 1
                 _provider_consec_errors[provider] = _provider_consec_errors.get(provider, 0) + 1
@@ -347,6 +370,27 @@ async def _http_get_json(provider: str, url: str, params: dict = None) -> tuple:
             return status, None
 
     return 0, None
+
+
+async def _http_get_json(provider: str, url: str, params: dict = None, headers: dict = None) -> tuple:
+    """
+    Protected GET returning (status_code, json_or_none).
+    status_code == 0 indicates local cooldown or transport error.
+    """
+    return await _http_request_json(provider, "GET", url, params=params, headers=headers)
+
+
+async def _http_post_json(
+    provider: str,
+    url: str,
+    json_body: dict = None,
+    headers: dict = None,
+) -> tuple:
+    """
+    Protected POST returning (status_code, json_or_none).
+    status_code == 0 indicates local cooldown or transport error.
+    """
+    return await _http_request_json(provider, "POST", url, json_body=json_body, headers=headers)
 
 
 def _consume_task_exc(task: asyncio.Task) -> None:
@@ -935,13 +979,289 @@ async def enrich_batch(
     return {title_lower: info for (title_lower, _), info in paired.items()}
 
 
+_HTML_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ANILIST_MEDIA_QUERY = (
+    "query ($id: Int) { "
+    "Media(id: $id, type: ANIME) { "
+    "id format title { romaji english native } synonyms seasonYear episodes coverImage { large } description "
+    "} }"
+)
+
+
+def parse_anime_id(raw_id: str) -> tuple[str, str, Optional[int], Optional[int]]:
+    """
+    Parse provider-prefixed anime IDs into (provider, ext_id, season, episode).
+    Supports kitsu:123, kitsu:123:25, kitsu:123:2:5, anilist:456:12, mal:789:3 (ASCII digits only).
+    """
+    if not isinstance(raw_id, str):
+        return "", "", None, None
+    parts = raw_id.strip().split(":")
+    if len(parts) not in (2, 3, 4):
+        return "", "", None, None
+    provider = parts[0].lower()
+    ext_id = parts[1]
+    if provider not in _ANIME_PROVIDERS or not is_ascii_digits(ext_id) or int(ext_id) <= 0:
+        return "", "", None, None
+    if len(parts) == 2:
+        return provider, ext_id, None, None
+    if len(parts) == 3:
+        ep_str = parts[2]
+        if not is_ascii_digits(ep_str) or int(ep_str) <= 0:
+            return "", "", None, None
+        return provider, ext_id, 1, int(ep_str)
+    s_str, ep_str = parts[2], parts[3]
+    if not is_ascii_digits(s_str) or not is_ascii_digits(ep_str) or int(ep_str) <= 0:
+        return "", "", None, None
+    return provider, ext_id, int(s_str), int(ep_str)
+
+
+def _clean_anime_description(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _HTML_BR_RE.sub("\n", str(text))
+    cleaned = _HTML_TAG_RE.sub("", cleaned)
+    cleaned = html.unescape(cleaned)
+    return re.sub(r"[ \t]+", " ", cleaned).strip()
+
+
+def _dedupe_alt_titles(primary: str, candidates: list) -> list:
+    out = []
+    seen = set()
+    p_low = (primary or "").strip().lower()
+    if p_low:
+        seen.add(p_low)
+    for item in candidates or []:
+        if not item:
+            continue
+        s = str(item).strip()
+        if not s:
+            continue
+        key = s.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+    return out
+
+
+def _parse_positive_int(val) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        n = int(val)
+        return n if n > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_year_value(raw) -> Optional[int]:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if 1800 <= raw <= 2100 else None
+    s = str(raw).strip()
+    if len(s) >= 4 and s[:4].isascii() and s[:4].isdigit():
+        return int(s[:4])
+    return None
+
+
+async def _fetch_kitsu_meta(ext_id: str) -> tuple:
+    url = f"https://kitsu.io/api/edge/anime/{ext_id}"
+    status, data = await _http_get_json("kitsu", url, headers={"Accept": "application/vnd.api+json"})
+    if status == 404:
+        return {}, "miss"
+    if status != 200 or not isinstance(data, dict):
+        return {}, "transient"
+    node = data.get("data")
+    if not isinstance(node, dict) or not node:
+        return {}, "miss"
+    attrs = node.get("attributes") if isinstance(node.get("attributes"), dict) else {}
+    titles_map = attrs.get("titles") if isinstance(attrs.get("titles"), dict) else {}
+    primary = (
+        attrs.get("canonicalTitle")
+        or titles_map.get("en")
+        or titles_map.get("en_jp")
+        or titles_map.get("ja_jp")
+        or ""
+    ).strip()
+    alt_candidates = list(titles_map.values()) + list(attrs.get("abbreviatedTitles") or []) + [attrs.get("canonicalTitle")]
+    poster_obj = attrs.get("posterImage") if isinstance(attrs.get("posterImage"), dict) else {}
+    poster = poster_obj.get("large") or poster_obj.get("medium") or poster_obj.get("original") or None
+    media_type = "movie" if str(attrs.get("subtype") or "").strip().lower() == "movie" else "series"
+    return {
+        "id": f"kitsu:{ext_id}",
+        "provider": "kitsu",
+        "title": primary,
+        "alt_titles": _dedupe_alt_titles(primary, alt_candidates),
+        "year": _parse_year_value(attrs.get("startDate")),
+        "poster": poster,
+        "description": _clean_anime_description(attrs.get("synopsis") or attrs.get("description") or ""),
+        "episode_count": _parse_positive_int(attrs.get("episodeCount")),
+        "media_type": media_type,
+    }, "ok"
+
+
+async def _fetch_anilist_meta(ext_id: str) -> tuple:
+    body = {"query": _ANILIST_MEDIA_QUERY, "variables": {"id": int(ext_id)}}
+    status, data = await _http_post_json(
+        "anilist",
+        "https://graphql.anilist.co",
+        json_body=body,
+        headers={"Accept": "application/json"},
+    )
+    if status == 404:
+        return {}, "miss"
+    if status != 200 or not isinstance(data, dict):
+        return {}, "transient"
+    data_obj = data.get("data")
+    media = data_obj.get("Media") if isinstance(data_obj, dict) else None
+    if not isinstance(media, dict) or not media:
+        errors = data.get("errors") or []
+        for err in errors:
+            if isinstance(err, dict):
+                err_status = err.get("status")
+                if err_status == 429 or (isinstance(err_status, int) and err_status >= 500):
+                    return {}, "transient"
+        return {}, "miss"
+    t = media.get("title") if isinstance(media.get("title"), dict) else {}
+    primary = (t.get("english") or t.get("romaji") or t.get("native") or "").strip()
+    alt_candidates = [t.get("romaji"), t.get("english"), t.get("native")] + list(media.get("synonyms") or [])
+    cover = media.get("coverImage") if isinstance(media.get("coverImage"), dict) else {}
+    media_type = "movie" if str(media.get("format") or "").strip().upper() == "MOVIE" else "series"
+    return {
+        "id": f"anilist:{ext_id}",
+        "provider": "anilist",
+        "title": primary,
+        "alt_titles": _dedupe_alt_titles(primary, alt_candidates),
+        "year": _parse_year_value(media.get("seasonYear")),
+        "poster": cover.get("large") or None,
+        "description": _clean_anime_description(media.get("description") or ""),
+        "episode_count": _parse_positive_int(media.get("episodes")),
+        "media_type": media_type,
+    }, "ok"
+
+
+async def _fetch_mal_meta(ext_id: str) -> tuple:
+    url = f"https://api.jikan.moe/v4/anime/{ext_id}"
+    status, data = await _http_get_json("mal", url)
+    if status == 404:
+        return {}, "miss"
+    if status != 200 or not isinstance(data, dict):
+        return {}, "transient"
+    item = data.get("data")
+    if not isinstance(item, dict) or not item:
+        return {}, "miss"
+    primary = (item.get("title_english") or item.get("title") or "").strip()
+    extra_titles = [
+        entry.get("title")
+        for entry in (item.get("titles") or [])
+        if isinstance(entry, dict)
+    ]
+    alt_candidates = (
+        [item.get("title"), item.get("title_english"), item.get("title_japanese")]
+        + list(item.get("title_synonyms") or [])
+        + extra_titles
+    )
+    aired = item.get("aired") if isinstance(item.get("aired"), dict) else {}
+    year = _parse_year_value(item.get("year")) or _parse_year_value(aired.get("from"))
+    images = item.get("images") if isinstance(item.get("images"), dict) else {}
+    jpg = images.get("jpg") if isinstance(images.get("jpg"), dict) else {}
+    webp = images.get("webp") if isinstance(images.get("webp"), dict) else {}
+    poster = jpg.get("large_image_url") or jpg.get("image_url") or webp.get("large_image_url") or webp.get("image_url") or None
+    media_type = "movie" if str(item.get("type") or "").strip().lower() == "movie" else "series"
+    return {
+        "id": f"mal:{ext_id}",
+        "provider": "mal",
+        "title": primary,
+        "alt_titles": _dedupe_alt_titles(primary, alt_candidates),
+        "year": year,
+        "poster": poster,
+        "description": _clean_anime_description(item.get("synopsis") or ""),
+        "episode_count": _parse_positive_int(item.get("episodes")),
+        "media_type": media_type,
+    }, "ok"
+
+
+_ANIME_FETCHERS = {
+    "kitsu": _fetch_kitsu_meta,
+    "anilist": _fetch_anilist_meta,
+    "mal": _fetch_mal_meta,
+}
+
+
+async def get_anime_meta(provider: str, ext_id: str) -> dict:
+    """
+    Fetch normalized anime metadata from Kitsu, AniList, or MAL (Jikan) with
+    L1+SQLite 7-day caching, 6-hour negative caching, singleflight, pacing, and cooldowns.
+    Immediately returns {} when Config.ENABLE_ANIME_KITSU is False.
+    """
+    if not getattr(Config, "ENABLE_ANIME_KITSU", False):
+        return {}
+    prov = str(provider or "").strip().lower()
+    eid = str(ext_id or "").strip()
+    if prov not in _ANIME_FETCHERS or not is_ascii_digits(eid) or int(eid) <= 0:
+        return {}
+
+    ns_key = f"anime_meta:{prov}:{eid}"
+    l1_key = f"meta:{ns_key}"
+    hit, val = _l1_get(l1_key)
+    if hit:
+        if val:
+            _stats["hits"] += 1
+        else:
+            _stats["negative_hits"] += 1
+        return val if isinstance(val, dict) else {}
+
+    cached = cache.cache_get("meta", ns_key)
+    if cached is not None:
+        if cached:
+            _stats["hits"] += 1
+            _l1_set(l1_key, cached, 3600)
+            return cached
+        _stats["negative_hits"] += 1
+        _l1_set(l1_key, {}, 600)
+        return {}
+
+    async def _fetch():
+        if not getattr(Config, "ENABLE_ANIME_KITSU", False):
+            return {}
+        _stats["misses"] += 1
+        try:
+            result, state = await _ANIME_FETCHERS[prov](eid)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"get_anime_meta({prov}, {eid}) failed: {_redact(e)}")
+            result, state = {}, "transient"
+
+        if result:
+            cache.cache_set("meta", ns_key, result, META_TTL)
+            _l1_set(l1_key, result, 3600)
+            return result
+        if state == "miss":
+            cache.cache_set("meta", ns_key, {}, NEGATIVE_TTL)
+            _l1_set(l1_key, {}, NEGATIVE_TTL)
+            return {}
+        _l1_set(l1_key, {}, TRANSIENT_NEGATIVE_TTL)
+        return {}
+
+    try:
+        return await _singleflight(l1_key, _fetch)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug(f"get_anime_meta singleflight({prov}, {eid}) failed: {_redact(e)}")
+        return {}
+
+
 def get_stats() -> dict:
     """Return safe, non-secret metadata provider health/cache telemetry."""
     return {
         "tmdb_configured": bool(Config.TMDB_API_KEY),
+        "anime_enabled": bool(getattr(Config, "ENABLE_ANIME_KITSU", False)),
         "provider_cooldown_s": {
             p: round(_provider_cooldown_remaining(p), 1)
-            for p in ("tmdb", "cinemeta")
+            for p in _ALL_PROVIDERS
         },
         "l1_cache_entries": len(_l1_cache),
         "hits": _stats["hits"],

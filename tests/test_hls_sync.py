@@ -15,6 +15,7 @@ import socket
 import subprocess
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -412,7 +413,14 @@ def hls_server(isolated_cache, monkeypatch):
     orig_api_key = Config.API_KEY
     Config.API_KEY = ""
 
-    app = FastAPI()
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await hls.close_all_sessions()
+
+    app = FastAPI(lifespan=_lifespan)
     app.include_router(streaming.router)
     app.include_router(hls.router)
 

@@ -249,6 +249,9 @@ def _query_suffix(actual_key: str, request: Request, audio_idx: Optional[int] = 
     kind = request.query_params.get("type", "")
     if kind in ("movie", "series"):
         qs_parts.append(f"type={kind}")
+    profile = str(request.query_params.get("profile", "") or "").strip()[:64]
+    if profile:
+        qs_parts.append(f"profile={urllib.parse.quote(profile, safe='')}")
     return ("?" + "&".join(qs_parts)) if qs_parts else ""
 
 
@@ -3007,6 +3010,11 @@ async def hls_audio_segment(
     if await request.is_disconnected():
         return Response(status_code=499)
 
+    from streaming import check_bandwidth_cap, _bandwidth_exceeded_response, _record_bandwidth_bytes
+    allowed, bw_info = check_bandwidth_cap()
+    if not allowed:
+        return _bandwidth_exceeded_response(bw_info)
+
     local_base = _local_base_from_request(request)
     plan = await get_hls_plan(chat_id, message_ids, local_base)
     _ensure_hls_supported(plan)
@@ -3029,6 +3037,7 @@ async def hls_audio_segment(
 
     data = await _produce_segment(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=True)
     _schedule_prefetch(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=True)
+    _record_bandwidth_bytes(len(data))
 
     return Response(
         content=data,
@@ -3105,7 +3114,9 @@ async def hls_subtitle_vtt(
     if await request.is_disconnected():
         return Response(status_code=499)
 
+    from streaming import _record_bandwidth_bytes
     data = await _get_subtitle_vtt(plan, sub_idx, local_base)
+    _record_bandwidth_bytes(len(data))
     return Response(
         content=data,
         media_type="text/vtt; charset=utf-8",
@@ -3150,6 +3161,11 @@ async def hls_segment(
     if await request.is_disconnected():
         return Response(status_code=499)
 
+    from streaming import check_bandwidth_cap, _bandwidth_exceeded_response, _record_bandwidth_bytes, record_play
+    allowed, bw_info = check_bandwidth_cap()
+    if not allowed:
+        return _bandwidth_exceeded_response(bw_info)
+
     _parse_audio_idx_param(request)
     local_base = _local_base_from_request(request)
     plan = await get_hls_plan(chat_id, message_ids, local_base)
@@ -3169,7 +3185,6 @@ async def hls_segment(
     fg_key = _seg_cache_key(plan, audio_idx, part_idx, seg_idx, audio_only=False)
     _cancel_stale_prefetch(scope_key, keep_seg_key=fg_key)
 
-    from streaming import record_play
     t0, _ = part["segments"][seg_idx]
     elapsed = part["offset_time"] + max(0.0, t0 - float(part.get("start_time") or 0.0))
     total_dur = plan["total_duration"] or 1.0
@@ -3185,10 +3200,12 @@ async def hls_segment(
         virtual_pos,
         chat_val,
         plan["parts"][0]["msg_id"],
+        profile=request.query_params.get("profile", ""),
     )
 
     data = await _produce_segment(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=False)
     _schedule_prefetch(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=False)
+    _record_bandwidth_bytes(len(data))
 
     return Response(
         content=data,

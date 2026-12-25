@@ -62,6 +62,16 @@ def isolated_config(tmp_path, monkeypatch, isolated_cache):
     wizard._failed_logins.clear()
     wizard._global_failed_logins.clear()
     wizard._logged_setup_token_id = None
+    try:
+        from tg_client import tg_client_manager
+        tg_client_manager._flood_wait_mono = 0.0
+        tg_client_manager._flood_wait_until = 0.0
+        tg_client_manager._cooldown_reason = ""
+        tg_client_manager._consecutive_floods = 0
+        tg_client_manager._flood_streak = 0
+        tg_client_manager._clean_rpcs_since_flood = 0
+    except Exception:
+        pass
 
 
 def test_config_store_atomic_write_and_password_hashing(isolated_config):

@@ -73,5 +73,13 @@ services:
         value: "true"
       - key: MEMORY_MODE
         value: "auto" # auto | low | standard (use "low" for 512 MB free tier)
+      - key: ENABLE_ANIME_KITSU
+        value: "false" # Optional anime metadata lookup via Kitsu (off by default)
+      - key: PREFERRED_SUB_LANG
+        value: "" # Optional 2-3 lowercase subtitle language code (e.g. en, hi, jpn)
+      - key: MONTHLY_BANDWIDTH_WARN_GB
+        value: "0" # Optional monthly outbound bandwidth warning threshold in GB (0 = off)
+      - key: MONTHLY_BANDWIDTH_CAP_GB
+        value: "0" # Optional monthly outbound bandwidth cap in GB (0 = unlimited)
       - key: DATA_DIR
         value: "/app/data"

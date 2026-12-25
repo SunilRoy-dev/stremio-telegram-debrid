@@ -35,15 +35,18 @@ Found a bug, or is something in this guide confusing? Please open an Issue. Pull
 - **Shows new uploads right away** — as soon as you upload a video to your channel, the addon notices it automatically and makes it searchable right away without constantly poking Telegram.
 - **Recently Added & simple filters** — see your newest uploads first, filter by quality (`4K`, `1080p`, `720p`, `480p`), file type (`MKV`, `MP4`), split videos, or sort by **Newest** or **By Size**. If you add more than one channel, you also get separate rows for each one (`Channel 1`, `Channel 2`, ...).
 - **Smarter, faster search** — finds files even with small typos, accents, hyphens, or apostrophes, and never freezes waiting for poster lookups.
-- **Fix wrong titles yourself** — if a personal video gets the wrong poster or title, set the right name, year, or ID straight from `/configure`.
-- **Smooth playback for big split videos** — videos uploaded in parts (over Telegram's 2GB / 4GB limit) appear as both **one combined video** (with audio and video properly in sync, audio language switching when there are multiple tracks, built-in subtitles, and chapters when available) and as **separate parts** (`Part 1`, `Part 2`, ...), with helpful warning badges for tricky formats like AV1/VP9 or ZIP/raw splits.
-- **Browser preview & player page** — open a video's preview page directly in your browser when you want a quick check or stream outside Stremio.
-- **Duplicate-file finder & backup/restore** — spot duplicate uploads in your local index without extra Telegram requests, and back up or restore your title fixes and watch history anytime (no passwords or tokens included).
+- **Fix wrong titles, posters & episode numbers** — if a video gets the wrong poster, title, or episode order, set the right name, year, ID, custom poster, short description, or episode numbers straight from `/configure`.
+- **Match tester & quick-fix for unmatched files** — paste any filename or caption into **"Why didn't this match?"** to see how the addon reads it, and fix unmatched or missing-poster files with one click.
+- **Optional anime support (off by default)** — turn on Kitsu anime lookup in `/configure` if you organize anime (you can also link `kitsu:`, `anilist:`, or `mal:` IDs directly in an override). Refresh or reinstall the addon in Stremio once after turning it on.
+- **Smooth playback for big split videos** — videos uploaded in parts (over Telegram's 2GB / 4GB limit) appear as both **one combined video** (with audio and video in sync, audio language switching when there are multiple tracks, built-in subtitles, and chapters when available) and as **separate parts** (`Part 1`, `Part 2`, ...), with quick badges showing which stream fits your device and warning you about tricky formats like AV1/VP9 or ZIP/raw splits.
+- **Browser preview player** — open a video directly in your browser to watch outside Stremio, with speed controls, keyboard shortcuts, resume, an **Up Next** button, and track details.
+- **Duplicate-file finder & backup/restore** — spot duplicate uploads in your library without extra Telegram requests, and back up or restore your title fixes and watch history anytime (no passwords or tokens included).
 - **512 MB low-memory mode** — runs comfortably on small free-tier servers by automatically trimming caches and buffers (or force `low` mode inside `/configure`).
 - **Videos grouped cleanly** — episodes and multi-part files stay grouped under one card in the right order (`Part 1` to `Part 10`), instead of cluttering your screen as loose files.
 - **Posters and titles in your language** — add a free TMDB key and pick your language (like `hi-IN` or `es-ES`) to load posters, titles, and descriptions in that language.
-- **Automatic subtitles** — upload a `.srt` or `.vtt` file next to your video and it shows up automatically in Stremio's subtitle menu.
-- **Continue Watching & optional play logs** — remembers where you paused across restarts and can optionally post play, seek, and stop logs to a Telegram channel you pick.
+- **Automatic subtitles that display cleanly** — upload a `.srt` or `.vtt` file next to your video and it shows up automatically in Stremio's subtitle menu. Older subtitle files with messy text encoding are cleaned up automatically, and you can pick a preferred subtitle language.
+- **Continue Watching, family profiles & play logs** — remembers where you paused across restarts, supports separate watch profiles when sharing one addon with family, and can optionally post play, seek, and stop logs to a Telegram channel you pick.
+- **Monthly bandwidth meter & optional cap** — see how much data your addon has streamed this month inside `/configure`, get a clear warning before hitting your host's limit, or set a monthly GB cap.
 - **Built-in account safety** — automatically paces requests, slows down when Telegram is busy, remembers past lookups so it doesn't ask twice, and safely groups multi-file uploads so your account stays protected.
 - **Optional visitor rate limit** — off by default for personal use. Sharing your link with friends? Turn on one switch so nobody uses up all the bandwidth.
 
@@ -152,15 +155,18 @@ The easiest way to set up and manage everything — no editing config files need
 
 **Handy tools inside `/configure`:**
 
-- **Live status & health card:** see how many videos are indexed, whether fast search and video stitching are ready, when each channel was last updated, and if Telegram asked the addon to slow down.
-- **Manual title & IMDb overrides:** fix the name, year, type, or ID of any personal video or tricky filename.
+- **Status alert banner:** explains in plain English if a Telegram session expired, Telegram asked for a short pause, pacing slowed down automatically, or your monthly bandwidth warning/cap was reached — along with what to do next.
+- **Live status & health card:** see how many videos are indexed, whether fast search and video stitching are ready, when each channel was last updated, and your **monthly outbound bandwidth** usage against any warning or cap you set.
+- **Manual title, poster, anime & episode overrides:** fix the name, year, type, IMDb/anime ID (`kitsu:`, `anilist:`, `mal:`), custom poster link (`https://`), short description, or season/episode numbers of any video.
+- **Match tester ("Why didn't this match?"):** test a filename and caption locally to see the parsed title, season/episode, cleaned tags, media badges, override remap, and match score — with zero Telegram requests.
+- **Unmatched / no-poster files quick-fix:** spot files that didn't match or are missing a poster and click **Add Override** to pre-fill the form right away.
 - **Clear search cache:** refreshes search results right away **without** wiping your watch history, Continue Watching, saved videos, or title fixes.
 - **Resync channels:** checks for any uploads missed while your server was offline (with a safe cooldown so it can't be spammed).
 - **Clear persistent cache:** full reset of cached data and history (keeps you logged in).
 - **Duplicate uploads finder:** checks your local index for matching duplicate files (name + size) without contacting Telegram.
 - **Backup & restore title fixes / watch history:** save or restore your manual overrides, watch progress, and series mapping as a secret-free JSON file.
 - **Export / import basic settings:** download or upload your tuning settings as a small file to reuse on another server — passwords, keys, tokens, and channel IDs are **never** included.
-- **Advanced & safety settings (Section 6):** adjust pacing, search speed limit, memory mode (`auto` / `low` for 512 MB hosts / `standard`), separate channel rows, album grouping, and gap sync — the defaults are already safe for most people.
+- **Advanced & safety settings (Section 6):** adjust pacing, search speed limit, memory mode (`auto` / `low` for 512 MB hosts / `standard`), optional Kitsu anime lookup (off by default), preferred subtitle language, monthly bandwidth warning/cap, separate channel rows, album grouping, and gap sync — the defaults are already safe for most people.
 
 > [!TIP]
 > **Uploaded a new video?** It shows up automatically right away. If you ever want to refresh older cached results, click **Clear search cache** (your watch history stays safe). If your server was offline during an upload, click **Resync channels**.
@@ -417,6 +423,10 @@ Settings saved in `/configure` override environment variables. Items marked `(en
 | `ALBUM_DEBOUNCE_S` | No | `0.75` (`0.0–5.0`) | Coalesce window for `media_group_id` SQLite writes (flushed on search/recent/stop). |
 | `ENABLE_GAP_SYNC` | No | `true` | One-shot cooldown-gated `sync_channels(force=False)` on message ID gaps. |
 | `MEMORY_MODE` | No | `auto` (`auto`/`low`/`standard`) | Memory tuning profile (`low` for 512 MB hosts such as Render free tier; `auto` detects low-RAM containers). |
+| `ENABLE_ANIME_KITSU` | No | `false` | Optional anime metadata lookup via Kitsu (off by default). |
+| `PREFERRED_SUB_LANG` | No | `""` | Optional preferred subtitle language code (2–3 lowercase letters, e.g. `en`, `hi`, `jpn`). |
+| `MONTHLY_BANDWIDTH_WARN_GB` | No | `0` (`0–100000`) | Monthly outbound bandwidth warning threshold in GB (`0` = disabled). |
+| `MONTHLY_BANDWIDTH_CAP_GB` | No | `0` (`0–100000`) | Optional monthly outbound bandwidth cap in GB (`0` = unlimited). |
 | `DATA_DIR` | No | `./data` | `(env only)` Persistent directory for SQLite DB and `config.json`. |
 | `PORT` | No | `7860` (`1–65535`) | `(env only)` HTTP listen port. |
 | `AUTO_UPDATE` | No | `false` | `(env only)` Pull latest repo code on Docker restart (fails open). |
@@ -426,11 +436,11 @@ Settings saved in `/configure` override environment variables. Items marked `(en
 
 ### Key HTTP endpoints
 
-- **Stremio:** `GET /manifest.json` (and `/<API_KEY>/manifest.json`), `GET /catalog/{type}/{id}[/{extra}].json`, `GET /meta/{type}/{id}.json`, `GET /stream/{type}/{id}.json`, `GET /subtitles/{type}/{id}.json` — all return `Cache-Control: no-store` and `cacheMaxAge: 0`.
-- **Browser preview:** `GET /preview/{chat}/{msg_id}` (and split/HLS variants under `/preview/...`) — lightweight browser preview/player page.
+- **Stremio:** `GET /manifest.json` (and `/<API_KEY>/manifest.json`), `GET /catalog/{type}/{id}[/{extra}].json`, `GET /meta/{type}/{id}.json`, `GET /stream/{type}/{id}.json`, `GET /subtitles/{type}/{id}.json` — all return `Cache-Control: no-store` and `cacheMaxAge: 0`. Append `?profile=<name>` on catalog/meta/stream/preview routes for separate watch-progress profiles (default `""` keeps legacy keys).
+- **Browser preview:** `GET /preview/{chat}/{msg_id}` (and split/HLS variants under `/preview/...`) — browser preview player with keyboard shortcuts (`Space`, `Left`/`Right`, `F`, `M`, `N`), `0.5x–2x` speed, `localStorage` resume, **Up Next**, subtitles, track details, and plain-English `503` notices.
 - **Health & metrics:**
-  - `GET /health` — unauthenticated liveness/degraded JSON (`ffmpeg_available`, `effective_rpc_gap`, `backoff_warning`, `backoff_message`, plus `Retry-After` during cooldowns; no secrets, paths, channel IDs, or filenames).
-  - `GET /status` — API-key protected when `API_KEY` is set; adds `hls`, `streaming`, `metadata`, sanitized per-channel cursor summaries, `fts_enabled`, and `overrides_count`.
+  - `GET /health` — unauthenticated liveness/degraded JSON (`ffmpeg_available`, `effective_rpc_gap`, `backoff_warning`, `backoff_message`, `telegram_alert`, `bandwidth`, plus `Retry-After` during cooldowns; no secrets, paths, channel IDs, or filenames).
+  - `GET /status` — API-key protected when `API_KEY` is set; adds `hls`, `streaming`, `metadata`, sanitized per-channel cursor summaries, `fts_enabled`, `overrides_count`, `telegram_alert`, and `bandwidth`.
 - **HLS multi-part streaming (`hls.py`):**
   - `GET /stream/hls/{chat}/{ids}/playlist.m3u8[?a=<idx>]` — media playlist (`#EXTINF:`) with optional audio-track selection (`a=0` default).
   - `GET /stream/hls/{chat}/{ids}/master.m3u8` — `#EXT-X-VERSION:4` master playlist with `#EXT-X-MEDIA` audio & text subtitle renditions (linked as an extra stream entry when >1 audio track exists).
@@ -440,13 +450,13 @@ Settings saved in `/configure` override environment variables. Items marked `(en
   - `GET /stream/hls/{chat}/{ids}/subs/{sub_idx}.m3u8` & `.vtt` — offset-aligned WebVTT subtitle extraction across parts.
   - `GET /stream/hls/{chat}/{ids}/chapters.json` — chapter markers from MP4 `moov/udta/chpl`, MKV EBML `Chapters` (`0x1043A770`), or `ffprobe -show_chapters`.
 - **Wizard API (`wizard.py`, auth-protected + CSRF-protected mutations):**
-  - `GET /configure/health`, `POST /configure/clear-search-cache`, `POST /configure/clear-cache`, `POST /configure/resync` (429 + `Retry-After` during cooldown), `POST /configure/test`, `GET/POST /configure/overrides`, `DELETE /configure/overrides/{match_key}`, `GET /configure/export` (strict non-secret `EXPORTABLE_KEYS` allowlist), `POST /configure/import` (64 KB max, drops unknown/secret keys), `GET /configure/duplicates` (local index duplicate scan, 0 Telegram RPCs), `GET /configure/backup` (secret-free overrides/watch-history JSON), `POST /configure/restore` (2 MB max, validated restore).
+  - `GET /configure/health` (includes `bandwidth` monthly usage and plain-English `alert`), `POST /configure/clear-search-cache`, `POST /configure/clear-cache`, `POST /configure/resync` (429 + `Retry-After` during cooldown), `POST /configure/test`, `GET/POST /configure/overrides` (accepts optional `poster_url` (`https://`, max 500), `description` (max 1000), `episode_map` (JSON, max 4096), and `anime_id` (`kitsu:`/`anilist:`/`mal:`)), `DELETE /configure/overrides/{match_key}`, `POST /configure/match-test` (local match debugger, 64 KB max, 0 Telegram/provider RPCs), `GET /configure/unmatched` (unmatched / no-poster local index list, 0 Telegram RPCs), `GET /configure/export` (strict non-secret `EXPORTABLE_KEYS` allowlist), `POST /configure/import` (64 KB max, drops unknown/secret keys), `GET /configure/duplicates` (local index duplicate scan, 0 Telegram RPCs), `GET /configure/backup` (secret-free overrides/watch-history JSON), `POST /configure/restore` (2 MB max, validated restore).
 
 ### Internals & safety architecture
 
 - **HLS stitching (`hls_plan` v4):** rolling `_PartSession` using `ffmpeg -f hls -hls_time 10 -hls_flags temp_file -muxdelay 0 -muxpreload 0`; MP4 `ctts`/`elst` and MKV `Cues`/tail-duration probing; `EXT-X-DISCONTINUITY` between parts; unified cross-part audio (stream-copied only when codec, sample rate, and channel count match identically across parts, else transcoded uniformly to AAC 48 kHz stereo with `aresample=async=1`); bounded runahead/disk/session caps, subprocess kill/reap, and disconnect checks.
-- **Database & indexing (`cache.py`, `PRAGMA user_version = 3`):** SQLite WAL mode with `busy_timeout=5000`, `quick_check` corruption recovery, `channel_messages_fts` (`unicode61 remove_diacritics 2`) with `norm_text` accent/apostrophe folding and Damerau-Levenshtein typo fallback (auto-falls back to `LIKE` if FTS5 is unavailable), `media_overrides`, `channel_cursors`, and revision-keyed cache entries (`(size, file_unique_id)`) so in-place Telegram media replacements invalidate stale `hls_plan`, `split_probe`, `_block_cache`, and `zip`/`zip_neg` caches.
-- **Telegram & provider anti-ban (`tg_client.py`, `metadata.py`, `ratelimit.py`):** always-on global `FloodWait`/`SlowmodeWait` circuit breakers, fatal auth/ban stop, adaptive DC backoff (relaxes `effective_rpc_gap` up to `min(base*4, 10s)` when `flood_streak >= 2`, decaying after clean RPCs), `sleep_threshold=0` chunk-paced `_patched_get_file`, capped `CdnFileReuploadNeeded` retries, singleflight coalescing, passive `filters.channel | filters.group` message/edit handlers with `_index_version` race guard, `media_group_id` debouncing, one-shot gap catch-up sync, and rate-limited shared `httpx.AsyncClient` for TMDB/Cinemeta with `Retry-After` backoff and 6h negative caching.
+- **Database & indexing (`cache.py`, `PRAGMA user_version = 4`):** SQLite WAL mode with `busy_timeout=5000`, `quick_check` corruption recovery, `channel_messages_fts` (`unicode61 remove_diacritics 2`) with `norm_text` accent/apostrophe folding and Damerau-Levenshtein typo fallback (auto-falls back to `LIKE` if FTS5 is unavailable), `media_overrides` (posters, descriptions, episode maps, anime IDs), `watch_sessions.profile`, monthly outbound bandwidth tracking, `channel_cursors`, and revision-keyed cache entries (`(size, file_unique_id)`) so in-place Telegram media replacements invalidate stale `hls_plan`, `split_probe`, `_block_cache`, and `zip`/`zip_neg` caches.
+- **Telegram & provider anti-ban (`tg_client.py`, `metadata.py`, `ratelimit.py`):** always-on global `FloodWait`/`SlowmodeWait` circuit breakers, fatal auth/ban stop, adaptive DC backoff (relaxes `effective_rpc_gap` up to `min(base*4, 10s)` when `flood_streak >= 2`, decaying after clean RPCs), `sleep_threshold=0` chunk-paced `_patched_get_file`, capped `CdnFileReuploadNeeded` retries, singleflight coalescing, passive `filters.channel | filters.group` message/edit handlers with `_index_version` race guard, `media_group_id` debouncing, one-shot gap catch-up sync, and rate-limited shared `httpx.AsyncClient` for TMDB/Cinemeta (plus opt-in Kitsu/AniList/MAL) with `Retry-After` backoff and 6h negative caching.
 - **Wizard security (`config_store.py`, `wizard.py`):** versioned `pbkdf2$120000$<salt>$<digest>` password hashing, atomic `0600` writes with `fsync`, owner-only first-run claiming via `CONFIG_PASSWORD` or a one-time setup token at `data/.setup_token` (`0600`, deleted after claim; overridable with `SETUP_TOKEN`), fail-closed claiming on corrupt `config.json`, `HttpOnly` `/configure`-scoped cookies, SHA-256 hashed 12h SQLite sessions rotated on password change, CSRF/Origin + JSON content-type checks, and iframe-safe `sessionStorage` + `x-wizard-token` auth (no tokens in URLs).
 - **Platform notes:**
   - `render.yaml`: `runtime: docker`, `healthCheckPath: /health`; attach a persistent disk at `/app/data` on paid plans to keep SQLite/config across restarts.
@@ -456,7 +466,7 @@ Settings saved in `/configure` override environment variables. Items marked `(en
 
 ### Running the offline test suite
 
-No live Telegram or TMDB credentials are needed (uses synthetic `ffmpeg` media and mocked clients):
+No live Telegram or TMDB credentials are needed (uses synthetic `ffmpeg` media and mocked clients; `.github/workflows/tests.yml` runs the same offline check read-only on push and PR):
 
 ```bash
 pip install pytest

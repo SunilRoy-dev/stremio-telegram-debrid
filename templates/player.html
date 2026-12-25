@@ -200,6 +200,53 @@
             color: var(--color-accent);
             font-size: 0.78rem;
         }
+        .select {
+            padding: 6px 10px;
+            border-radius: 8px;
+            border: 1px solid var(--border-muted);
+            background: var(--bg-elevated);
+            color: var(--text-primary);
+            font-size: 0.82rem;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .select:focus-visible {
+            outline: 2px solid var(--color-accent);
+            outline-offset: 1px;
+        }
+        .player-actions {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .speed-label {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+        }
+        .resume-banner {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-top: 10px;
+            padding: 8px 12px;
+            border-radius: 8px;
+            border: 1px solid rgba(96, 165, 250, 0.35);
+            background: rgba(37, 99, 235, 0.12);
+            color: #dbeafe;
+            font-size: 0.83rem;
+        }
+        .resume-banner[hidden] { display: none; }
+        .shortcuts-hint {
+            margin-top: 8px;
+            font-size: 0.76rem;
+            color: var(--text-muted);
+        }
         .footer {
             text-align: center;
             font-size: 0.78rem;
@@ -218,8 +265,9 @@
         <header class="topbar">
             <a class="brand" href="/">Telegram Addon <span>Web Player</span></a>
             <div class="pill-row">
+                <a class="btn primary" id="upNextBtn" href="${escaped_up_next_url}" ${up_next_hidden}>${escaped_up_next_label}</a>
                 <button class="btn" id="copyUrlBtn" type="button">Copy Stream URL</button>
-                <a class="btn primary" id="stremioLink" href="#">Open in Stremio</a>
+                <a class="btn" id="stremioLink" href="#">Open in Stremio</a>
             </div>
         </header>
 
@@ -232,12 +280,32 @@
         </section>
 
         <section class="card">
-            <div class="player-wrap">
+            <div class="player-wrap" id="playerWrap">
                 <video id="videoEl" controls playsinline preload="metadata"></video>
+            </div>
+            <div class="resume-banner" id="resumeBanner" hidden>
+                <span id="resumeText"></span>
+                <button class="btn" id="startOverBtn" type="button">Start over</button>
             </div>
             <div class="status-line">
                 <span id="playbackStatus">Initializing player...</span>
-                <span id="modeBadge"></span>
+                <div class="player-actions">
+                    <label class="speed-label" for="speedSelect">
+                        <span>Speed</span>
+                        <select class="select" id="speedSelect" aria-label="Playback speed">
+                            <option value="0.5">0.5x</option>
+                            <option value="0.75">0.75x</option>
+                            <option value="1" selected>1x</option>
+                            <option value="1.25">1.25x</option>
+                            <option value="1.5">1.5x</option>
+                            <option value="2">2x</option>
+                        </select>
+                    </label>
+                    <span id="modeBadge"></span>
+                </div>
+            </div>
+            <div class="shortcuts-hint">
+                Shortcuts: Space play/pause · ←/→ ±10s · M mute · F fullscreen · N next episode
             </div>
         </section>
 
@@ -268,11 +336,17 @@
             "use strict";
             var cfg = ${config_json};
             var video = document.getElementById("videoEl");
+            var playerWrap = document.getElementById("playerWrap");
             var statusEl = document.getElementById("playbackStatus");
             var modeEl = document.getElementById("modeBadge");
             var badgesRow = document.getElementById("badgesRow");
             var warnEl = document.getElementById("warningBanner");
             var errEl = document.getElementById("errorBanner");
+            var resumeBanner = document.getElementById("resumeBanner");
+            var resumeText = document.getElementById("resumeText");
+            var startOverBtn = document.getElementById("startOverBtn");
+            var speedSelect = document.getElementById("speedSelect");
+            var upNextBtn = document.getElementById("upNextBtn");
             var audioSection = document.getElementById("audioSection");
             var audioRow = document.getElementById("audioTracksRow");
             var chaptersSection = document.getElementById("chaptersSection");
@@ -283,11 +357,93 @@
             var hlsInstance = null;
             var currentAudioIdx = 0;
             var currentStreamUrl = cfg.streamCopyUrl || cfg.hlsMasterUrl || cfg.hlsPlaylistUrl || "";
+            var resumeStorageKey = "tg_preview_pos:" + (cfg.resumeKey || window.location.pathname);
+            var speedStorageKey = "tg_preview_speed";
+            var pendingResumeAt = 0;
+            var resumeApplied = false;
+            var lastSaveMs = 0;
+            var hasSpecific503Error = false;
+            var errorProbed = false;
+            var currentSpeed = 1;
+
+            function safeNextUrl() {
+                var raw = (cfg && typeof cfg.upNextUrl === "string") ? cfg.upNextUrl.trim() : "";
+                if (raw && raw.charAt(0) === "/" && raw.charAt(1) !== "/") return raw;
+                return "";
+            }
+
+            var nextUrl = safeNextUrl();
+            if (upNextBtn) {
+                if (nextUrl) {
+                    upNextBtn.href = nextUrl;
+                    upNextBtn.textContent = cfg.upNextLabel ? String(cfg.upNextLabel) : "Up Next";
+                    upNextBtn.hidden = false;
+                } else {
+                    upNextBtn.hidden = true;
+                }
+            }
 
             if (cfg.stremioUrl) {
                 stremioLink.href = cfg.stremioUrl;
             } else {
                 stremioLink.style.display = "none";
+            }
+
+            function readStorage(key) {
+                try {
+                    return window.localStorage.getItem(key);
+                } catch (e) {
+                    return null;
+                }
+            }
+
+            function writeStorage(key, val) {
+                try {
+                    window.localStorage.setItem(key, String(val));
+                } catch (e) {}
+            }
+
+            function removeStorage(key) {
+                try {
+                    window.localStorage.removeItem(key);
+                } catch (e) {}
+            }
+
+            function applyPlaybackSpeed(val) {
+                var num = Number(val);
+                if (!isFinite(num) || num < 0.25 || num > 4) num = 1;
+                currentSpeed = num;
+                try { video.playbackRate = num; } catch (e) {}
+                if (speedSelect) speedSelect.value = String(num);
+            }
+
+            var savedSpeed = readStorage(speedStorageKey);
+            if (savedSpeed) applyPlaybackSpeed(savedSpeed);
+            if (speedSelect) {
+                speedSelect.addEventListener("change", function () {
+                    applyPlaybackSpeed(speedSelect.value);
+                    writeStorage(speedStorageKey, currentSpeed);
+                });
+            }
+
+            var savedPosRaw = readStorage(resumeStorageKey);
+            if (savedPosRaw !== null) {
+                var savedPosNum = Number(savedPosRaw);
+                if (isFinite(savedPosNum) && savedPosNum >= 5) {
+                    pendingResumeAt = savedPosNum;
+                } else {
+                    removeStorage(resumeStorageKey);
+                }
+            }
+
+            if (startOverBtn) {
+                startOverBtn.addEventListener("click", function () {
+                    pendingResumeAt = 0;
+                    resumeApplied = true;
+                    removeStorage(resumeStorageKey);
+                    if (resumeBanner) resumeBanner.hidden = true;
+                    try { video.currentTime = 0; } catch (e) {}
+                });
             }
 
             copyBtn.addEventListener("click", function () {
@@ -305,7 +461,9 @@
                 if (mode !== undefined) modeEl.textContent = mode;
             }
 
-            function showError(msg) {
+            function showError(msg, is503) {
+                if (!msg) return;
+                if (is503) hasSpecific503Error = true;
                 errEl.textContent = msg;
                 errEl.hidden = false;
             }
@@ -325,6 +483,148 @@
                 var ss = s < 10 ? "0" + s : String(s);
                 return h > 0 ? h + ":" + mm + ":" + ss : m + ":" + ss;
             }
+
+            function format503FromPayload(data, retryAfter) {
+                var detail = "";
+                var action = "";
+                if (data && typeof data === "object") {
+                    if (data.detail) detail = String(data.detail).trim();
+                    if (data.action) action = String(data.action).trim();
+                }
+                if (!detail) {
+                    var waitTxt = retryAfter ? (" Please wait " + retryAfter + " seconds and retry.") : "";
+                    detail = "Playback is temporarily unavailable (rate limit, expired session, or bandwidth limit)." + waitTxt;
+                }
+                return action ? (detail + " " + action) : detail;
+            }
+
+            function handle503Response(resp) {
+                var retryAfter = resp.headers ? (resp.headers.get("Retry-After") || "") : "";
+                return resp.json().catch(function () { return null; }).then(function (data) {
+                    var msg = format503FromPayload(data, retryAfter);
+                    setStatus("Temporarily unavailable", "503");
+                    showError(msg, true);
+                    return null;
+                });
+            }
+
+            function maybeSaveResumePosition(force) {
+                var cur = Number(video.currentTime) || 0;
+                var dur = Number(video.duration) || 0;
+                if (dur > 0 && (cur / dur) >= 0.95) {
+                    removeStorage(resumeStorageKey);
+                    return;
+                }
+                if (cur < 5) return;
+                var now = Date.now();
+                if (!force && (now - lastSaveMs) < 5000) return;
+                lastSaveMs = now;
+                writeStorage(resumeStorageKey, Math.floor(cur));
+            }
+
+            function tryApplyResume(explicitTarget) {
+                var target = (explicitTarget && explicitTarget > 0) ? explicitTarget : (!resumeApplied ? pendingResumeAt : 0);
+                if (!target || target <= 0) return;
+                var dur = Number(video.duration) || 0;
+                if (dur > 0 && (target / dur) >= 0.95) {
+                    pendingResumeAt = 0;
+                    resumeApplied = true;
+                    removeStorage(resumeStorageKey);
+                    if (resumeBanner) resumeBanner.hidden = true;
+                    return;
+                }
+                try {
+                    video.currentTime = target;
+                    if (!explicitTarget && !resumeApplied && resumeBanner && resumeText) {
+                        resumeText.textContent = "Resumed at " + formatTime(target);
+                        resumeBanner.hidden = false;
+                    }
+                    resumeApplied = true;
+                    pendingResumeAt = 0;
+                } catch (e) {}
+            }
+
+            video.addEventListener("loadedmetadata", function () {
+                applyPlaybackSpeed(currentSpeed);
+                tryApplyResume(0);
+            });
+            video.addEventListener("timeupdate", function () {
+                maybeSaveResumePosition(false);
+            });
+            video.addEventListener("pause", function () {
+                maybeSaveResumePosition(true);
+            });
+            video.addEventListener("ended", function () {
+                removeStorage(resumeStorageKey);
+                if (resumeBanner) resumeBanner.hidden = true;
+            });
+            window.addEventListener("pagehide", function () {
+                maybeSaveResumePosition(true);
+            });
+            video.addEventListener("error", function () {
+                if (hasSpecific503Error || errorProbed || !cfg.infoUrl) return;
+                errorProbed = true;
+                fetch(cfg.infoUrl, { credentials: "same-origin" })
+                    .then(function (r) {
+                        if (r.status === 503) return handle503Response(r);
+                        return null;
+                    })
+                    .catch(function () {});
+            });
+
+            function toggleFullscreen() {
+                var target = playerWrap || video;
+                var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+                if (fsEl) {
+                    var exitFn = document.exitFullscreen || document.webkitExitFullscreen;
+                    if (exitFn) exitFn.call(document);
+                    return;
+                }
+                var reqFn = target.requestFullscreen || target.webkitRequestFullscreen || video.webkitEnterFullscreen;
+                if (reqFn) {
+                    try { reqFn.call(target); } catch (e) {}
+                }
+            }
+
+            document.addEventListener("keydown", function (e) {
+                if (e.ctrlKey || e.metaKey || e.altKey) return;
+                var el = e.target;
+                if (el && el.tagName) {
+                    var tag = el.tagName.toUpperCase();
+                    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || el.isContentEditable) {
+                        return;
+                    }
+                    if ((e.code === "Space" || e.key === " ") && (tag === "BUTTON" || tag === "A")) {
+                        return;
+                    }
+                }
+                var key = (e.key || "").toLowerCase();
+                if (e.code === "Space" || e.key === " ") {
+                    e.preventDefault();
+                    if (video.paused) {
+                        video.play().catch(function () {});
+                    } else {
+                        video.pause();
+                    }
+                } else if (e.key === "ArrowLeft") {
+                    e.preventDefault();
+                    try { video.currentTime = Math.max(0, (Number(video.currentTime) || 0) - 10); } catch (err) {}
+                } else if (e.key === "ArrowRight") {
+                    e.preventDefault();
+                    var dur = Number(video.duration);
+                    var nextT = (Number(video.currentTime) || 0) + 10;
+                    try { video.currentTime = (isFinite(dur) && dur > 0) ? Math.min(dur, nextT) : nextT; } catch (err) {}
+                } else if (key === "f") {
+                    e.preventDefault();
+                    toggleFullscreen();
+                } else if (key === "m") {
+                    e.preventDefault();
+                    video.muted = !video.muted;
+                } else if (key === "n" && nextUrl) {
+                    e.preventDefault();
+                    window.location.href = nextUrl;
+                }
+            });
 
             function appendQueryParam(url, key, val) {
                 if (!url) return "";
@@ -421,7 +721,7 @@
                 var firstDirect = (cfg.directUrls && cfg.directUrls.length > 0) ? cfg.directUrls[0].url : "";
                 if (!firstDirect) {
                     setStatus("No browser-compatible stream available", "Unavailable");
-                    if (reason) showError(reason);
+                    if (reason) showError(reason, false);
                     return;
                 }
                 if (hlsInstance) {
@@ -450,15 +750,30 @@
                 hls.attachMedia(video);
                 hls.on(window.Hls.Events.MANIFEST_PARSED, function () {
                     setStatus("HLS ready", "HLS.js");
-                    if (resumeAt > 0) {
-                        try { video.currentTime = resumeAt; } catch (e) {}
-                    }
+                    applyPlaybackSpeed(currentSpeed);
+                    tryApplyResume(resumeAt);
                     if (autoplay) video.play().catch(function () {});
                 });
                 hls.on(window.Hls.Events.ERROR, function (_evt, data) {
+                    if (data && data.response && data.response.code === 503) {
+                        var parsed = null;
+                        if (data.response.data) {
+                            try {
+                                parsed = (typeof data.response.data === "string")
+                                    ? JSON.parse(data.response.data)
+                                    : data.response.data;
+                            } catch (e) {}
+                        }
+                        var msg503 = format503FromPayload(parsed, "");
+                        setStatus("Temporarily unavailable", "503");
+                        showError(msg503, true);
+                        return;
+                    }
                     if (data && data.fatal) {
                         setStatus("HLS playback error", "Error");
-                        showError("HLS stream failed to play in this browser. Try a direct play/download link below or open in Stremio.");
+                        if (!hasSpecific503Error) {
+                            showError("HLS stream failed to play in this browser. Try a direct play/download link below or open in Stremio.", false);
+                        }
                     }
                 });
             }
@@ -468,15 +783,14 @@
                     loadDirectFallback("No HLS playlist configured.");
                     return;
                 }
-                errEl.hidden = true;
+                if (!hasSpecific503Error) errEl.hidden = true;
                 if (video.canPlayType("application/vnd.apple.mpegurl")) {
                     currentStreamUrl = new URL(url, window.location.origin).href;
                     video.src = url;
                     video.addEventListener("loadedmetadata", function onMeta() {
                         video.removeEventListener("loadedmetadata", onMeta);
-                        if (resumeAt > 0) {
-                            try { video.currentTime = resumeAt; } catch (e) {}
-                        }
+                        applyPlaybackSpeed(currentSpeed);
+                        tryApplyResume(resumeAt);
                         if (autoplay) video.play().catch(function () {});
                     });
                     setStatus("Native HLS ready", "Native HLS");
@@ -518,7 +832,10 @@
 
             if (cfg.infoUrl) {
                 fetch(cfg.infoUrl, { credentials: "same-origin" })
-                    .then(function (r) { return r.ok ? r.json() : null; })
+                    .then(function (r) {
+                        if (r.status === 503) return handle503Response(r);
+                        return r.ok ? r.json() : null;
+                    })
                     .then(function (info) {
                         if (!info || typeof info !== "object") return;
                         var first = (Array.isArray(info.parts) && info.parts[0]) ? info.parts[0] : {};
@@ -547,7 +864,10 @@
 
             if (cfg.chaptersUrl && (!cfg.chapters || !cfg.chapters.length)) {
                 fetch(cfg.chaptersUrl, { credentials: "same-origin" })
-                    .then(function (r) { return r.ok ? r.json() : null; })
+                    .then(function (r) {
+                        if (r.status === 503 && !hasSpecific503Error) return handle503Response(r);
+                        return r.ok ? r.json() : null;
+                    })
                     .then(function (data) {
                         if (data && Array.isArray(data.chapters) && data.chapters.length > 0) {
                             renderChapters(data.chapters);

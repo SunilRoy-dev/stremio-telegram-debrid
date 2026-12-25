@@ -324,9 +324,14 @@ def test_standalone_split_end_to_end_catalog_meta_stream_hls(tmp_path, isolated_
                     meas.append((idx, round(extinf, 3), round(float(info["format"]["duration"]), 3), len(rseg.content)))
                 print(f"FFPROBE split{ext}: segs={meas}")
 
-        asyncio.run(_run())
+        async def _run_and_close():
+            try:
+                await _run()
+            finally:
+                await hls.close_all_sessions()
+
+        asyncio.run(_run_and_close())
     finally:
-        asyncio.run(hls.close_all_sessions())
         _stop_server(server, thread)
 
 
@@ -409,9 +414,14 @@ def test_raw_binary_byte_split_range_shortread_and_hls_422(tmp_path, isolated_ca
             assert bytes(out) == p1_bytes[:1024]
             assert b"B" not in out
 
-        asyncio.run(_run())
+        async def _run_and_close():
+            try:
+                await _run()
+            finally:
+                await hls.close_all_sessions()
+
+        asyncio.run(_run_and_close())
     finally:
-        asyncio.run(hls.close_all_sessions())
         _stop_server(server, thread)
 
 
@@ -486,9 +496,14 @@ def test_4k_hevc_10bit_hls_plan_and_segment(tmp_path, isolated_cache, monkeypatc
                 assert "10" in (v.get("pix_fmt") or "")
                 print(f"FFPROBE 4k_hevc_10bit: codecs={info['codecs']} {v['width']}x{v['height']} pix_fmt={v.get('pix_fmt')} bytes={len(rseg.content)}")
 
-        asyncio.run(_run())
+        async def _run_and_close():
+            try:
+                await _run()
+            finally:
+                await hls.close_all_sessions()
+
+        asyncio.run(_run_and_close())
     finally:
-        asyncio.run(hls.close_all_sessions())
         _stop_server(server, thread)
 
 
@@ -551,10 +566,13 @@ def test_single_segment_over_64mb_not_killed_by_backpressure(tmp_path, monkeypat
         assert fake_proc2.killed is True
         await sess2.close()
 
-    try:
-        asyncio.run(_run())
-    finally:
-        asyncio.run(sess.close())
+    async def _run_and_close():
+        try:
+            await _run()
+        finally:
+            await sess.close()
+
+    asyncio.run(_run_and_close())
 
 
 # ---------------------------------------------------------------------------
@@ -620,9 +638,14 @@ def test_vp9_and_av1_rejected_on_playlist_and_direct_first_in_catalog(tmp_path, 
             assert "⚠" in streams[2]["title"]
             assert "Direct" in streams[0]["title"] or "Recommended" in streams[0]["title"]
 
-        asyncio.run(_run())
+        async def _run_and_close():
+            try:
+                await _run()
+            finally:
+                await hls.close_all_sessions()
+
+        asyncio.run(_run_and_close())
     finally:
-        asyncio.run(hls.close_all_sessions())
         _stop_server(server, thread)
 
 
@@ -691,9 +714,14 @@ def test_multiaudio_eac3_opus_aac_master_and_audio_only_segments(tmp_path, isola
                 assert a_streams[0]["codec_name"] == "aac", "Opus should transcode uniformly to AAC for MPEG-TS"
                 print(f"FFPROBE multiaudio_audio_only: v={len(v_streams)} a={len(a_streams)} acodec={a_streams[0]['codec_name']} bytes={len(rseg.content)} codecs_line={next(ln for ln in txt.splitlines() if ln.startswith('#EXT-X-STREAM-INF'))}")
 
-        asyncio.run(_run())
+        async def _run_and_close():
+            try:
+                await _run()
+            finally:
+                await hls.close_all_sessions()
+
+        asyncio.run(_run_and_close())
     finally:
-        asyncio.run(hls.close_all_sessions())
         _stop_server(server, thread)
 
 
@@ -799,9 +827,14 @@ def test_long_video_seek_pts_concurrency_nonreset_subs_and_reaper(tmp_path, isol
                 await asyncio.sleep(0.8)
                 assert len(hls._sessions) == 0, f"Reaper did not clean up idle sessions: {hls._sessions}"
 
-        asyncio.run(_run())
+        async def _run_and_close():
+            try:
+                await _run()
+            finally:
+                await hls.close_all_sessions()
+
+        asyncio.run(_run_and_close())
     finally:
-        asyncio.run(hls.close_all_sessions())
         _stop_server(server, thread)
 
 
@@ -1015,9 +1048,14 @@ def test_single_file_multiaudio_hls_records_tgfile_not_split(tmp_path, isolated_
             assert row is not None
             assert row[0] == f"tgfile_{CHAT_ID}_951", f"Expected tgfile_ meta_id for single-file HLS, got {row[0]!r}"
 
-        asyncio.run(_run())
+        async def _run_and_close():
+            try:
+                await _run()
+            finally:
+                await hls.close_all_sessions()
+
+        asyncio.run(_run_and_close())
     finally:
-        asyncio.run(hls.close_all_sessions())
         _stop_server(server, thread)
 
 

@@ -1,6 +1,7 @@
 import re
 import logging
 import unicodedata
+from typing import Optional
 
 logger = logging.getLogger("utils")
 
@@ -601,3 +602,238 @@ def matches_title(filename: str, title: str) -> bool:
 
     prefix_words = set(norm_prefix.split())
     return all(word in prefix_words for word in words)
+
+
+_LEADING_FANSUB_RE = re.compile(r"^\[([^\[\]]+)\][\s._\-]*")
+_KEEP_LEADING_BRACKET_RE = re.compile(
+    r"^(?:"
+    r"\d{1,4}(?:v\d{1,2})?"
+    r"|\d{1,2}\s*(?:of|/)\s*\d{1,2}"
+    r"|s\s*\d{1,2}\s*[.\-_ ]?\s*e\s*\d{1,3}"
+    r"|\d{1,2}x\d{1,3}"
+    r"|(?:ep|episode|cap|capitulo|capítulo)\s*[.\-_ ]?\s*\d{1,3}(?:v\d{1,2})?"
+    r")$",
+    re.IGNORECASE,
+)
+_TRAILING_CRC32_RE = re.compile(r"[\s._\-]*[\[\(][0-9A-Fa-f]{8}[\]\)]$")
+
+
+def strip_anime_noise(text: str) -> str:
+    """
+    Strip leading fansub/group brackets and trailing 8-hex CRC32 tags while
+    preserving episode brackets (e.g. [01]), split markers ((1/2)/[1/2]), and SxxExx tokens.
+    """
+    if not text:
+        return ""
+    raw = text.strip()
+    if not raw:
+        return ""
+
+    ext_m = _STRIP_EXT_RE.search(raw)
+    ext = ext_m.group(0) if ext_m else ""
+    stem = (raw[:ext_m.start()] if ext_m else raw).rstrip()
+
+    while True:
+        m = _LEADING_FANSUB_RE.match(stem)
+        if not m:
+            break
+        inner = m.group(1).strip()
+        if _KEEP_LEADING_BRACKET_RE.match(inner):
+            break
+        candidate = stem[m.end():].lstrip()
+        if not candidate:
+            break
+        stem = candidate
+
+    while True:
+        m = _TRAILING_CRC32_RE.search(stem)
+        if not m:
+            break
+        candidate = stem[:m.start()].rstrip()
+        if not candidate:
+            break
+        stem = candidate
+
+    return f"{stem}{ext}"
+
+
+_ABS_EXCLUDED_NUMS = frozenset({360, 480, 720, 1080, 2160})
+_ABS_SPLIT_MASK_RE = re.compile(
+    r"(?:^|[\(\[\s._\-]+)(?:part|pt|cd|dis[ck])[._\- ]*\d{1,3}"
+    r"(?:[._\- ]*(?:of|/)[._\- ]*\d{1,3})?(?=$|[\s._\-\)\]])"
+    r"|[\(\[]\s*\d{1,2}\s*(?:of|/)\s*\d{1,2}\s*[\)\]]"
+    r"|(?<![a-z0-9])\d{1,2}[._\- ]*of[._\- ]*\d{1,2}(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_ABS_SE_MASK_RE = re.compile(
+    r"(?<![a-z0-9])s\s*\d{1,2}\s*[.\-_ ]?\s*e\s*\d{1,3}(?![a-z0-9])"
+    r"|(?<![a-z0-9])season\s*\d{1,2}(?![a-z0-9])"
+    r"|(?<![a-z0-9])\d{1,4}\s*[xX]\s*\d{1,4}(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_ABS_TECH_MASK_RE = re.compile(
+    r"(?<![a-z0-9])(?:(?:2160|1080|720|480|360)[pi]|4k|8k|uhd|fhd|hd|sd)(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:[hx]\.?26[45]|hevc|av1|av01|vp9|vp09|xvid|divx)(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:8|10|12)\s*[- ]?\s*bit(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:aac|e\-ac\-3|eac3|ac3|ddp?|flac|mp3|mp4|mkv|avi|opus|dts)\s*\d?(?:\.\d)?(?![a-z0-9])"
+    r"|(?<![a-z0-9])\d+\.\d+(?![a-z0-9])"
+    r"|(?<![a-z0-9])\d{1,3}fps(?![a-z0-9])"
+    r"|(?<![a-z0-9])hdr10\+?(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:19\d{2}|20\d{2})(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_ABS_EP_PATTERNS = (
+    re.compile(
+        r"(?<![a-z0-9])(?:ep(?:isode)?|cap(?:itulo|ítulo)?)\s*[.\-_# ]?\s*(\d{1,4})(?:v\d{1,2})?(?![a-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?<![a-z0-9])#(\d{1,4})(?:v\d{1,2})?(?![a-z0-9])"),
+    re.compile(r"(?:^|\s)[-–—]\s*\[?(\d{1,4})(?:v\d{1,2})?\]?(?=$|[\s\[\(\-–—])", re.IGNORECASE),
+    re.compile(r"\[(\d{1,4})(?:v\d{1,2})?\]", re.IGNORECASE),
+)
+_ABS_BARE_EP_RE = re.compile(
+    r"(?<![a-z0-9\(])(\d{2,4})(?:v\d{1,2})?(?=$|[\s\[\(\-–—])",
+    re.IGNORECASE,
+)
+
+
+def _valid_abs_ep(raw_num: str) -> Optional[int]:
+    try:
+        val = int(raw_num)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0 or val > 9999:
+        return None
+    if 1900 <= val <= 2099:
+        return None
+    if val in _ABS_EXCLUDED_NUMS:
+        return None
+    return val
+
+
+def parse_absolute_episode(filename: str) -> Optional[int]:
+    """
+    Extract an absolute episode number from anime-style filenames while rejecting
+    years (1900..2099), resolutions (360/480/720/1080/2160), codecs, and split parts.
+    """
+    if not filename:
+        return None
+    raw = filename.splitlines()[0].strip()
+    if not raw or _SPLIT_ZERO_SUFFIX_RE.search(raw):
+        return None
+
+    cleaned = strip_anime_noise(raw)
+    cleaned = _STRIP_EXT_RE.sub("", cleaned)
+    cleaned = _ABS_SPLIT_MASK_RE.sub(" ", cleaned)
+    cleaned = _ABS_SE_MASK_RE.sub(" ", cleaned)
+    cleaned = _ABS_TECH_MASK_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[._]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+
+    for pat in _ABS_EP_PATTERNS:
+        for m in pat.finditer(cleaned):
+            val = _valid_abs_ep(m.group(1))
+            if val is not None:
+                return val
+
+    bare_matches = list(_ABS_BARE_EP_RE.finditer(cleaned))
+    for m in reversed(bare_matches):
+        val = _valid_abs_ep(m.group(1))
+        if val is not None:
+            return val
+
+    return None
+
+
+_SUB_LANG_MAP = {
+    "en": "eng", "eng": "eng", "english": "eng",
+    "hi": "hin", "hin": "hin", "hindi": "hin",
+    "ja": "jpn", "jpn": "jpn", "japanese": "jpn", "jap": "jpn",
+    "es": "spa", "spa": "spa", "spanish": "spa", "esp": "spa", "espanol": "spa",
+    "fr": "fre", "fre": "fre", "fra": "fre", "french": "fre",
+    "de": "ger", "ger": "ger", "deu": "ger", "german": "ger",
+    "pt": "por", "por": "por", "portuguese": "por",
+    "it": "ita", "ita": "ita", "italian": "ita",
+    "ru": "rus", "rus": "rus", "russian": "rus",
+    "ko": "kor", "kor": "kor", "korean": "kor",
+    "zh": "chi", "chi": "chi", "zho": "chi", "chinese": "chi",
+    "ar": "ara", "ara": "ara", "arabic": "ara",
+    "nl": "dut", "dut": "dut", "nld": "dut", "dutch": "dut",
+    "pl": "pol", "pol": "pol", "polish": "pol",
+    "tr": "tur", "tur": "tur", "turkish": "tur",
+    "id": "ind", "ind": "ind", "indonesian": "ind",
+    "ta": "tam", "tam": "tam", "tamil": "tam",
+    "te": "tel", "tel": "tel", "telugu": "tel",
+    "ml": "mal", "mal": "mal", "malayalam": "mal",
+    "kn": "kan", "kan": "kan", "kannada": "kan",
+    "bn": "ben", "ben": "ben", "bengali": "ben",
+    "ur": "urd", "urd": "urd", "urdu": "urd",
+    "th": "tha", "tha": "tha", "thai": "tha",
+    "vi": "vie", "vie": "vie", "vietnamese": "vie",
+    "fa": "per", "per": "per", "fas": "per", "persian": "per",
+    "uk": "ukr", "ukr": "ukr", "ukrainian": "ukr",
+    "sv": "swe", "swe": "swe", "swedish": "swe",
+    "no": "nor", "nor": "nor", "norwegian": "nor",
+    "da": "dan", "dan": "dan", "danish": "dan",
+    "fi": "fin", "fin": "fin", "finnish": "fin",
+    "el": "gre", "gre": "gre", "ell": "gre", "greek": "gre",
+    "he": "heb", "heb": "heb", "hebrew": "heb",
+    "cs": "cze", "cze": "cze", "ces": "cze", "czech": "cze",
+    "ro": "rum", "rum": "rum", "ron": "rum", "romanian": "rum",
+    "hu": "hun", "hun": "hun", "hungarian": "hun",
+    "ms": "may", "may": "may", "msa": "may", "malay": "may",
+    "tl": "tgl", "tgl": "tgl", "fil": "fil", "tagalog": "tgl", "filipino": "fil",
+    "und": "und", "unknown": "und",
+}
+
+
+def normalize_subtitle_lang(tag: str) -> str:
+    """Normalize a subtitle language tag or name to a lowercase code of at most 3 chars."""
+    if not tag:
+        return ""
+    raw = str(tag).strip().lower()
+    if not raw:
+        return ""
+    token = re.split(r"[\s_\-./()\[\]]+", raw, maxsplit=1)[0]
+    token = re.sub(r"[^a-z]", "", token)
+    if not token:
+        return ""
+    mapped = _SUB_LANG_MAP.get(token)
+    if mapped:
+        return mapped
+    return token[:3]
+
+
+_MODERN_VCODEC_RE = re.compile(
+    r"(?:hevc|h\.?265|x265|av0?1|vp0?9|dovi|dolby\s*vision|hdr10\+?|(?<![a-z0-9])hdr(?![a-z0-9]))",
+    re.IGNORECASE,
+)
+_DIRECT_VCODEC_RE = re.compile(r"(?:h\.?264|x264|avc1?)", re.IGNORECASE)
+_MODERN_ACODEC_RE = re.compile(
+    r"(?:truehd|(?<![a-z0-9])dts(?:[\-_ :]?(?:hd|x))?(?![a-z0-9])|(?<![a-z0-9])(?:dca|mlp)(?![a-z0-9]))",
+    re.IGNORECASE,
+)
+_DIRECT_ACODEC_RE = re.compile(
+    r"(?<![a-z0-9])(?:aac|mp3|mp4a|libmp3lame)(?![a-z0-9])|(?<![a-z0-9e_\-])ac[\-_ ]?3(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def is_direct_play_friendly(vcodec: str = "", acodec: str = "", hdr: bool = False) -> tuple[bool, str]:
+    """
+    Classify stream compatibility from probed codecs and HDR state.
+    Returns (True, "Direct-Play") for SDR H.264/AVC + AAC/MP3/AC3,
+    (False, "Modern Player") for HEVC/HDR/AV1/VP9/TrueHD/DTS, or (True, "") when unknown.
+    """
+    if hdr:
+        return False, "Modern Player"
+    v = (vcodec or "").strip().lower()
+    a = (acodec or "").strip().lower()
+    if (v and _MODERN_VCODEC_RE.search(v)) or (a and _MODERN_ACODEC_RE.search(a)):
+        return False, "Modern Player"
+    if v and a and _DIRECT_VCODEC_RE.search(v) and _DIRECT_ACODEC_RE.search(a):
+        return True, "Direct-Play"
+    return True, ""
+

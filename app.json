@@ -131,6 +131,22 @@
     "MEMORY_MODE": {
       "description": "Memory tuning profile: auto (detect low-memory hosts), low (512 MB containers), or standard (default: auto)",
       "required": false
+    },
+    "ENABLE_ANIME_KITSU": {
+      "description": "Enable optional anime metadata lookup via Kitsu (true/false, default: false)",
+      "required": false
+    },
+    "PREFERRED_SUB_LANG": {
+      "description": "Optional preferred subtitle language code (2-3 lowercase letters, e.g. en, hi, jpn)",
+      "required": false
+    },
+    "MONTHLY_BANDWIDTH_WARN_GB": {
+      "description": "Optional monthly outbound bandwidth warning threshold in GB (0-100000, default: 0 = disabled)",
+      "required": false
+    },
+    "MONTHLY_BANDWIDTH_CAP_GB": {
+      "description": "Optional monthly outbound bandwidth cap in GB (0-100000, default: 0 = unlimited)",
+      "required": false
     }
   },
   "buildpacks": [

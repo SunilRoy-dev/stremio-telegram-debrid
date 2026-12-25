@@ -33,6 +33,8 @@ WIZARD_KEYS = [
     "TG_MIN_RPC_GAP", "TG_MAX_CONCURRENT_MEDIA", "TG_SYNC_COOLDOWN",
     "FAST_SEARCH_BUDGET_S", "ENABLE_CHANNEL_CATALOGS", "ALBUM_DEBOUNCE_S", "ENABLE_GAP_SYNC",
     "MEMORY_MODE",
+    "ENABLE_ANIME_KITSU", "PREFERRED_SUB_LANG",
+    "MONTHLY_BANDWIDTH_WARN_GB", "MONTHLY_BANDWIDTH_CAP_GB",
     "WATCH_LOG_EVENTS", "CONFIG_PASSWORD",
 ]
 
@@ -56,6 +58,10 @@ EXPORTABLE_KEYS = (
     "ALBUM_DEBOUNCE_S",
     "ENABLE_GAP_SYNC",
     "MEMORY_MODE",
+    "ENABLE_ANIME_KITSU",
+    "PREFERRED_SUB_LANG",
+    "MONTHLY_BANDWIDTH_WARN_GB",
+    "MONTHLY_BANDWIDTH_CAP_GB",
     "WATCH_LOG_EVENTS",
 )
 
@@ -75,6 +81,8 @@ _FLOAT_BOUNDS = {
     "TG_MIN_RPC_GAP": (0.25, 30.0),
     "FAST_SEARCH_BUDGET_S": (0.2, 15.0),
     "ALBUM_DEBOUNCE_S": (0.0, 5.0),
+    "MONTHLY_BANDWIDTH_WARN_GB": (0.0, 100_000.0),
+    "MONTHLY_BANDWIDTH_CAP_GB": (0.0, 100_000.0),
 }
 
 _INT_KEYS = {"API_ID", *_INT_BOUNDS.keys()}
@@ -85,6 +93,7 @@ _BOOL_KEYS = {
     "TRUST_PROXY_HEADERS",
     "ENABLE_CHANNEL_CATALOGS",
     "ENABLE_GAP_SYNC",
+    "ENABLE_ANIME_KITSU",
 }
 _SECRET_KEYS = {
     "API_HASH", "BOT_TOKEN", "USER_SESSION_STRING", "API_KEY", "TMDB_API_KEY", "CONFIG_PASSWORD", "SETUP_TOKEN",
@@ -104,6 +113,7 @@ _VERSIONED_HASH_RE = re.compile(r"^pbkdf2\$(\d+)\$([A-Za-z0-9+/=]{12,64})\$([A-Z
 _LEGACY_HASH_RE = re.compile(r"^([A-Za-z0-9+/]{22}==)\$([A-Za-z0-9+/]{43}=)$")
 _BOT_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]+$")
 _CHANNEL_RE = re.compile(r"^(?:-?\d+|@?[A-Za-z][A-Za-z0-9_]{3,63})$")
+_SUB_LANG_RE = re.compile(r"^[a-z]{2,3}$")
 _CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -270,6 +280,9 @@ def sanitize_file_config(data: dict) -> dict:
             parsed = _parse_strict_float(v)
             if parsed is None:
                 continue
+            bounds = _FLOAT_BOUNDS.get(k)
+            if bounds and not (bounds[0] <= parsed <= bounds[1]):
+                continue
             v = parsed
         elif k in _BOOL_KEYS:
             parsed = _parse_strict_bool(v)
@@ -281,6 +294,13 @@ def sanitize_file_config(data: dict) -> dict:
             if mode not in _MEMORY_MODE_SET:
                 continue
             v = mode
+        elif k == "PREFERRED_SUB_LANG":
+            if not isinstance(v, str):
+                continue
+            lang = v.strip()
+            if lang and not _SUB_LANG_RE.match(lang):
+                continue
+            v = lang
         elif k == "CONFIG_PASSWORD":
             # Preserve exact password characters (no silent .strip() lockout).
             pw = v if isinstance(v, str) else str(v)
@@ -629,6 +649,15 @@ def validate_config_dict(data: dict) -> list:
         if mem_mode not in _MEMORY_MODE_SET:
             errors.append("MEMORY_MODE must be one of: auto, low, standard.")
 
+    sub_lang_raw = data.get("PREFERRED_SUB_LANG")
+    if sub_lang_raw not in (None, ""):
+        if not isinstance(sub_lang_raw, str):
+            errors.append("PREFERRED_SUB_LANG must be empty or 2-3 lowercase letters (e.g. en, hi, jpn).")
+        else:
+            sub_lang = sub_lang_raw.strip()
+            if sub_lang and not _SUB_LANG_RE.match(sub_lang):
+                errors.append("PREFERRED_SUB_LANG must be empty or 2-3 lowercase letters (e.g. en, hi, jpn).")
+
     pw_raw = data.get("CONFIG_PASSWORD")
     if isinstance(pw_raw, str) and pw_raw != "" and not _is_hashed_password(pw_raw.strip()):
         if len(pw_raw.strip()) < MIN_PASSWORD_LEN:
@@ -679,6 +708,11 @@ def export_tuning_settings() -> dict:
             val = str(raw).strip().lower()
             if val in _MEMORY_MODE_SET:
                 exported[key] = val
+        elif key == "PREFERRED_SUB_LANG":
+            if isinstance(raw, str):
+                val = raw.strip()
+                if val and _SUB_LANG_RE.match(val):
+                    exported[key] = val
         else:
             val = str(raw).strip()
             if val:
@@ -728,6 +762,15 @@ def validate_import_settings(payload: dict) -> tuple[dict, dict]:
             val = raw.strip().lower()
             if val not in _MEMORY_MODE_SET:
                 errors[key] = "MEMORY_MODE must be one of: auto, low, standard."
+            else:
+                clean[key] = val
+        elif key == "PREFERRED_SUB_LANG":
+            if not isinstance(raw, str):
+                errors[key] = "PREFERRED_SUB_LANG must be empty or 2-3 lowercase letters (e.g. en, hi, jpn)."
+                continue
+            val = raw.strip()
+            if val and not _SUB_LANG_RE.match(val):
+                errors[key] = "PREFERRED_SUB_LANG must be empty or 2-3 lowercase letters (e.g. en, hi, jpn)."
             else:
                 clean[key] = val
         elif key == "TIMEZONE":

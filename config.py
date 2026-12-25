@@ -1,5 +1,6 @@
 import math
 import os
+import re
 
 try:
     from dotenv import load_dotenv
@@ -69,6 +70,17 @@ def _env_int(name: str, default: int, min_val: int = None, max_val: int = None) 
 
 def _env_float(name: str, default: float, min_val: float = None, max_val: float = None) -> float:
     return _to_float(os.getenv(name), default, min_val=min_val, max_val=max_val)
+
+
+_LANG_CODE_RE = re.compile(r"^[a-z]{2,3}$")
+
+
+def _normalize_lang_code(val) -> str:
+    """Return a normalized lowercase 2-3 letter language code, or '' if invalid."""
+    if not isinstance(val, str):
+        return ""
+    code = val.strip().lower()
+    return code if _LANG_CODE_RE.match(code) else ""
 
 
 _ALLOWED_MEMORY_MODES = frozenset({"auto", "low", "standard"})
@@ -152,6 +164,10 @@ class Config:
     ENABLE_CHANNEL_CATALOGS = _env_bool("ENABLE_CHANNEL_CATALOGS", "true")
     ALBUM_DEBOUNCE_S = _env_float("ALBUM_DEBOUNCE_S", 0.75, min_val=0.0, max_val=5.0)
     ENABLE_GAP_SYNC = _env_bool("ENABLE_GAP_SYNC", "true")
+    ENABLE_ANIME_KITSU = _env_bool("ENABLE_ANIME_KITSU", "false")
+    PREFERRED_SUB_LANG = _normalize_lang_code(os.getenv("PREFERRED_SUB_LANG") or "")
+    MONTHLY_BANDWIDTH_WARN_GB = _env_float("MONTHLY_BANDWIDTH_WARN_GB", 0.0, min_val=0.0, max_val=100000.0)
+    MONTHLY_BANDWIDTH_CAP_GB = _env_float("MONTHLY_BANDWIDTH_CAP_GB", 0.0, min_val=0.0, max_val=100000.0)
 
     CONFIG_PASSWORD = os.getenv("CONFIG_PASSWORD", "")
     DISABLE_WIZARD = _env_bool("DISABLE_WIZARD", "false")
@@ -276,6 +292,10 @@ class Config:
         cls.WATCH_LOG_EVENTS = _to_bool(cls.WATCH_LOG_EVENTS, True)
         cls.ENABLE_CHANNEL_CATALOGS = _to_bool(cls.ENABLE_CHANNEL_CATALOGS, True)
         cls.ENABLE_GAP_SYNC = _to_bool(cls.ENABLE_GAP_SYNC, True)
+        cls.ENABLE_ANIME_KITSU = _to_bool(cls.ENABLE_ANIME_KITSU, False)
+        cls.PREFERRED_SUB_LANG = _normalize_lang_code(cls.PREFERRED_SUB_LANG)
+        cls.MONTHLY_BANDWIDTH_WARN_GB = _to_float(cls.MONTHLY_BANDWIDTH_WARN_GB, 0.0, min_val=0.0, max_val=100000.0)
+        cls.MONTHLY_BANDWIDTH_CAP_GB = _to_float(cls.MONTHLY_BANDWIDTH_CAP_GB, 0.0, min_val=0.0, max_val=100000.0)
         cls.DISABLE_WIZARD = _to_bool(cls.DISABLE_WIZARD, False)
 
     @classmethod

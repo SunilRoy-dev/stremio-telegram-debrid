@@ -5,6 +5,7 @@ from a browser without editing environment variables.
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -14,6 +15,7 @@ import secrets
 import shutil
 import threading
 import time
+from types import SimpleNamespace
 from typing import Callable, Optional
 from urllib.parse import quote, urlparse
 
@@ -45,6 +47,7 @@ MAX_SMALL_BODY_BYTES = 65_536
 MAX_SAVE_BODY_BYTES = 131_072
 MAX_IMPORT_BYTES = MAX_SMALL_BODY_BYTES
 MAX_RESTORE_BYTES = 2 * 1024 * 1024
+MAX_EPISODE_MAP_CHARS = 4096
 _FORM_CONTENT_TYPES = (
     "application/x-www-form-urlencoded",
     "multipart/form-data",
@@ -86,7 +89,17 @@ _setup_token_log_lock = threading.Lock()
 _logged_setup_token_id: Optional[tuple[str, str]] = None
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _OVERRIDE_IMDB_RE = re.compile(r"^tt\d{4,12}$", re.IGNORECASE)
+_OVERRIDE_ANIME_ID_RE = re.compile(r"^(?:kitsu|anilist|mal):\d{1,12}$", re.IGNORECASE)
+_EP_MAP_KEY_RE = re.compile(r"^(?:\d{1,2}:\d{1,4}|\d{1,2}\*|\d{1,4})$")
+_EP_MAP_VAL_RE = re.compile(r"^(?:\d{1,2}:\d{1,4}|abs:[+-]?\d{1,4}|[+-]\d{1,4})$", re.IGNORECASE)
+_FANSUB_HEAD_RE = re.compile(r"^\s*(?:\[[^\]]{1,48}\]\s*)+")
+_CRC_TAG_RE = re.compile(r"\s*\[[0-9A-Fa-f]{8}\](?=\s|$|\.|\[|\()")
+_INCOMPAT_MEDIA_RE = re.compile(
+    r"(?<![a-z0-9])(?:hevc|x265|h\.?265|av1|vp9|flac|dts|truehd|atmos|ac3|eac3)(?![a-z0-9])",
+    re.IGNORECASE,
+)
 
 
 def set_on_reconfigure(cb: Callable):
@@ -665,6 +678,9 @@ def _collect_health_snapshot() -> dict:
         "block_cache_bytes": max(0, _safe_int(s_raw.get("block_cache_bytes"), 0)),
     }
 
+    bandwidth_info = _collect_bandwidth_snapshot()
+    status_alert = _build_status_alert(tg_raw, telegram_info, bandwidth_info)
+
     return {
         "ok": True,
         "indexed_messages": cache_info["indexed_messages"],
@@ -677,12 +693,281 @@ def _collect_health_snapshot() -> dict:
         "backoff_warning": telegram_info["backoff_warning"],
         "backoff_warning_message": telegram_info["backoff_warning_message"],
         "effective_rpc_gap": telegram_info["effective_rpc_gap"],
+        "alert": status_alert,
+        "bandwidth": bandwidth_info,
         "telegram": telegram_info,
         "cache": cache_info,
         "metadata": metadata_info,
         "hls": hls_info,
         "streaming": streaming_info,
     }
+
+
+def _collect_bandwidth_snapshot() -> dict:
+    """Return normalized monthly outbound bandwidth metrics (0 Telegram RPCs)."""
+    raw = {}
+    try:
+        fn = getattr(cache, "get_monthly_bandwidth", None)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, dict):
+                raw = res
+    except Exception:
+        raw = {}
+
+    month = _CTRL_RE.sub("", str(raw.get("month") or time.strftime("%Y-%m", time.gmtime()))).strip()[:16]
+    bytes_sent = max(0, _safe_int(raw.get("bytes_sent", raw.get("total_bytes", raw.get("bytes", 0))), 0))
+    used_gb = max(
+        0.0,
+        _safe_float(raw.get("gb_sent", raw.get("used_gb", raw.get("gb_used", bytes_sent / (1024 ** 3)))), 0.0),
+    )
+    cfg_warn = max(0.0, _safe_float(getattr(Config, "MONTHLY_BANDWIDTH_WARN_GB", 0.0), 0.0))
+    cfg_cap = max(0.0, _safe_float(getattr(Config, "MONTHLY_BANDWIDTH_CAP_GB", 0.0), 0.0))
+    warn_gb = max(0.0, _safe_float(raw["warn_gb"], cfg_warn)) if "warn_gb" in raw else cfg_warn
+    cap_gb = max(0.0, _safe_float(raw["cap_gb"], cfg_cap)) if "cap_gb" in raw else cfg_cap
+    raw_status = str(raw.get("status") or "").strip().lower()
+    warn_exceeded = (
+        bool(raw.get("warn_exceeded", raw.get("warning", False)))
+        or raw_status in ("warn", "warning")
+        or (warn_gb > 0 and used_gb >= warn_gb)
+    )
+    cap_exceeded = (
+        bool(raw.get("cap_exceeded", raw.get("capped", raw.get("blocked", False))))
+        or raw_status in ("cap_exceeded", "capped")
+        or (cap_gb > 0 and used_gb >= cap_gb)
+    )
+    if cap_exceeded:
+        status = "capped"
+    elif warn_exceeded:
+        status = "warning"
+    else:
+        status = "ok"
+    ref_gb = cap_gb if cap_gb > 0 else warn_gb
+    pct = round(min(100.0, (used_gb / ref_gb) * 100.0), 1) if ref_gb > 0 else None
+    return {
+        "month": month,
+        "bytes_sent": bytes_sent,
+        "used_gb": round(used_gb, 3),
+        "gb_sent": round(used_gb, 4),
+        "warn_gb": round(warn_gb, 2),
+        "cap_gb": round(cap_gb, 2),
+        "warn_exceeded": warn_exceeded,
+        "cap_exceeded": cap_exceeded,
+        "percent": pct,
+        "status": status,
+    }
+
+
+def _sanitize_alert_text(val, limit: int = 240) -> str:
+    if not isinstance(val, str):
+        return ""
+    return _CTRL_RE.sub(" ", val).strip()[:limit]
+
+
+def _build_status_alert(tg_raw: dict, telegram_info: dict, bandwidth_info: dict) -> Optional[dict]:
+    """Normalize tg_client_manager.get_status()['alert'] or synthesize a plain-English alert."""
+    bw_alert = None
+    if bandwidth_info.get("cap_exceeded"):
+        bw_alert = {
+            "level": "error",
+            "code": "bandwidth_cap",
+            "title": "Monthly bandwidth cap reached",
+            "message": (
+                f"Outbound traffic reached {bandwidth_info.get('used_gb', 0):.2f} GB "
+                f"against your {bandwidth_info.get('cap_gb', 0):.2f} GB monthly cap."
+            ),
+            "next_step": "Streaming resumes next month or after you raise/disable MONTHLY_BANDWIDTH_CAP_GB in Section 6.",
+        }
+    elif bandwidth_info.get("warn_exceeded"):
+        bw_alert = {
+            "level": "warn",
+            "code": "bandwidth_warn",
+            "title": "Monthly bandwidth warning",
+            "message": (
+                f"Outbound traffic reached {bandwidth_info.get('used_gb', 0):.2f} GB "
+                f"(warning threshold: {bandwidth_info.get('warn_gb', 0):.2f} GB)."
+            ),
+            "next_step": "Monitor usage in the health card or adjust MONTHLY_BANDWIDTH_WARN_GB in Section 6.",
+        }
+
+    raw_alert = tg_raw.get("alert") if isinstance(tg_raw, dict) else None
+    if isinstance(raw_alert, dict):
+        lvl = str(raw_alert.get("level") or raw_alert.get("severity") or "warn").strip().lower()
+        if lvl in ("ok", "healthy"):
+            return bw_alert
+        if lvl in ("critical", "danger", "fatal", "error"):
+            level = "error"
+        elif lvl in ("warn", "warning"):
+            level = "warn"
+        elif lvl == "info":
+            return bw_alert if bw_alert is not None else {
+                "level": "info",
+                "code": _sanitize_alert_text(raw_alert.get("code") or raw_alert.get("type"), 64),
+                "title": _sanitize_alert_text(raw_alert.get("title"), 120),
+                "message": _sanitize_alert_text(raw_alert.get("message") or raw_alert.get("detail"), 280),
+                "next_step": _sanitize_alert_text(raw_alert.get("next_step") or raw_alert.get("action") or raw_alert.get("hint"), 240),
+            }
+        else:
+            level = "warn"
+        title = _sanitize_alert_text(raw_alert.get("title"), 120)
+        message = _sanitize_alert_text(raw_alert.get("message") or raw_alert.get("detail"), 280)
+        next_step = _sanitize_alert_text(raw_alert.get("next_step") or raw_alert.get("action") or raw_alert.get("hint"), 240)
+        code = _sanitize_alert_text(raw_alert.get("code") or raw_alert.get("type"), 64)
+        if message or title:
+            return {
+                "level": level,
+                "code": code,
+                "title": title,
+                "message": message,
+                "next_step": next_step,
+            }
+    elif isinstance(raw_alert, str) and raw_alert.strip():
+        return {
+            "level": "warn",
+            "code": "",
+            "title": "Status notice",
+            "message": _sanitize_alert_text(raw_alert, 280),
+            "next_step": "",
+        }
+
+    fatal = telegram_info.get("fatal_error")
+    if isinstance(fatal, dict) and fatal.get("type"):
+        err_type = _sanitize_alert_text(str(fatal.get("type")), 64)
+        return {
+            "level": "error",
+            "code": err_type,
+            "title": "Telegram session needs attention",
+            "message": f"Telegram rejected the current session ({err_type}). Streaming and syncing are paused.",
+            "next_step": "Generate a fresh USER_SESSION_STRING (or check BOT_TOKEN) in Section 1, test the connection, and click Save & apply.",
+        }
+    if telegram_info.get("flood_wait_active"):
+        rem = round(max(0.0, _safe_float(telegram_info.get("flood_wait_remaining_s"), 0.0)))
+        return {
+            "level": "warn",
+            "code": "flood_wait",
+            "title": "Telegram rate limit pause",
+            "message": f"Telegram asked the addon to pause requests for about {rem}s to protect your account.",
+            "next_step": "Wait for the cooldown timer to finish before pressing Resync channels or Test Telegram connection.",
+        }
+    if telegram_info.get("backoff_warning"):
+        eff_gap = _safe_float(telegram_info.get("effective_rpc_gap"), 1.0)
+        return {
+            "level": "warn",
+            "code": "adaptive_backoff",
+            "title": "Automatic slowdown active",
+            "message": f"Requests are temporarily spaced {eff_gap:.2f}s apart after recent Telegram rate-limit notices.",
+            "next_step": "Normal playback keeps working; pacing relaxes back to your configured gap automatically after clean requests.",
+        }
+    return bw_alert
+
+
+def _validate_episode_map_fallback(parsed_map: dict) -> tuple[Optional[dict], Optional[str]]:
+    if not isinstance(parsed_map, dict):
+        return None, "episode_map must be a JSON object."
+    if len(parsed_map) > 200:
+        return None, "episode_map supports at most 200 entries."
+    cleaned: dict[str, str] = {}
+    for k, v in parsed_map.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return None, "episode_map keys and values must be strings."
+        ks = k.strip()
+        vs = v.strip()
+        if not _EP_MAP_KEY_RE.match(ks):
+            return None, f"Invalid episode_map key '{ks[:32]}' (expected e.g. '2:1', '2*', or '13')."
+        if not _EP_MAP_VAL_RE.match(vs):
+            return None, f"Invalid episode_map target '{vs[:32]}' (expected e.g. '1:14', 'abs:+24', or '+12')."
+        cleaned[ks] = vs
+    return cleaned, None
+
+
+def _validate_episode_map_input(raw_val) -> tuple[Optional[dict], object, Optional[str]]:
+    """Parse and validate episode_map JSON (dict or string, max 4096 chars).
+
+    Returns (dict_repr, store_repr, error_msg).
+    """
+    if raw_val is None or raw_val == "":
+        return {}, "", None
+    if isinstance(raw_val, str):
+        if len(raw_val) > MAX_EPISODE_MAP_CHARS:
+            return None, None, f"episode_map must be at most {MAX_EPISODE_MAP_CHARS} characters."
+        raw_str = raw_val.strip()
+        if not raw_str:
+            return {}, "", None
+
+        def _reject_const(c: str):
+            raise ValueError(f"Unsupported JSON constant: {c}")
+
+        try:
+            parsed = json.loads(raw_str, parse_constant=_reject_const)
+        except ValueError:
+            return None, None, "episode_map must be valid JSON (example: {\"2:1\": \"1:14\", \"2*\": \"abs:+24\"})."
+        if not isinstance(parsed, dict):
+            return None, None, "episode_map must be a JSON object."
+        raw_json = raw_str
+    elif isinstance(raw_val, dict):
+        try:
+            raw_json = json.dumps(raw_val, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return None, None, "episode_map must be valid JSON."
+        if len(raw_json) > MAX_EPISODE_MAP_CHARS:
+            return None, None, f"episode_map must be at most {MAX_EPISODE_MAP_CHARS} characters."
+        parsed = raw_val
+    else:
+        return None, None, "episode_map must be a JSON object or JSON string."
+
+    if not parsed:
+        return {}, "", None
+
+    val_fn = getattr(cache, "validate_episode_map", None)
+    if not callable(val_fn):
+        cleaned, err = _validate_episode_map_fallback(parsed)
+        if err:
+            return None, None, err
+        return cleaned, (json.dumps(cleaned, ensure_ascii=False) if cleaned else ""), None
+
+    try:
+        res = val_fn(parsed)
+    except ValueError as ve:
+        return None, None, _sanitize_error(ve)
+    except TypeError:
+        try:
+            res = val_fn(raw_json)
+        except ValueError as ve:
+            return None, None, _sanitize_error(ve)
+    if isinstance(res, tuple) and len(res) == 2:
+        first, second = res
+        if isinstance(second, str) and second.strip():
+            return None, None, _sanitize_error(Exception(second))
+        if first is False or first is None:
+            return None, None, "Invalid episode_map."
+        res = first
+    if isinstance(res, dict):
+        return res, res, None
+    if isinstance(res, str):
+        s = res.strip()
+        if not s:
+            return {}, "", None
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            return None, None, "Invalid episode_map JSON."
+        if not isinstance(obj, dict):
+            return None, None, "episode_map must be a JSON object."
+        return obj, s, None
+    return parsed, parsed, None
+
+
+def _parse_episode_map_loose(raw_val) -> dict:
+    """Safely convert stored episode_map (dict or JSON string) into a dict for local matching."""
+    if isinstance(raw_val, dict):
+        return raw_val
+    if isinstance(raw_val, str) and raw_val.strip():
+        try:
+            obj = json.loads(raw_val)
+            return obj if isinstance(obj, dict) else {}
+        except ValueError:
+            return {}
+    return {}
 
 
 def _validate_override_payload(body: dict) -> tuple[Optional[dict], list[str]]:
@@ -754,6 +1039,52 @@ def _validate_override_payload(body: dict) -> tuple[Optional[dict], list[str]]:
         if len(notes) > 200:
             errors.append("notes must be at most 200 characters.")
 
+    raw_poster = body.get("poster_url", "")
+    if raw_poster is None:
+        poster_url = ""
+    elif not isinstance(raw_poster, str):
+        errors.append("poster_url must be a string.")
+        poster_url = ""
+    else:
+        poster_url = raw_poster.strip()
+        if poster_url:
+            if len(poster_url) > 500:
+                errors.append("poster_url must be at most 500 characters.")
+            elif _CTRL_OR_WS_RE.search(poster_url):
+                errors.append("poster_url must not contain whitespace or control characters.")
+            else:
+                parsed_url = urlparse(poster_url)
+                if parsed_url.scheme.lower() != "https" or not parsed_url.netloc:
+                    errors.append("poster_url must start with https:// and include a valid host.")
+
+    raw_desc = body.get("description", "")
+    if raw_desc is None:
+        description = ""
+    elif not isinstance(raw_desc, str):
+        errors.append("description must be a string.")
+        description = ""
+    else:
+        description = _CTRL_RE.sub(" ", raw_desc).strip()
+        if len(description) > 1000:
+            errors.append("description must be at most 1000 characters.")
+
+    raw_anime_id = body.get("anime_id", "")
+    if raw_anime_id is None:
+        anime_id = ""
+    elif not isinstance(raw_anime_id, str):
+        errors.append("anime_id must be a string.")
+        anime_id = ""
+    else:
+        anime_id = raw_anime_id.strip().lower()
+        if anime_id and not _OVERRIDE_ANIME_ID_RE.match(anime_id):
+            errors.append("anime_id must match kitsu:123, anilist:123, or mal:123.")
+
+    episode_map_dict, episode_map_store, ep_err = _validate_episode_map_input(body.get("episode_map", ""))
+    if ep_err:
+        errors.append(ep_err)
+        episode_map_dict = {}
+        episode_map_store = ""
+
     if errors:
         return None, errors
     return {
@@ -763,6 +1094,11 @@ def _validate_override_payload(body: dict) -> tuple[Optional[dict], list[str]]:
         "year": year,
         "media_type": media_type,
         "notes": notes,
+        "poster_url": poster_url,
+        "description": description,
+        "episode_map": episode_map_dict,
+        "episode_map_store": episode_map_store,
+        "anime_id": anime_id,
     }, []
 
 
@@ -781,6 +1117,10 @@ _TUNING_DEFAULTS = {
     "ALBUM_DEBOUNCE_S": "0.75",
     "ENABLE_GAP_SYNC": "true",
     "MEMORY_MODE": "auto",
+    "ENABLE_ANIME_KITSU": "false",
+    "PREFERRED_SUB_LANG": "",
+    "MONTHLY_BANDWIDTH_WARN_GB": "0",
+    "MONTHLY_BANDWIDTH_CAP_GB": "0",
 }
 
 
@@ -904,6 +1244,7 @@ def _render_wizard(
     trust_proxy: bool = False,
     enable_channel_catalogs: bool = True,
     enable_gap_sync: bool = True,
+    enable_anime_kitsu: bool = False,
     health: Optional[dict] = None,
     manifest_url: str = "",
 ) -> str:
@@ -934,6 +1275,8 @@ def _render_wizard(
     t_info = h.get("telegram", {}) if isinstance(h.get("telegram"), dict) else {}
     hl_info = h.get("hls", {}) if isinstance(h.get("hls"), dict) else {}
     st_info = h.get("streaming", {}) if isinstance(h.get("streaming"), dict) else {}
+    bw_info = h.get("bandwidth", {}) if isinstance(h.get("bandwidth"), dict) else _collect_bandwidth_snapshot()
+    top_alert = h.get("alert") if isinstance(h.get("alert"), dict) else None
     s_info = stats if isinstance(stats, dict) else c_info
 
     cached_entries = int(s_info.get("cached_entries", c_info.get("cached_entries", 0)) or 0)
@@ -959,6 +1302,43 @@ def _render_wizard(
     elif backoff_warn:
         warn_banner_text = backoff_msg or f"Adaptive backoff active (effective RPC gap {eff_gap:.2f}s)."
 
+    alert_cls = "warn"
+    alert_style = "display:none;"
+    alert_title = ""
+    alert_msg = ""
+    alert_next = ""
+    if top_alert:
+        lvl = str(top_alert.get("level") or "warn").lower()
+        alert_cls = "error" if lvl == "error" else ("info" if lvl == "info" else "warn")
+        alert_style = ""
+        alert_title = str(top_alert.get("title") or "")
+        alert_msg = str(top_alert.get("message") or "")
+        alert_next = str(top_alert.get("next_step") or "")
+
+    bw_month = str(bw_info.get("month") or time.strftime("%Y-%m", time.gmtime()))
+    bw_used_gb = _safe_float(bw_info.get("used_gb"), 0.0)
+    bw_warn_gb = _safe_float(bw_info.get("warn_gb"), 0.0)
+    bw_cap_gb = _safe_float(bw_info.get("cap_gb"), 0.0)
+    bw_status = str(bw_info.get("status") or "ok")
+    bw_pct = bw_info.get("percent")
+    if bw_cap_gb > 0:
+        bw_usage_text = f"{bw_used_gb:.2f} GB / {bw_cap_gb:.2f} GB cap"
+    elif bw_warn_gb > 0:
+        bw_usage_text = f"{bw_used_gb:.2f} GB sent (warn at {bw_warn_gb:.2f} GB)"
+    else:
+        bw_usage_text = f"{bw_used_gb:.2f} GB sent (no cap set)"
+    if bw_status == "capped":
+        bw_sub_text = "Monthly cap reached — outbound streaming is paused until next month or until cap is raised."
+        bw_bar_cls = "bw-fill bw-err"
+    elif bw_status == "warning":
+        bw_sub_text = f"Warning threshold reached ({bw_warn_gb:.2f} GB)."
+        bw_bar_cls = "bw-fill bw-warn"
+    else:
+        bw_sub_text = "Within budget." if (bw_cap_gb > 0 or bw_warn_gb > 0) else "Tracking outbound stream bytes locally."
+        bw_bar_cls = "bw-fill bw-ok"
+    bw_bar_wrap_style = "" if bw_pct is not None else "display:none;"
+    bw_bar_width = f"{max(0.0, min(100.0, _safe_float(bw_pct, 0.0))):.1f}%"
+
     esc_manifest = markupsafe.escape(manifest_url)
     manifest_display = "" if manifest_url else "display:none;"
 
@@ -971,6 +1351,12 @@ def _render_wizard(
             <div class="stat"><span class="stat-num" id="statSessions">{watch_sessions}</span><span class="stat-label">watch sessions</span></div>
             <div class="stat"><span class="stat-num" id="statShows">{tracked_shows}</span><span class="stat-label">tracked shows</span></div>
         </div>
+    </div>
+
+    <div id="statusAlertBanner" class="alert {alert_cls}" style="{alert_style}" role="status">
+        <strong id="statusAlertTitle">{markupsafe.escape(alert_title)}</strong>
+        <div id="statusAlertMsg">{markupsafe.escape(alert_msg)}</div>
+        <div id="statusAlertNext" class="hint" style="color:inherit;opacity:0.9;">{markupsafe.escape(alert_next)}</div>
     </div>
 
     <div id="alerts"></div>
@@ -999,6 +1385,16 @@ def _render_wizard(
             <div class="h-item"><span class="h-label">Active HLS sessions</span><span class="h-val" id="hHlsSessions">{active_hls}</span></div>
             <div class="h-item"><span class="h-label">Cache / Temp bytes</span><span class="h-val" id="hBytes">{markupsafe.escape(format_size(cache_bytes))} / {markupsafe.escape(format_size(temp_bytes))}</span></div>
             <div class="h-item"><span class="h-label">ffmpeg</span><span class="h-val" id="hFfmpeg">{ffmpeg_label}</span></div>
+        </div>
+        <div id="bandwidthCard" class="bw-card">
+            <div class="bw-head">
+                <span class="h-label">Monthly Outbound Bandwidth (<span id="bwMonth">{markupsafe.escape(bw_month)}</span>)</span>
+                <span class="bw-usage" id="bwUsage">{markupsafe.escape(bw_usage_text)}</span>
+            </div>
+            <div class="bw-bar" id="bwBarWrap" style="{bw_bar_wrap_style}">
+                <div id="bwBarFill" class="{bw_bar_cls}" style="width:{bw_bar_width};"></div>
+            </div>
+            <div class="hint" id="bwSub">{markupsafe.escape(bw_sub_text)}</div>
         </div>
         <div id="hChannels" class="h-channels"></div>
     </div>
@@ -1082,7 +1478,7 @@ def _render_wizard(
     </details>
 
     <details class="sec">
-        <summary>6. Advanced &amp; anti-ban safety</summary>
+        <summary>6. Advanced &amp; safety</summary>
         <div class="grid">
             {_field("TG_MIN_RPC_GAP", "Min gap between Telegram RPCs (seconds)", values, "1.0", input_type="number", min_val="0.25", max_val="30", step="0.05",
                     hint="Minimum pacing delay between Telegram API requests (0.25–30.0)")}
@@ -1107,7 +1503,19 @@ def _render_wizard(
                 <select id="f_MEMORY_MODE" data-key="MEMORY_MODE">{mem_options}</select>
                 <div class="hint">Tunes in-memory cache and buffer sizes for small 512 MB containers vs standard servers (auto / low / standard)</div>
             </div>
+            {_field("PREFERRED_SUB_LANG", "Preferred subtitle language (optional)", values, "en",
+                    hint="Optional 2–3 lowercase ISO language code (e.g. en, hi, jpn). Leave empty for no preference.")}
         </div>
+        <div class="grid">
+            {_field("MONTHLY_BANDWIDTH_WARN_GB", "Monthly bandwidth warning (GB)", values, "0", input_type="number", min_val="0", max_val="100000", step="0.1",
+                    hint="Show a warning banner when monthly outbound traffic passes this GB (0 = off)")}
+            {_field("MONTHLY_BANDWIDTH_CAP_GB", "Monthly bandwidth cap (GB)", values, "0", input_type="number", min_val="0", max_val="100000", step="0.1",
+                    hint="Pause outbound streaming above this monthly GB limit (0 = unlimited)")}
+        </div>
+        <label class="toggle">
+            <input type="checkbox" id="f_ENABLE_ANIME_KITSU" data-key="ENABLE_ANIME_KITSU" {"checked" if enable_anime_kitsu else ""}>
+            <span>Enable optional anime metadata lookup via Kitsu (off by default)</span>
+        </label>
         <label class="toggle">
             <input type="checkbox" id="f_ENABLE_CHANNEL_CATALOGS" data-key="ENABLE_CHANNEL_CATALOGS" {"checked" if enable_channel_catalogs else ""}>
             <span>Expose channel-scoped catalog rows when multiple channels are configured (no private IDs exposed)</span>
@@ -1122,17 +1530,17 @@ def _render_wizard(
         </label>
     </details>
 
-    <details class="sec">
-        <summary>7. Manual title &amp; IMDb overrides</summary>
-        <p class="hint" style="margin-top:10px;">Map ambiguous personal filenames or caption keywords to a clean title, year, or IMDb ID (applied locally with zero Telegram RPCs).</p>
+    <details class="sec" id="secOverrides">
+        <summary>7. Manual title, poster &amp; episode overrides</summary>
+        <p class="hint" style="margin-top:10px;">Map ambiguous personal filenames or caption keywords to a clean title, year, IMDb or anime ID, HTTPS poster URL, short description, or episode remapping (applied locally with zero Telegram RPCs).</p>
         <div class="grid">
             <div class="field">
                 <label for="ov_key">Match key (required)</label>
-                <input id="ov_key" type="text" maxlength="200" placeholder="e.g. demo clip 2025">
+                <input id="ov_key" type="text" maxlength="200" placeholder="e.g. demo anime">
             </div>
             <div class="field">
                 <label for="ov_title">Display title</label>
-                <input id="ov_title" type="text" maxlength="200" placeholder="e.g. Sample Archive Video">
+                <input id="ov_title" type="text" maxlength="200" placeholder="e.g. Sample Series">
             </div>
         </div>
         <div class="grid">
@@ -1141,11 +1549,15 @@ def _render_wizard(
                 <input id="ov_imdb" type="text" maxlength="16" placeholder="tt1234567">
             </div>
             <div class="field">
-                <label for="ov_year">Year (optional)</label>
-                <input id="ov_year" type="number" min="1900" max="2100" placeholder="2025">
+                <label for="ov_anime_id">Anime ID (optional)</label>
+                <input id="ov_anime_id" type="text" maxlength="32" placeholder="kitsu:123 / anilist:123 / mal:123">
             </div>
         </div>
         <div class="grid">
+            <div class="field">
+                <label for="ov_year">Year (optional)</label>
+                <input id="ov_year" type="number" min="1900" max="2100" placeholder="2025">
+            </div>
             <div class="field">
                 <label for="ov_type">Media type (optional)</label>
                 <select id="ov_type">
@@ -1154,10 +1566,25 @@ def _render_wizard(
                     <option value="series">Series</option>
                 </select>
             </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="ov_poster">Poster URL (optional, https:// only)</label>
+                <input id="ov_poster" type="url" maxlength="500" placeholder="https://example.com/poster.jpg">
+            </div>
             <div class="field">
                 <label for="ov_notes">Notes (optional)</label>
                 <input id="ov_notes" type="text" maxlength="200" placeholder="Short note">
             </div>
+        </div>
+        <div class="field" style="margin-top:10px;">
+            <label for="ov_description">Description (optional, max 1000 chars)</label>
+            <textarea id="ov_description" rows="2" maxlength="1000" placeholder="Short custom description shown in Stremio"></textarea>
+        </div>
+        <div class="field" style="margin-top:10px;">
+            <label for="ov_episode_map">Episode map JSON (optional, max 4096 chars)</label>
+            <textarea id="ov_episode_map" rows="2" maxlength="4096" placeholder='{{"2:1": "1:14", "2*": "abs:+24"}}'></textarea>
+            <div class="hint">Remap season/episode numbering cleanly. Example: <code>{{"2:1": "1:14", "2*": "abs:+24"}}</code></div>
         </div>
         <div class="actions" style="margin-top:12px;">
             <button type="button" class="btn secondary" id="btnAddOverride">Save override</button>
@@ -1208,6 +1635,65 @@ def _render_wizard(
         <div class="actions" style="margin-top:10px;">
             <button type="button" class="btn secondary" id="btnRestoreBackup">Restore backup</button>
         </div>
+    </details>
+
+    <details class="sec">
+        <summary>11. Why didn&apos;t this match? (Match tester)</summary>
+        <p class="hint" style="margin-top:10px;">Dry-run filename parsing, fansub/CRC stripping, override matching, episode remapping, and match scoring locally (zero Telegram or provider RPCs).</p>
+        <div class="grid">
+            <div class="field">
+                <label for="mt_filename">Filename</label>
+                <input id="mt_filename" type="text" maxlength="500" placeholder="[SampleGroup] Demo Anime - 05 [1080p][ABCD1234].mkv">
+            </div>
+            <div class="field">
+                <label for="mt_caption">Caption (optional)</label>
+                <input id="mt_caption" type="text" maxlength="500" placeholder="Optional Telegram message caption">
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="mt_title">Target title (optional)</label>
+                <input id="mt_title" type="text" maxlength="200" placeholder="e.g. Demo Anime">
+            </div>
+            <div class="field">
+                <label for="mt_target_id">Target ID (optional)</label>
+                <input id="mt_target_id" type="text" maxlength="64" placeholder="tt1234567 or kitsu:123">
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="mt_year">Target year (optional)</label>
+                <input id="mt_year" type="number" min="1900" max="2100" placeholder="2025">
+            </div>
+            <div class="field">
+                <label for="mt_season">Target season (optional)</label>
+                <input id="mt_season" type="number" min="0" max="99" placeholder="1">
+            </div>
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="mt_episode">Target episode (optional)</label>
+                <input id="mt_episode" type="number" min="0" max="9999" placeholder="5">
+            </div>
+            <div class="field">
+                <label for="mt_abs_episode">Target absolute episode (optional)</label>
+                <input id="mt_abs_episode" type="number" min="0" max="9999" placeholder="29">
+            </div>
+        </div>
+        <div class="actions" style="margin-top:12px;">
+            <button type="button" class="btn secondary" id="btnMatchTest">Test match</button>
+        </div>
+        <div id="matchTestResult" class="mt-result" style="display:none;"></div>
+    </details>
+
+    <details class="sec">
+        <summary>12. Unmatched / no-poster files</summary>
+        <p class="hint" style="margin-top:10px;">Lists local indexed video files that have no match or poster yet (zero Telegram RPCs). Click <strong>Add Override</strong> to pre-fill Section 7.</p>
+        <div class="actions" style="margin-top:12px;">
+            <button type="button" class="btn secondary" id="btnLoadUnmatched">Refresh list</button>
+        </div>
+        <div id="unmatchedSummary" class="hint"></div>
+        <div id="unmatchedList" class="overrides-list"></div>
     </details>
 
     <div class="actions">
@@ -1302,6 +1788,65 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             fallback();
         }
     }
+    function renderStatusAlert(alertObj) {
+        const box = document.getElementById('statusAlertBanner');
+        const tEl = document.getElementById('statusAlertTitle');
+        const mEl = document.getElementById('statusAlertMsg');
+        const nEl = document.getElementById('statusAlertNext');
+        if (!box) return;
+        if (!alertObj || (!alertObj.title && !alertObj.message)) {
+            box.style.display = 'none';
+            if (tEl) tEl.textContent = '';
+            if (mEl) mEl.textContent = '';
+            if (nEl) nEl.textContent = '';
+            return;
+        }
+        const lvl = String(alertObj.level || 'warn').toLowerCase();
+        box.className = 'alert ' + (lvl === 'error' ? 'error' : (lvl === 'info' ? 'info' : 'warn'));
+        if (tEl) tEl.textContent = String(alertObj.title || '');
+        if (mEl) mEl.textContent = String(alertObj.message || '');
+        if (nEl) nEl.textContent = String(alertObj.next_step || '');
+        box.style.display = '';
+    }
+    function renderBandwidth(bw) {
+        const monthEl = document.getElementById('bwMonth');
+        const usageEl = document.getElementById('bwUsage');
+        const subEl = document.getElementById('bwSub');
+        const wrapEl = document.getElementById('bwBarWrap');
+        const fillEl = document.getElementById('bwBarFill');
+        if (!bw || !usageEl) return;
+        if (monthEl) monthEl.textContent = String(bw.month || '');
+        const usedGb = Number(bw.used_gb) || 0;
+        const warnGb = Number(bw.warn_gb) || 0;
+        const capGb = Number(bw.cap_gb) || 0;
+        if (capGb > 0) {
+            usageEl.textContent = usedGb.toFixed(2) + ' GB / ' + capGb.toFixed(2) + ' GB cap';
+        } else if (warnGb > 0) {
+            usageEl.textContent = usedGb.toFixed(2) + ' GB sent (warn at ' + warnGb.toFixed(2) + ' GB)';
+        } else {
+            usageEl.textContent = usedGb.toFixed(2) + ' GB sent (no cap set)';
+        }
+        const st = String(bw.status || 'ok');
+        if (subEl) {
+            if (st === 'capped') {
+                subEl.textContent = 'Monthly cap reached — outbound streaming is paused until next month or until cap is raised.';
+            } else if (st === 'warning') {
+                subEl.textContent = 'Warning threshold reached (' + warnGb.toFixed(2) + ' GB).';
+            } else {
+                subEl.textContent = (capGb > 0 || warnGb > 0) ? 'Within budget.' : 'Tracking outbound stream bytes locally.';
+            }
+        }
+        if (wrapEl && fillEl) {
+            if (bw.percent === null || bw.percent === undefined) {
+                wrapEl.style.display = 'none';
+            } else {
+                wrapEl.style.display = '';
+                const pct = Math.max(0, Math.min(100, Number(bw.percent) || 0));
+                fillEl.style.width = pct.toFixed(1) + '%';
+                fillEl.className = 'bw-fill ' + (st === 'capped' ? 'bw-err' : (st === 'warning' ? 'bw-warn' : 'bw-ok'));
+            }
+        }
+    }
     function renderHealth(data) {
         if (!data || !data.ok) return;
         const c = data.cache || {};
@@ -1320,6 +1865,9 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         setText('hHlsSessions', h.active_hls_sessions || 0);
         setText('hBytes', fmtBytes((c.db_size_bytes || 0) + (s.block_cache_bytes || 0)) + ' / ' + fmtBytes((h.temp_disk_bytes || 0) + (h.seg_cache_bytes || 0)));
         setText('hFfmpeg', h.ffmpeg_available ? 'Ready' : 'Missing');
+
+        renderStatusAlert(data.alert || null);
+        renderBandwidth(data.bandwidth || null);
 
         const warn = document.getElementById('healthWarning');
         if (warn) {
@@ -1380,6 +1928,33 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             if (j) renderHealth(j);
         } catch (e) {}
     }
+    function prefillOverrideForm(ov) {
+        if (!ov) return;
+        const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+        setVal('ov_key', String(ov.match_key || ov.suggested_key || ''));
+        setVal('ov_title', String(ov.title || ov.suggested_title || ''));
+        setVal('ov_imdb', String(ov.imdb_id || ''));
+        setVal('ov_anime_id', String(ov.anime_id || ''));
+        setVal('ov_year', ov.year ? String(ov.year) : '');
+        setVal('ov_type', String(ov.media_type || ''));
+        setVal('ov_poster', String(ov.poster_url || ''));
+        setVal('ov_notes', String(ov.notes || ''));
+        setVal('ov_description', String(ov.description || ''));
+        let epText = '';
+        if (ov.episode_map && typeof ov.episode_map === 'object' && Object.keys(ov.episode_map).length > 0) {
+            try { epText = JSON.stringify(ov.episode_map); } catch (e) { epText = ''; }
+        } else if (typeof ov.episode_map === 'string' && ov.episode_map.trim()) {
+            epText = ov.episode_map.trim();
+        }
+        setVal('ov_episode_map', epText);
+        const det = document.getElementById('secOverrides');
+        if (det) det.open = true;
+        const keyEl = document.getElementById('ov_key');
+        if (keyEl) {
+            keyEl.scrollIntoView({behavior: 'smooth', block: 'center'});
+            setTimeout(() => { try { keyEl.focus(); } catch (e) {} }, 200);
+        }
+    }
     function renderOverrides(list) {
         const container = document.getElementById('overridesList');
         if (!container) return;
@@ -1395,7 +1970,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         tbl.className = 'mini-table';
         const thead = document.createElement('thead');
         const hr = document.createElement('tr');
-        ['Match Key', 'Title', 'IMDb', 'Year', 'Type', 'Action'].forEach(lbl => {
+        ['Match Key', 'Title', 'IDs', 'Year', 'Type', 'Extras', 'Action'].forEach(lbl => {
             const th = document.createElement('th');
             th.textContent = lbl;
             hr.appendChild(th);
@@ -1406,12 +1981,22 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         list.forEach(ov => {
             const tr = document.createElement('tr');
             const key = String(ov.match_key || '');
+            const idParts = [];
+            if (ov.imdb_id) idParts.push(String(ov.imdb_id));
+            if (ov.anime_id) idParts.push(String(ov.anime_id));
+            const extras = [];
+            if (ov.poster_url) extras.push('Poster');
+            if (ov.description) extras.push('Desc');
+            const hasEpMap = (ov.episode_map && typeof ov.episode_map === 'object' && Object.keys(ov.episode_map).length > 0)
+                || (typeof ov.episode_map === 'string' && ov.episode_map.trim() !== '' && ov.episode_map.trim() !== '{}');
+            if (hasEpMap) extras.push('EpMap');
             const cols = [
                 key,
                 String(ov.title || ''),
-                String(ov.imdb_id || ''),
+                idParts.join(' · '),
                 ov.year ? String(ov.year) : '',
                 String(ov.media_type || ''),
+                extras.join(', '),
             ];
             cols.forEach(v => {
                 const td = document.createElement('td');
@@ -1419,6 +2004,13 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 tr.appendChild(td);
             });
             const act = document.createElement('td');
+            const actWrap = document.createElement('div');
+            actWrap.className = 'btn-row';
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.className = 'btn secondary btn-sm';
+            editBtn.textContent = 'Edit';
+            editBtn.addEventListener('click', () => prefillOverrideForm(ov));
             const delBtn = document.createElement('button');
             delBtn.type = 'button';
             delBtn.className = 'btn danger btn-sm';
@@ -1433,7 +2025,9 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 alertBox(res.ok ? 'Override deleted.' : ('Delete failed: ' + (j.detail || 'unknown')), res.ok);
                 if (res.ok) { loadOverrides(); refreshHealth(); }
             });
-            act.appendChild(delBtn);
+            actWrap.appendChild(editBtn);
+            actWrap.appendChild(delBtn);
+            act.appendChild(actWrap);
             tr.appendChild(act);
             tbody.appendChild(tr);
         });
@@ -1446,6 +2040,141 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             if (!res.ok) return;
             const j = await res.json().catch(() => ({}));
             renderOverrides(j.overrides || []);
+        } catch (e) {}
+    }
+    function appendBadge(parent, text, cls) {
+        const span = document.createElement('span');
+        span.className = 'badge ' + (cls || 'badge-info');
+        span.textContent = String(text);
+        parent.appendChild(span);
+    }
+    function renderMatchTestResult(data) {
+        const box = document.getElementById('matchTestResult');
+        if (!box) return;
+        box.innerHTML = '';
+        box.style.display = '';
+        if (!data || !data.ok) {
+            const err = document.createElement('div');
+            err.className = 'alert error';
+            err.textContent = String(data?.detail || 'Match test failed.');
+            box.appendChild(err);
+            return;
+        }
+        const m = data.matcher || {};
+        const p = data.parsed || {};
+        const mi = data.media_info || {};
+        const ov = data.override || {};
+        const verdict = document.createElement('div');
+        const isGood = Boolean(data.is_video_media) && (m.matched === true || (m.score === null && ov.matched));
+        verdict.className = 'alert ' + (isGood ? 'success' : (data.is_video_media ? 'warn' : 'error'));
+        verdict.textContent = String(data.verdict || '');
+        box.appendChild(verdict);
+
+        const badges = document.createElement('div');
+        badges.className = 'badge-row';
+        appendBadge(badges, data.is_video_media ? 'Video media' : 'Not video media', data.is_video_media ? 'badge-ok' : 'badge-err');
+        if (mi.resolution && mi.resolution !== 'Unknown') appendBadge(badges, mi.resolution, 'badge-info');
+        if (mi.container) appendBadge(badges, mi.container, 'badge-info');
+        if (mi.direct_play_badge) appendBadge(badges, mi.direct_play_badge, mi.direct_play ? 'badge-ok' : 'badge-warn');
+        if (m.score !== null && m.score !== undefined) {
+            appendBadge(badges, 'Score: ' + m.score + ' / ' + (m.threshold || 55) + ' min', m.matched ? 'badge-ok' : 'badge-err');
+        }
+        box.appendChild(badges);
+
+        const tbl = document.createElement('table');
+        tbl.className = 'mini-table';
+        const tbody = document.createElement('tbody');
+        const splitText = p.split_info ? (String(p.split_info.base_name || '') + ' (Part ' + String(p.split_info.part || '?') + ')') : 'None';
+        const epText = (p.season !== null && p.season !== undefined && p.episode !== null && p.episode !== undefined)
+            ? ('S' + String(p.season).padStart(2, '0') + 'E' + String(p.episode).padStart(2, '0'))
+            : 'None';
+        const rows = [
+            ['Stripped text (fansub/CRC)', String(data.cleaned_text || '-')],
+            ['Parsed title', String(p.title || '-')],
+            ['Parsed year', p.year ? String(p.year) : 'None'],
+            ['Parsed season / episode', epText],
+            ['Parsed absolute episode', (p.abs_episode !== null && p.abs_episode !== undefined) ? String(p.abs_episode) : 'None'],
+            ['Split info', splitText],
+            ['Matched override', ov.matched ? (String(ov.match_key || '') + (ov.title ? (' → ' + String(ov.title)) : '')) : 'None'],
+            ['Remapped episode', ov.remapped_episode ? String(ov.remapped_episode) : 'None'],
+        ];
+        rows.forEach(([k, v]) => {
+            const tr = document.createElement('tr');
+            const th = document.createElement('th');
+            th.textContent = k;
+            const td = document.createElement('td');
+            td.textContent = v;
+            tr.appendChild(th);
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+        });
+        tbl.appendChild(tbody);
+        box.appendChild(tbl);
+    }
+    function renderUnmatched(data) {
+        const sumEl = document.getElementById('unmatchedSummary');
+        const listEl = document.getElementById('unmatchedList');
+        if (!listEl) return;
+        listEl.innerHTML = '';
+        const items = Array.isArray(data?.items) ? data.items : [];
+        if (sumEl) {
+            sumEl.textContent = items.length === 0
+                ? 'No unmatched or no-poster files found in the local index.'
+                : ('Showing ' + items.length + ' unmatched / no-poster file(s) from the local index.');
+        }
+        if (items.length === 0) return;
+        const tbl = document.createElement('table');
+        tbl.className = 'mini-table';
+        const thead = document.createElement('thead');
+        const hr = document.createElement('tr');
+        ['File Name', 'Channel', 'Reason', 'Suggested Key', 'Action'].forEach(lbl => {
+            const th = document.createElement('th');
+            th.textContent = lbl;
+            hr.appendChild(th);
+        });
+        thead.appendChild(hr);
+        tbl.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        items.forEach(item => {
+            const tr = document.createElement('tr');
+            const ch = item.channel_label ? String(item.channel_label) : ('Channel ' + (item.channel_index || '?'));
+            const loc = item.msg_id ? (ch + ' #' + String(item.msg_id)) : ch;
+            [
+                String(item.file_name || ''),
+                loc,
+                String(item.reason || 'unmatched'),
+                String(item.suggested_key || ''),
+            ].forEach(val => {
+                const td = document.createElement('td');
+                td.textContent = val;
+                tr.appendChild(td);
+            });
+            const act = document.createElement('td');
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn secondary btn-sm';
+            btn.textContent = 'Add Override';
+            btn.addEventListener('click', () => {
+                prefillOverrideForm({
+                    match_key: String(item.suggested_key || ''),
+                    title: String(item.suggested_title || ''),
+                    year: item.year || '',
+                    media_type: String(item.media_type || ''),
+                });
+            });
+            act.appendChild(btn);
+            tr.appendChild(act);
+            tbody.appendChild(tr);
+        });
+        tbl.appendChild(tbody);
+        listEl.appendChild(tbl);
+    }
+    async function loadUnmatched() {
+        try {
+            const res = await fetch('/configure/unmatched', {headers: authOnlyHeaders(), cache: 'no-store'});
+            if (!res.ok) return;
+            const j = await res.json().catch(() => ({}));
+            renderUnmatched(j);
         } catch (e) {}
     }
     function renderDuplicates(data) {
@@ -1652,19 +2381,36 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             if (res.ok) refreshHealth();
         });
         document.getElementById('btnAddOverride')?.addEventListener('click', async () => {
+            const epRaw = (document.getElementById('ov_episode_map')?.value || '').trim();
+            if (epRaw) {
+                try {
+                    const parsedEp = JSON.parse(epRaw);
+                    if (!parsedEp || typeof parsedEp !== 'object' || Array.isArray(parsedEp)) {
+                        alertBox('Episode map must be a JSON object (e.g. {"2:1": "1:14", "2*": "abs:+24"}).', false);
+                        return;
+                    }
+                } catch (err) {
+                    alertBox('Invalid episode map JSON: ' + err.message, false);
+                    return;
+                }
+            }
             const payload = {
                 match_key: (document.getElementById('ov_key')?.value || '').trim(),
                 title: (document.getElementById('ov_title')?.value || '').trim(),
                 imdb_id: (document.getElementById('ov_imdb')?.value || '').trim(),
+                anime_id: (document.getElementById('ov_anime_id')?.value || '').trim(),
                 year: (document.getElementById('ov_year')?.value || '').trim(),
                 media_type: (document.getElementById('ov_type')?.value || '').trim(),
+                poster_url: (document.getElementById('ov_poster')?.value || '').trim(),
                 notes: (document.getElementById('ov_notes')?.value || '').trim(),
+                description: (document.getElementById('ov_description')?.value || '').trim(),
+                episode_map: epRaw,
             };
             const res = await fetch('/configure/overrides', {method:'POST', headers: authHeaders(), body: JSON.stringify(payload)});
             const j = await res.json().catch(() => ({}));
             if (res.ok && j.ok) {
                 alertBox('Override saved.', true);
-                ['ov_key', 'ov_title', 'ov_imdb', 'ov_year', 'ov_notes'].forEach(id => {
+                ['ov_key', 'ov_title', 'ov_imdb', 'ov_anime_id', 'ov_year', 'ov_poster', 'ov_notes', 'ov_description', 'ov_episode_map'].forEach(id => {
                     const el = document.getElementById(id); if (el) el.value = '';
                 });
                 const sel = document.getElementById('ov_type'); if (sel) sel.value = '';
@@ -1773,6 +2519,35 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             } catch (err) { alertBox('Restore failed: ' + err, false); }
             if (btn) { btn.disabled = false; btn.textContent = 'Restore backup'; }
         });
+        document.getElementById('btnMatchTest')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnMatchTest');
+            if (btn) { btn.disabled = true; btn.textContent = 'Testing...'; }
+            try {
+                const payload = {
+                    filename: (document.getElementById('mt_filename')?.value || '').trim(),
+                    caption: (document.getElementById('mt_caption')?.value || '').trim(),
+                    target_id: (document.getElementById('mt_target_id')?.value || '').trim(),
+                    title: (document.getElementById('mt_title')?.value || '').trim(),
+                    year: (document.getElementById('mt_year')?.value || '').trim(),
+                    season: (document.getElementById('mt_season')?.value || '').trim(),
+                    episode: (document.getElementById('mt_episode')?.value || '').trim(),
+                    abs_episode: (document.getElementById('mt_abs_episode')?.value || '').trim(),
+                };
+                const res = await fetch('/configure/match-test', {method:'POST', headers: authHeaders(), body: JSON.stringify(payload)});
+                const j = await res.json().catch(() => ({}));
+                renderMatchTestResult(res.ok ? j : {ok: false, detail: j.detail || ('HTTP ' + res.status)});
+            } catch (err) {
+                renderMatchTestResult({ok: false, detail: String(err)});
+            }
+            if (btn) { btn.disabled = false; btn.textContent = 'Test match'; }
+        });
+        document.getElementById('btnLoadUnmatched')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnLoadUnmatched');
+            if (btn) { btn.disabled = true; btn.textContent = 'Loading...'; }
+            try { await loadUnmatched(); } finally {
+                if (btn) { btn.disabled = false; btn.textContent = 'Refresh list'; }
+            }
+        });
         document.getElementById('btnLogout')?.addEventListener('click', async () => {
             try {
                 await fetch('/configure/logout', {method:'POST', headers: authHeaders(), body: '{}'});
@@ -1782,6 +2557,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         });
         refreshHealth();
         loadOverrides();
+        loadUnmatched();
     }
     function bindAuthHandlers() {
         document.getElementById('loginForm')?.addEventListener('submit', async (e) => {
@@ -1930,6 +2706,22 @@ h1 {{ font-family:'Plus Jakarta Sans',sans-serif; font-size:1.7rem; letter-spaci
 .test-result {{ font-size:.82rem; margin-left:10px; }}
 .foot-note {{ color:var(--text2); font-size:.78rem; line-height:1.6; }}
 .foot-note code {{ background:#27272a; padding:2px 6px; border-radius:4px; }}
+.bw-card {{ margin-top:12px; background:#09090b; border:1px solid var(--border); border-radius:8px; padding:12px 14px; }}
+.bw-head {{ display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }}
+.bw-usage {{ font-size:.86rem; font-weight:600; color:var(--text); }}
+.bw-bar {{ height:8px; background:#27272a; border-radius:99px; overflow:hidden; margin-top:8px; }}
+.bw-fill {{ height:100%; border-radius:99px; transition:width .25s ease; }}
+.bw-ok {{ background:var(--green); }}
+.bw-warn {{ background:var(--amber); }}
+.bw-err {{ background:var(--red); }}
+.mt-result {{ margin-top:14px; }}
+.badge-row {{ display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }}
+.badge {{ display:inline-block; padding:3px 10px; border-radius:99px; font-size:.74rem; font-weight:600; border:1px solid var(--border); }}
+.badge-ok {{ background:rgba(34,197,94,.12); color:#86efac; border-color:rgba(34,197,94,.4); }}
+.badge-warn {{ background:rgba(245,158,11,.12); color:#fcd34d; border-color:rgba(245,158,11,.45); }}
+.badge-err {{ background:rgba(239,68,68,.12); color:#fca5a5; border-color:rgba(239,68,68,.4); }}
+.badge-info {{ background:rgba(96,165,250,.12); color:#93c5fd; border-color:rgba(96,165,250,.4); }}
+.btn-row {{ display:flex; gap:6px; flex-wrap:nowrap; }}
 .site-footer {{ margin-top:26px; padding-top:16px; border-top:1px solid var(--border); text-align:center; font-size:.78rem; color:var(--text2); }}
 .site-footer a {{ color:#c4b5fd; text-decoration:none; }}
 .site-footer a:hover {{ text-decoration:underline; }}
@@ -2321,6 +3113,7 @@ def _render_wizard_for_request(values: dict, request: Request) -> str:
         trust_proxy=bool(getattr(Config, "TRUST_PROXY_HEADERS", False)),
         enable_channel_catalogs=bool(getattr(Config, "ENABLE_CHANNEL_CATALOGS", True)),
         enable_gap_sync=bool(getattr(Config, "ENABLE_GAP_SYNC", True)),
+        enable_anime_kitsu=bool(getattr(Config, "ENABLE_ANIME_KITSU", False)),
         health=health,
         manifest_url=_build_manifest_url(request) if has_creds else "",
     )
@@ -3229,15 +4022,33 @@ async def configure_upsert_override(request: Request):
             JSONResponse({"ok": False, "detail": "Overrides store unavailable"}, status_code=503)
         )
     try:
-        saved = set_fn(
-            cleaned["match_key"],
-            title=cleaned["title"],
-            imdb_id=cleaned["imdb_id"],
-            year=cleaned["year"],
-            media_type=cleaned["media_type"],
-            notes=cleaned["notes"],
-        )
+        kwargs = {
+            "title": cleaned["title"],
+            "imdb_id": cleaned["imdb_id"],
+            "year": cleaned["year"],
+            "media_type": cleaned["media_type"],
+            "notes": cleaned["notes"],
+        }
+        opt_kwargs = {
+            "poster_url": cleaned["poster_url"],
+            "description": cleaned["description"],
+            "episode_map": cleaned["episode_map_store"],
+            "anime_id": cleaned["anime_id"],
+        }
+        try:
+            sig = inspect.signature(set_fn)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            for ok_name, ok_val in opt_kwargs.items():
+                if has_var_kw or ok_name in sig.parameters:
+                    kwargs[ok_name] = ok_val
+        except (TypeError, ValueError):
+            pass
+        saved = set_fn(cleaned["match_key"], **kwargs)
         return _apply_security_headers(JSONResponse({"ok": True, "override": saved}))
+    except ValueError as ve:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": _sanitize_error(ve)}, status_code=400)
+        )
     except Exception as e:
         logger.error(f"Failed to save override: {_sanitize_error(e)}")
         return _apply_security_headers(
@@ -3278,6 +4089,515 @@ async def configure_delete_override(match_key: str, request: Request):
         logger.error(f"Failed to delete override: {_sanitize_error(e)}")
         return _apply_security_headers(
             JSONResponse({"ok": False, "detail": "Failed to delete override"}, status_code=500)
+        )
+
+
+def _strip_fansub_crc_local(text: str) -> str:
+    if not text:
+        return ""
+    s = _FANSUB_HEAD_RE.sub("", text)
+    s = _CRC_TAG_RE.sub("", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _apply_episode_map_fallback(
+    ep_map: dict,
+    season: Optional[int],
+    episode: Optional[int],
+    abs_episode: Optional[int] = None,
+) -> Optional[str]:
+    if not ep_map:
+        return None
+    if season is not None and episode is not None:
+        exact_key = f"{season}:{episode}"
+        if exact_key in ep_map:
+            return str(ep_map[exact_key])
+        wild_key = f"{season}*"
+        if wild_key in ep_map:
+            target = str(ep_map[wild_key]).strip()
+            if target.lower().startswith("abs:"):
+                raw_off = target[4:].strip()
+                off = config_store._parse_strict_int(raw_off)
+                if off is not None:
+                    return f"abs:{episode + off}"
+                return target
+            off = config_store._parse_strict_int(target)
+            if off is not None and (target.startswith("+") or target.startswith("-")):
+                return f"{season}:{episode + off}"
+            return target
+    if episode is not None and str(episode) in ep_map:
+        return str(ep_map[str(episode)])
+    if abs_episode is not None and str(abs_episode) in ep_map:
+        return str(ep_map[str(abs_episode)])
+    return None
+
+
+def _run_match_test_local(body: dict) -> tuple[Optional[dict], Optional[str]]:
+    import search_utils
+    import utils
+
+    if not isinstance(body, dict):
+        return None, "Request body must be a JSON object."
+
+    def _clean_str(key: str, max_len: int) -> tuple[str, Optional[str]]:
+        raw = body.get(key, "")
+        if raw is None:
+            return "", None
+        if not isinstance(raw, str):
+            return "", f"{key} must be a string."
+        val = _CTRL_RE.sub(" ", raw).strip()
+        if len(val) > max_len:
+            return "", f"{key} must be at most {max_len} characters."
+        return val, None
+
+    def _clean_opt_int(key: str, lo: int, hi: int) -> tuple[Optional[int], Optional[str]]:
+        raw = body.get(key)
+        if raw in (None, ""):
+            return None, None
+        parsed = config_store._parse_strict_int(raw)
+        if parsed is None or parsed < lo or parsed > hi:
+            return None, f"{key} must be an integer between {lo} and {hi}."
+        return parsed, None
+
+    filename, err = _clean_str("filename", 500)
+    if err:
+        return None, err
+    caption, err = _clean_str("caption", 500)
+    if err:
+        return None, err
+    if not filename and not caption:
+        return None, "Provide a filename or caption to test."
+    target_id, err = _clean_str("target_id", 64)
+    if err:
+        return None, err
+    target_title, err = _clean_str("title", 200)
+    if err:
+        return None, err
+    target_year, err = _clean_opt_int("year", 1900, 2100)
+    if err:
+        return None, err
+    target_season, err = _clean_opt_int("season", 0, 99)
+    if err:
+        return None, err
+    target_episode, err = _clean_opt_int("episode", 0, 9999)
+    if err:
+        return None, err
+    target_abs_ep, err = _clean_opt_int("abs_episode", 0, 9999)
+    if err:
+        return None, err
+
+    combined = f"{filename} {caption}".strip()
+    strip_fn = (
+        getattr(utils, "strip_anime_noise", None)
+        or getattr(utils, "strip_fansub_tags", None)
+        or getattr(search_utils, "strip_fansub_tags", None)
+    )
+    if callable(strip_fn):
+        try:
+            cleaned_text = _strip_fansub_crc_local(str(strip_fn(combined) or "").strip())
+        except Exception:
+            cleaned_text = _strip_fansub_crc_local(combined)
+        try:
+            cleaned_fn = _strip_fansub_crc_local(str(strip_fn(filename) or "").strip()) if filename else cleaned_text
+        except Exception:
+            cleaned_fn = _strip_fansub_crc_local(filename) if filename else cleaned_text
+    else:
+        cleaned_text = _strip_fansub_crc_local(combined)
+        cleaned_fn = _strip_fansub_crc_local(filename) if filename else cleaned_text
+
+    # Parse metadata locally
+    p_season, p_episode = utils.parse_season_episode(cleaned_fn)
+    if p_season is None and p_episode is None:
+        se_pair = search_utils.extract_season_episode_pair(cleaned_text)
+        if se_pair:
+            p_season, p_episode = se_pair
+
+    abs_fn = (
+        getattr(utils, "parse_absolute_episode", None)
+        or getattr(utils, "parse_abs_episode", None)
+        or getattr(search_utils, "extract_absolute_episode", None)
+    )
+    p_abs = None
+    if callable(abs_fn):
+        try:
+            raw_abs = abs_fn(filename or cleaned_text)
+            if isinstance(raw_abs, int) and not isinstance(raw_abs, bool):
+                p_abs = raw_abs
+        except Exception:
+            p_abs = None
+    if p_abs is None:
+        standalone = search_utils.extract_standalone_episode(cleaned_fn or cleaned_text)
+        if standalone is not None:
+            p_abs = standalone
+        elif p_season == 1 and p_episode is not None and not re.search(r"(?<![a-z0-9])s\s*0*1", cleaned_fn, re.IGNORECASE):
+            p_abs = p_episode
+
+    split_base, split_part = utils.parse_split_info(filename or caption)
+    split_info = {"base_name": split_base, "part": split_part} if split_base and split_part is not None else None
+
+    year_hits = search_utils.RE_YEAR.findall(cleaned_fn) or search_utils.RE_YEAR.findall(caption)
+    p_year = int(year_hits[0]) if year_hits else None
+
+    p_title = utils.get_search_query_from_filename(cleaned_fn) if cleaned_fn else ""
+    if p_title:
+        p_title = utils.clean_title_prefix(p_title) or p_title
+        p_title = p_title.strip(" -_.")
+
+    # Check media classification & badges locally
+    guessed_mime = utils.infer_video_mime(filename, telegram_mime="") if filename else ""
+    fake_msg = SimpleNamespace(
+        id=0,
+        document=SimpleNamespace(file_name=filename, mime_type=guessed_mime),
+        video=None,
+        audio=None,
+        caption=caption,
+    )
+    is_vid = bool(utils.is_video_media(fake_msg, filename=filename))
+    resolution = search_utils.parse_video_resolution(combined)
+    container = utils.get_container_badge(filename) if filename else ""
+    compat_fn = getattr(utils, "is_direct_play_friendly", None)
+    if not is_vid:
+        direct_play = False
+        direct_play_badge = "Not Video"
+    elif container == "ZIP":
+        direct_play = False
+        direct_play_badge = "Archive (No Seek)"
+    elif split_info is not None:
+        direct_play = False
+        direct_play_badge = "Split / HLS"
+    elif callable(compat_fn):
+        v_guess = "hevc" if re.search(r"(?<![a-z0-9])(?:hevc|x265|h\.?265)(?![a-z0-9])", combined, re.IGNORECASE) else (
+            "av1" if re.search(r"(?<![a-z0-9])av0?1(?![a-z0-9])", combined, re.IGNORECASE) else (
+                "vp9" if re.search(r"(?<![a-z0-9])vp0?9(?![a-z0-9])", combined, re.IGNORECASE) else (
+                    "h264" if re.search(r"(?<![a-z0-9])(?:x264|h\.?264|avc1?)(?![a-z0-9])", combined, re.IGNORECASE) else ""
+                )
+            )
+        )
+        a_guess = "dts" if re.search(r"(?<![a-z0-9])(?:dts|truehd)(?![a-z0-9])", combined, re.IGNORECASE) else (
+            "aac" if re.search(r"(?<![a-z0-9])(?:aac|mp3|ac[\-_ ]?3)(?![a-z0-9])", combined, re.IGNORECASE) else ""
+        )
+        hdr_guess = bool(re.search(r"(?<![a-z0-9])(?:hdr10\+?|hdr|dovi|dolby\s*vision)(?![a-z0-9])", combined, re.IGNORECASE))
+        try:
+            dp_ok, dp_lbl = compat_fn(vcodec=v_guess, acodec=a_guess, hdr=hdr_guess)
+        except Exception:
+            dp_ok, dp_lbl = True, ""
+        if dp_lbl:
+            direct_play = bool(dp_ok)
+            direct_play_badge = dp_lbl
+        elif container in ("MP4", "WEBM", "MOV") and not _INCOMPAT_MEDIA_RE.search(combined):
+            direct_play = True
+            direct_play_badge = "Direct-Play"
+        else:
+            direct_play = False
+            direct_play_badge = "Remux / Transcode Likely"
+    elif container in ("MP4", "WEBM", "MOV") and not _INCOMPAT_MEDIA_RE.search(combined):
+        direct_play = True
+        direct_play_badge = "Direct-Play"
+    else:
+        direct_play = False
+        direct_play_badge = "Remux / Transcode Likely"
+
+    # Match local override (0 RPCs)
+    ov_raw = None
+    ov_fn = getattr(cache, "override_match_text", None)
+    if callable(ov_fn):
+        try:
+            ov_raw = ov_fn(combined)
+        except Exception:
+            ov_raw = None
+
+    ov_info = {"matched": False, "remapped_episode": None}
+    remapped_str = None
+    if isinstance(ov_raw, dict) and ov_raw.get("match_key"):
+        ep_map = _parse_episode_map_loose(ov_raw.get("episode_map"))
+        resolve_fn = getattr(cache, "resolve_override_episode", None)
+        use_s = p_season if p_season is not None else target_season
+        use_e = p_episode if p_episode is not None else target_episode
+        use_abs = p_abs if p_abs is not None else target_abs_ep
+        if callable(resolve_fn) and ep_map and use_s is not None and use_e is not None:
+            try:
+                res_map = resolve_fn(ov_raw, use_s, use_e)
+                if isinstance(res_map, dict) and res_map.get("mapped"):
+                    if res_map.get("target_season") is not None and res_map.get("target_episode") is not None:
+                        remapped_str = f"S{int(res_map['target_season']):02d}E{int(res_map['target_episode']):02d}"
+                    elif res_map.get("target_abs") is not None:
+                        remapped_str = f"abs:{int(res_map['target_abs'])}"
+            except Exception:
+                remapped_str = _apply_episode_map_fallback(ep_map, use_s, use_e, use_abs)
+        else:
+            remapped_str = _apply_episode_map_fallback(ep_map, use_s, use_e, use_abs)
+        ov_info = {
+            "matched": True,
+            "match_key": str(ov_raw.get("match_key") or ""),
+            "title": str(ov_raw.get("title") or ""),
+            "imdb_id": str(ov_raw.get("imdb_id") or ""),
+            "anime_id": str(ov_raw.get("anime_id") or ""),
+            "year": ov_raw.get("year"),
+            "media_type": str(ov_raw.get("media_type") or ""),
+            "has_poster_url": bool(ov_raw.get("poster_url")),
+            "episode_map": ep_map,
+            "remapped_episode": remapped_str,
+        }
+
+    # Score with VideoMatcher against threshold 55
+    threshold = 55
+    score_title = target_title or (ov_info.get("title") if ov_info["matched"] else "")
+    score_source = "target" if target_title else ("override" if ov_info["matched"] and ov_info.get("title") else "")
+    score = None
+    matched = None
+    if score_title:
+        matcher = search_utils.VideoMatcher(score_threshold=threshold)
+        calc_kwargs = {
+            "filename": filename,
+            "caption": caption,
+            "title": score_title,
+            "year": target_year,
+            "season": target_season,
+            "episode": target_episode,
+        }
+        try:
+            sig = inspect.signature(matcher.calculate_match_score)
+            if "abs_episode" in sig.parameters:
+                calc_kwargs["abs_episode"] = target_abs_ep
+        except (TypeError, ValueError):
+            pass
+        score = int(matcher.calculate_match_score(**calc_kwargs))
+        matched = score >= threshold
+
+    # Plain-English verdict
+    target_id_match = False
+    if target_id and ov_info["matched"]:
+        tid_l = target_id.lower()
+        target_id_match = tid_l in (
+            str(ov_info.get("imdb_id") or "").lower(),
+            str(ov_info.get("anime_id") or "").lower(),
+        ) and bool(tid_l)
+
+    if not is_vid:
+        verdict = "Not recognized as a playable video file (e.g. subtitle, image, or non-video document)."
+    elif target_id_match:
+        extra = f" and remapped episode to {remapped_str}" if remapped_str else ""
+        verdict = f"Matches target ID '{target_id}' via manual override '{ov_info['match_key']}'{extra}."
+    elif score is not None and matched:
+        extra = f" Override '{ov_info['match_key']}' also matched" + (f" (remapped to {remapped_str})." if remapped_str else ".") if ov_info["matched"] else ""
+        verdict = f"Score {score}/100 meets the {threshold} threshold — matches '{score_title}'.{extra}"
+    elif score is not None and not matched:
+        if score == 0:
+            if (
+                target_season is not None and target_episode is not None
+                and p_season is not None and p_episode is not None
+                and (p_season, p_episode) != (target_season, target_episode)
+            ):
+                verdict = (
+                    f"Score 0/100 (below {threshold}): episode mismatch — file looks like "
+                    f"S{p_season:02d}E{p_episode:02d}, target is S{target_season:02d}E{target_episode:02d}."
+                )
+            else:
+                verdict = f"Score 0/100 (below {threshold}): target title words for '{score_title}' were not found in the filename or caption."
+        elif target_season is None and (p_season is not None and p_episode is not None):
+            verdict = f"Score {score}/100 (below {threshold}): file looks like a series episode (S{p_season:02d}E{p_episode:02d}) while target has no season."
+        else:
+            verdict = f"Score {score}/100 is below the {threshold} threshold for '{score_title}'. Try adding a manual override or checking year/episode."
+    elif ov_info["matched"]:
+        extra = f" and remapped episode to {remapped_str}" if remapped_str else ""
+        verdict = f"Matched manual override '{ov_info['match_key']}'{extra}. Enter a target title to also run VideoMatcher scoring."
+    else:
+        verdict = "Parsed locally as a video file. Enter a target title (and optional year/season/episode) to see the match score vs 55."
+
+    return {
+        "ok": True,
+        "input": {
+            "filename": filename,
+            "caption": caption,
+            "target_id": target_id,
+            "title": target_title,
+            "year": target_year,
+            "season": target_season,
+            "episode": target_episode,
+            "abs_episode": target_abs_ep,
+        },
+        "cleaned_text": cleaned_text,
+        "is_video_media": is_vid,
+        "parsed": {
+            "title": p_title,
+            "year": p_year,
+            "season": p_season,
+            "episode": p_episode,
+            "abs_episode": p_abs,
+            "split_info": split_info,
+        },
+        "media_info": {
+            "resolution": resolution,
+            "container": container,
+            "direct_play": direct_play,
+            "direct_play_badge": direct_play_badge,
+        },
+        "override": ov_info,
+        "matcher": {
+            "score": score,
+            "threshold": threshold,
+            "matched": matched,
+            "target_title": score_title,
+            "target_source": score_source,
+        },
+        "verdict": verdict,
+    }, None
+
+
+def _suggest_override_from_filename(file_name: str) -> tuple[str, str]:
+    import utils
+
+    stripped = _strip_fansub_crc_local(file_name)
+    key = utils.get_search_query_from_filename(stripped) or utils.clean_title_prefix(stripped)
+    key = re.sub(r"\s+", " ", str(key or "")).strip(" -_.")[:200]
+    title = key.title() if key else ""
+    return key, title
+
+
+def _normalize_unmatched_items(raw) -> list[dict]:
+    label_map = _channel_label_map()
+    next_idx = len(label_map) + 1
+
+    def _lbl(chat_id_val, ch_idx_val=None) -> tuple[str, int]:
+        nonlocal next_idx
+        if ch_idx_val is not None:
+            idx = max(1, _safe_int(ch_idx_val, 1))
+            return f"Channel {idx}", idx
+        ck = str(chat_id_val or "").strip()
+        if not ck:
+            return "Channel ?", 0
+        if ck not in label_map:
+            label_map[ck] = f"Channel {next_idx}"
+            next_idx += 1
+        lbl = label_map[ck]
+        try:
+            idx = int(lbl.split()[-1])
+        except (ValueError, IndexError):
+            idx = 0
+        return lbl, idx
+
+    rows = raw.get("items", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    items = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        file_name = _CTRL_RE.sub(" ", str(r.get("file_name") or r.get("filename") or "")).strip()[:240]
+        if not file_name:
+            continue
+        s_key_raw = r.get("suggested_match_key") or r.get("suggested_key") or ""
+        s_title_raw = r.get("suggested_title") or ""
+        auto_k, auto_t = _suggest_override_from_filename(file_name)
+        if not s_key_raw:
+            s_key_raw = auto_k
+        if not s_title_raw:
+            s_title_raw = str(s_key_raw).title() if s_key_raw else auto_t
+        lbl, cidx = _lbl(r.get("chat_id"), r.get("channel_index"))
+        clean_key = _CTRL_RE.sub(" ", str(s_key_raw)).strip()[:200]
+        items.append({
+            "channel_label": lbl,
+            "channel_index": cidx,
+            "msg_id": max(0, _safe_int(r.get("msg_id"), 0)),
+            "file_name": file_name,
+            "file_size": max(0, _safe_int(r.get("file_size"), 0)),
+            "reason": _CTRL_RE.sub(" ", str(r.get("reason") or "unmatched")).strip()[:40],
+            "suggested_key": clean_key,
+            "suggested_match_key": clean_key,
+            "suggested_title": _CTRL_RE.sub(" ", str(s_title_raw)).strip()[:200],
+            "year": r.get("year") if isinstance(r.get("year"), int) else None,
+            "media_type": _CTRL_RE.sub("", str(r.get("media_type") or "")).strip().lower()[:16],
+        })
+    return items
+
+
+def _list_unmatched_fallback(limit: int = 100) -> list[dict]:
+    if getattr(cache, "conn", None) is None:
+        return []
+    safe_limit = max(1, min(int(limit or 100), 200))
+    with cache._db_lock:
+        rows = cache.conn.execute(
+            """
+            SELECT m.chat_id, m.msg_id, m.file_name, m.file_size
+            FROM channel_messages m
+            LEFT JOIN show_map s ON s.chat_id = m.chat_id AND s.msg_id = m.msg_id
+            WHERE m.file_name IS NOT NULL AND TRIM(m.file_name) != ''
+              AND s.msg_id IS NULL
+            ORDER BY m.date DESC, m.msg_id DESC
+            LIMIT ?
+            """,
+            (safe_limit,),
+        ).fetchall()
+    out = []
+    ov_fn = getattr(cache, "override_match_text", None)
+    for chat_id, msg_id, file_name, file_size in rows:
+        fn = str(file_name or "")
+        if callable(ov_fn):
+            try:
+                if ov_fn(fn):
+                    continue
+            except Exception:
+                pass
+        out.append({
+            "chat_id": str(chat_id or ""),
+            "msg_id": int(msg_id or 0),
+            "file_name": fn,
+            "file_size": int(file_size or 0),
+            "reason": "unmatched",
+        })
+    return out
+
+
+@router.post("/configure/match-test")
+async def configure_match_test(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+    body, err_resp = await _read_json_limited(request, MAX_SMALL_BODY_BYTES)
+    if err_resp is not None:
+        return err_resp
+    try:
+        result, err_msg = await asyncio.to_thread(_run_match_test_local, body)
+        if err_msg or result is None:
+            return _apply_security_headers(
+                JSONResponse({"ok": False, "detail": err_msg or "Invalid match-test payload."}, status_code=400)
+            )
+        return _apply_security_headers(JSONResponse(result))
+    except Exception as e:
+        logger.error(f"Match test failed: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Match test failed."}, status_code=500)
+        )
+
+
+@router.get("/configure/unmatched")
+async def configure_unmatched(request: Request, limit: int = 100):
+    _check_wizard_enabled()
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    safe_limit = max(1, min(_safe_int(limit, 100), 200))
+    try:
+        fn = getattr(cache, "list_unmatched_media", None)
+        if callable(fn):
+            try:
+                sig = inspect.signature(fn)
+                if "limit" in sig.parameters:
+                    raw = await asyncio.to_thread(fn, limit=safe_limit)
+                else:
+                    raw = await asyncio.to_thread(fn)
+            except (TypeError, ValueError):
+                raw = await asyncio.to_thread(fn)
+        else:
+            raw = await asyncio.to_thread(_list_unmatched_fallback, safe_limit)
+        items = _normalize_unmatched_items(raw)[:safe_limit]
+        return _apply_security_headers(JSONResponse({"ok": True, "count": len(items), "items": items}))
+    except Exception as e:
+        logger.error(f"Failed to list unmatched media: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to list unmatched files."}, status_code=500)
         )
 
 

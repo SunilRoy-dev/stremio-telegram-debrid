@@ -23,12 +23,14 @@ import markupsafe
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import cache
 import config_store
 import hls
 import metadata as meta_enricher
 import streaming
+import utils as _utils
 import wizard
 from catalog import (
     build_continue_metas,
@@ -49,8 +51,11 @@ from catalog import (
     is_smart_filter,
     list_media_overrides_for_imdb,
     msg_date_epoch,
+    normalize_profile_safe,
     parse_catalog_extra,
     parse_media_id,
+    playback_preset_hint,
+    safe_https_url,
     stream_qs,
 )
 from config import Config
@@ -68,6 +73,7 @@ from tg_client import tg_client_manager
 from utils import (
     IMDB_ID_RE,
     behavior_hints,
+    clean_title_prefix,
     format_size,
     get_container_badge,
     get_message_filename,
@@ -159,8 +165,404 @@ def _is_tg_fatal_error(exc: Exception) -> bool:
     return type(exc).__name__ == "TelegramFatalAuthError"
 
 
+def _is_bandwidth_cap_error(exc: Exception) -> bool:
+    name = type(exc).__name__.lower()
+    return "bandwidth" in name and ("cap" in name or "limit" in name or "exceed" in name)
+
+
 def _is_tg_circuit_error(exc: Exception) -> bool:
-    return _is_tg_cooldown_error(exc) or _is_tg_fatal_error(exc)
+    return _is_tg_cooldown_error(exc) or _is_tg_fatal_error(exc) or _is_bandwidth_cap_error(exc)
+
+
+def _request_profile(request: Request) -> str:
+    if request is None:
+        return ""
+    return normalize_profile_safe(request.query_params.get("profile", ""))
+
+
+def _is_anime_id(raw_id: str) -> bool:
+    return bool(raw_id) and raw_id.lower().startswith(("kitsu:", "anilist:", "mal:"))
+
+
+def _parse_anime_request(raw_id: str, media_type: str) -> tuple:
+    """Parse kitsu:/anilist:/mal: IDs via metadata.parse_anime_id when available."""
+    if media_type not in ("movie", "series") or not _is_anime_id(raw_id):
+        return None, None, None, None
+    fn = getattr(meta_enricher, "parse_anime_id", None)
+    if not callable(fn):
+        return None, None, None, None
+    try:
+        parsed = fn(raw_id)
+    except Exception:
+        return None, None, None, None
+    if not parsed:
+        return None, None, None, None
+    provider = ext_id = season = episode = None
+    if isinstance(parsed, dict):
+        provider = parsed.get("provider")
+        ext_id = parsed.get("id") or parsed.get("ext_id") or parsed.get("external_id")
+        season = parsed.get("season")
+        episode = parsed.get("episode")
+    elif isinstance(parsed, (tuple, list)):
+        if len(parsed) == 3:
+            provider, ext_id, episode = parsed
+        elif len(parsed) >= 4:
+            provider, ext_id, season, episode = parsed[:4]
+    if not provider or ext_id is None or str(ext_id).strip() == "":
+        return None, None, None, None
+    try:
+        season_int = int(season) if season is not None and not isinstance(season, bool) else None
+    except (TypeError, ValueError):
+        season_int = None
+    try:
+        episode_int = int(episode) if episode is not None and not isinstance(episode, bool) else None
+    except (TypeError, ValueError):
+        episode_int = None
+    return str(provider).strip().lower(), str(ext_id).strip(), season_int, episode_int
+
+
+async def _call_get_anime_meta(provider: str, ext_id: str, media_type: str = "") -> dict:
+    fn = getattr(meta_enricher, "get_anime_meta", None)
+    if not callable(fn) or not provider or not ext_id:
+        return {}
+    try:
+        res = fn(provider, ext_id)
+    except TypeError:
+        try:
+            res = fn(provider, ext_id, media_type)
+        except Exception:
+            return {}
+    except Exception:
+        return {}
+    if asyncio.iscoroutine(res):
+        try:
+            res = await res
+        except Exception:
+            return {}
+    return res if isinstance(res, dict) else {}
+
+
+def _call_override_list_for_anime(provider: str, ext_id: str, media_type: str = "") -> list:
+    fn = getattr(cache, "override_list_for_anime", None)
+    if not callable(fn) or not provider or not ext_id:
+        return []
+    raw_key = f"{provider}:{ext_id}"
+    try:
+        rows = fn(raw_key) or []
+    except TypeError:
+        try:
+            rows = fn(provider, ext_id) or []
+        except Exception:
+            return []
+    except Exception:
+        return []
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rtype = str(row.get("media_type") or "").strip().lower()
+        if media_type and rtype and rtype != media_type.lower():
+            continue
+        out.append(row)
+    return out
+
+
+def _score_match(
+    matcher: VideoMatcher,
+    filename: str,
+    caption: str,
+    title: str,
+    year=None,
+    season=None,
+    episode=None,
+    alt_titles=None,
+    abs_episode=None,
+) -> int:
+    clean_alts = [str(t).strip() for t in (alt_titles or []) if str(t or "").strip()] or None
+    if clean_alts is not None or abs_episode is not None:
+        try:
+            return matcher.calculate_match_score(
+                filename,
+                caption,
+                title,
+                year=year,
+                season=season,
+                episode=episode,
+                alt_titles=clean_alts,
+                abs_episode=abs_episode,
+            )
+        except TypeError:
+            pass
+    return matcher.calculate_match_score(
+        filename,
+        caption,
+        title,
+        year=year,
+        season=season,
+        episode=episode,
+    )
+
+
+def _parse_abs_episode_safe(file_name: str):
+    fn = getattr(_utils, "parse_absolute_episode", None)
+    if not callable(fn) or not file_name:
+        return None
+    try:
+        val = fn(file_name)
+        return int(val) if val is not None and not isinstance(val, bool) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_override_target(ov: dict, season, episode) -> tuple:
+    """Resolve optional episode remap via cache.resolve_override_episode -> (season, episode, abs_ep)."""
+    target_season, target_episode, target_abs = season, episode, None
+    fn = getattr(cache, "resolve_override_episode", None)
+    if not callable(fn) or not ov or season is None or episode is None:
+        return target_season, target_episode, target_abs
+    try:
+        res = fn(ov, season, episode)
+    except Exception:
+        return target_season, target_episode, target_abs
+    if res is None:
+        return target_season, target_episode, target_abs
+    if isinstance(res, dict):
+        if res.get("mapped") is False:
+            return target_season, target_episode, target_abs
+        rs = res.get("target_season", res.get("season"))
+        re_ep = res.get("target_episode", res.get("episode"))
+        ra = res.get("target_abs", res.get("abs_episode", res.get("abs")))
+        if rs is None and re_ep is None and ra is None:
+            return target_season, target_episode, target_abs
+        return rs, re_ep, ra
+    if isinstance(res, (tuple, list)):
+        if len(res) == 2:
+            if res[0] == "abs":
+                return None, None, res[1]
+            return res[0], res[1], None
+        if len(res) >= 3:
+            if res[0] is None and res[1] is None and res[2] is None:
+                return target_season, target_episode, target_abs
+            return res[0], res[1], res[2]
+    return target_season, target_episode, target_abs
+
+
+def _episode_matches_override(file_name: str, ov: dict, season, episode) -> bool:
+    if season is None or episode is None:
+        return True
+    target_season, target_episode, target_abs = _resolve_override_target(ov, season, episode)
+    if target_season == "abs" and target_episode is not None:
+        target_abs = target_episode
+        target_season = None
+        target_episode = None
+    if target_season is not None and target_episode is not None:
+        try:
+            if matches_episode(file_name, int(target_season), int(target_episode)):
+                return True
+        except (TypeError, ValueError):
+            pass
+    if target_abs is not None:
+        try:
+            target_abs_int = int(target_abs)
+            file_abs = _parse_abs_episode_safe(file_name)
+            if file_abs is not None and file_abs == target_abs_int:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def _safe_monthly_bandwidth() -> dict:
+    fn = getattr(cache, "get_monthly_bandwidth", None)
+    if not callable(fn):
+        return {}
+    try:
+        raw = fn()
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    safe = {}
+    for k, v in raw.items():
+        if k in ("month", "period", "unit", "status") and isinstance(v, str):
+            safe[k] = v[:32]
+        elif isinstance(v, bool):
+            safe[k] = v
+        elif isinstance(v, (int, float)) and math.isfinite(v):
+            safe[k] = v
+    return safe
+
+
+def _safe_user_friendly_alert() -> dict:
+    """Return a safe plain-English {level, title, message, action} alert dict."""
+    fn = getattr(tg_client_manager, "user_friendly_status_message", None)
+    if callable(fn):
+        try:
+            raw = fn()
+            if isinstance(raw, dict):
+                return {
+                    "level": str(raw.get("level") or "info")[:20],
+                    "title": str(raw.get("title") or "")[:120],
+                    "message": str(raw.get("message") or raw.get("detail") or "")[:300],
+                    "action": str(raw.get("action") or "")[:240],
+                }
+            if isinstance(raw, str) and raw.strip():
+                return {
+                    "level": "info",
+                    "title": "Telegram status",
+                    "message": raw.strip()[:300],
+                    "action": "",
+                }
+        except Exception:
+            pass
+    tg = _tg_status_safe()
+    wait_s = int(math.ceil(float(tg.get("flood_wait_remaining_s") or 0)))
+    fatal = bool(tg.get("fatal_error"))
+    configured = _is_configured()
+    connected = bool(tg.get("running"))
+    bw = _safe_monthly_bandwidth()
+    if fatal:
+        return {
+            "level": "error",
+            "title": "Telegram session expired",
+            "message": "Your Telegram session is no longer valid and requests are paused.",
+            "action": "Open /configure to sign in again or update your session string.",
+        }
+    if wait_s > 0:
+        return {
+            "level": "warning",
+            "title": "Telegram rate limit active",
+            "message": f"Telegram asked this addon to pause requests for about {wait_s} seconds.",
+            "action": f"Wait {wait_s} seconds and retry playback.",
+        }
+    if bw.get("status") == "cap_exceeded" or bw.get("cap_reached") or bw.get("exceeded"):
+        return {
+            "level": "warning",
+            "title": "Monthly bandwidth limit reached",
+            "message": "This addon has reached its configured monthly streaming bandwidth limit.",
+            "action": "Wait for the monthly reset or raise the limit in /configure.",
+        }
+    if not configured:
+        return {
+            "level": "info",
+            "title": "Setup required",
+            "message": "Telegram credentials have not been configured yet.",
+            "action": "Open /configure to finish setup.",
+        }
+    if not connected:
+        return {
+            "level": "warning",
+            "title": "Telegram disconnected",
+            "message": "The addon is not currently connected to Telegram.",
+            "action": "Check your Telegram credentials and status in /configure.",
+        }
+    return {
+        "level": "ok",
+        "title": "Connected",
+        "message": "Telegram connection is healthy.",
+        "action": "",
+    }
+
+
+def _find_local_up_next(chat_id, ordered: list, qs_api: str) -> tuple:
+    """Resolve next episode preview URL strictly from local show_map and SQLite index (0 Telegram RPCs)."""
+    if not ordered:
+        return "", ""
+    first_msg = ordered[0]
+    first_fn = get_message_filename(first_msg)
+    cur_se = parse_season_episode(first_fn)
+    if cur_se == (None, None):
+        return "", ""
+    first_mid = int(getattr(first_msg, "id", 0) or 0)
+    if first_mid <= 0:
+        return "", ""
+    chat_val = to_int_chat(chat_id)
+
+    local_msgs = []
+    seen = set()
+
+    def _add_local(m):
+        if m is None or getattr(m, "chat", None) is None or getattr(m, "id", None) is None:
+            return
+        k = (str(m.chat.id), int(m.id))
+        if k not in seen:
+            seen.add(k)
+            local_msgs.append(m)
+
+    for m in ordered:
+        _add_local(m)
+
+    show_meta_id = ""
+    show_name = ""
+    try:
+        sm_id, sm_name = cache.show_map_get(chat_val, first_mid)
+        show_meta_id = sm_id or ""
+        show_name = sm_name or ""
+    except Exception:
+        pass
+
+    if show_meta_id.startswith("tgshow_"):
+        try:
+            sm_chat, sm_ids_str, _ = parse_media_id(show_meta_id)
+            sm_chat_val = to_int_chat(sm_chat)
+            for s_id in sm_ids_str.split(","):
+                if not is_ascii_digits(s_id.strip()):
+                    continue
+                mid_i = int(s_id.strip())
+                try:
+                    cm = cache.message_cache_get(sm_chat_val, mid_i)
+                except Exception:
+                    cm = None
+                if cm is not None:
+                    _add_local(cm)
+        except Exception:
+            pass
+
+    q_title = show_name.strip()
+    if not q_title:
+        raw_pref = clean_title_prefix(first_fn) or ""
+        q_title = re.sub(r"\s+", " ", raw_pref.replace(".", " ").replace("_", " ")).strip()
+    if q_title and isinstance(chat_val, int):
+        try:
+            rows = cache.channel_query_messages([chat_val], q_title, limit=200) or []
+            for row in rows:
+                _add_local(coerce_to_message(row))
+        except Exception:
+            pass
+
+    if len(local_msgs) <= 1:
+        return "", ""
+    shows = build_show_groups(local_msgs)
+    target_show = None
+    cur_mid_str = str(first_mid)
+    for sh in shows:
+        for ep in sh.get("episodes_list") or []:
+            ep_ids = [x.strip() for x in (ep.get("msg_ids") or "").split(",") if x.strip()]
+            if cur_mid_str in ep_ids:
+                target_show = sh
+                break
+        if target_show is not None:
+            break
+    if not target_show:
+        return "", ""
+    eps = target_show.get("episodes_list") or []
+    cur_idx = None
+    for i, ep in enumerate(eps):
+        ep_ids = [x.strip() for x in (ep.get("msg_ids") or "").split(",") if x.strip()]
+        if cur_mid_str in ep_ids or (ep.get("season"), ep.get("episode")) == cur_se:
+            cur_idx = i
+            break
+    if cur_idx is None or cur_idx + 1 >= len(eps):
+        return "", ""
+    next_ep = eps[cur_idx + 1]
+    next_ids = str(next_ep.get("msg_ids") or "").strip()
+    if not next_ids:
+        return "", ""
+    safe_chat = urllib.parse.quote(str(chat_id), safe="")
+    safe_next = urllib.parse.quote(next_ids, safe=",")
+    next_url = f"/preview/{safe_chat}/{safe_next}{qs_api}"
+    next_label = f"Up Next: S{int(next_ep['season']):02d}E{int(next_ep['episode']):02d}"
+    return next_url, next_label
 
 
 def _tg_cooldown_seconds() -> int:
@@ -492,9 +894,36 @@ def _is_configured() -> bool:
     )
 
 
-def _cooldown_response(wait_s: int, extra_body: dict = None, detail: str = None) -> JSONResponse:
+def _cooldown_response(
+    wait_s: int,
+    extra_body: dict = None,
+    detail: str = None,
+    action: str = None,
+    kind: str = "cooldown",
+) -> JSONResponse:
     retry = max(1, int(wait_s or 1))
-    body = {"detail": detail or f"Telegram cooldown active. Retry in {retry}s."}
+    alert = _safe_user_friendly_alert()
+    if kind == "fatal":
+        default_detail = (
+            alert["message"]
+            if alert.get("level") == "error" and alert.get("message")
+            else "Your Telegram session is no longer valid and requests are paused."
+        )
+        default_action = alert.get("action") or "Open /configure to sign in again or update your session string."
+    elif kind == "bandwidth":
+        default_detail = "Monthly streaming bandwidth limit has been reached."
+        default_action = "Wait for the monthly reset or raise the limit in /configure."
+    else:
+        default_detail = (
+            alert["message"]
+            if alert.get("level") in ("warn", "warning", "error") and alert.get("message")
+            else f"Telegram cooldown active. Retry in {retry}s."
+        )
+        default_action = alert.get("action") or f"Wait {retry} seconds and retry playback."
+    body = {
+        "detail": detail or default_detail,
+        "action": action or default_action,
+    }
     if extra_body:
         body.update(extra_body)
     return JSONResponse(
@@ -719,6 +1148,41 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    headers = dict(exc.headers or {})
+    if exc.status_code == 503:
+        headers.setdefault("Access-Control-Allow-Origin", "*")
+        headers.setdefault("Access-Control-Expose-Headers", "Retry-After")
+        alert = _safe_user_friendly_alert()
+        raw_detail = exc.detail
+        if isinstance(raw_detail, dict):
+            body = dict(raw_detail)
+            if not body.get("detail"):
+                body["detail"] = alert.get("message") or alert.get("title") or "Service temporarily unavailable."
+            if not body.get("action"):
+                body["action"] = alert.get("action") or "Please wait a moment and try again."
+        else:
+            detail_str = str(raw_detail or "").strip()
+            if "bandwidth" in detail_str.lower():
+                body = {
+                    "detail": detail_str,
+                    "action": "Wait for the monthly reset or raise the limit in /configure.",
+                }
+            elif alert.get("level") in ("warn", "warning", "error") and alert.get("message"):
+                body = {
+                    "detail": alert["message"],
+                    "action": alert.get("action") or "Please wait a moment and try again.",
+                }
+            else:
+                body = {
+                    "detail": detail_str or alert.get("message") or "Service temporarily unavailable.",
+                    "action": alert.get("action") or "Please wait a moment and try again.",
+                }
+        return JSONResponse(body, status_code=503, headers=headers)
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=headers)
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     logger.exception(f"Unhandled error on {request.method} {request.url.path}")
@@ -851,6 +1315,13 @@ def get_manifest():
                     "extra": [{"name": "genre", "options": CATALOG_GENRE_OPTIONS}, {"name": "search"}, {"name": "skip"}],
                 })
 
+    stream_prefixes = ["tgfile_", "tt"]
+    sub_prefixes = ["tgfile_", "tt"]
+    if bool(getattr(Config, "ENABLE_ANIME_KITSU", False)):
+        anime_prefixes = ["kitsu:", "anilist:", "mal:"]
+        stream_prefixes.extend(anime_prefixes)
+        sub_prefixes.extend(anime_prefixes)
+
     manifest = {
         "id": "community.telegram.stremio.addon",
         "version": ADDON_VERSION,
@@ -863,8 +1334,8 @@ def get_manifest():
         "resources": [
             {"name": "catalog", "types": ["movie", "series"]},
             {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["tgfile_", "tgshow_"]},
-            {"name": "stream", "types": ["movie", "series"], "idPrefixes": ["tgfile_", "tt"]},
-            {"name": "subtitles", "types": ["movie", "series"], "idPrefixes": ["tgfile_", "tt"]},
+            {"name": "stream", "types": ["movie", "series"], "idPrefixes": stream_prefixes},
+            {"name": "subtitles", "types": ["movie", "series"], "idPrefixes": sub_prefixes},
         ],
         "types": ["movie", "series"],
         "catalogs": catalogs,
@@ -895,6 +1366,8 @@ async def health_check():
         "configured": configured,
         "telegram_connected": connected,
         "telegram_flood_wait_seconds": wait_s,
+        "telegram_alert": _safe_user_friendly_alert(),
+        "bandwidth": _safe_monthly_bandwidth(),
         "hls_available": hls.is_available(),
         "ffmpeg_available": ffmpeg_avail,
         "effective_rpc_gap": backoff["effective_rpc_gap"],
@@ -956,6 +1429,8 @@ async def status_endpoint(api_key: str = ""):
         "fts_enabled": bool(safe_cache.get("fts_enabled", False)),
         "overrides_count": int(safe_cache.get("overrides_count", 0) or 0),
         "telegram": telegram_info,
+        "telegram_alert": _safe_user_friendly_alert(),
+        "bandwidth": _safe_monthly_bandwidth(),
         "channels": channels,
         "hls": hls_stats,
         "streaming": stream_stats,
@@ -1036,6 +1511,7 @@ async def preview_player(chat_id: str, message_ids: str, request: Request, api_k
     if not _CHAT_ID_PARAM_RE.match(chat_id) or not _MSG_IDS_PARAM_RE.match(message_ids):
         raise HTTPException(status_code=400, detail="Invalid preview parameters")
 
+    profile = _request_profile(request)
     tpl = _load_template(PLAYER_TEMPLATE_PATH)
     if tpl is None:
         raise HTTPException(status_code=500, detail="Player template unavailable")
@@ -1047,7 +1523,9 @@ async def preview_player(chat_id: str, message_ids: str, request: Request, api_k
         if _is_tg_cooldown_error(e):
             return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()))
         if _is_tg_fatal_error(e):
-            return _cooldown_response(300, detail="Telegram authentication error.")
+            return _cooldown_response(300, kind="fatal")
+        if _is_bandwidth_cap_error(e):
+            return _cooldown_response(getattr(e, "retry_after", 3600), kind="bandwidth")
         logger.debug(f"Preview fetch failed for {chat_id}/{message_ids}: {e}")
 
     ordered = _order_messages_if_split(messages) if messages else []
@@ -1063,7 +1541,7 @@ async def preview_player(chat_id: str, message_ids: str, request: Request, api_k
     hls_plan = get_cached_hls_plan(chat_id, message_ids)
     diag = extract_hls_diagnostics(hls_plan)
     hls_avail = bool(hls.is_available())
-    qs_api = f"?api_key={urllib.parse.quote(actual_key, safe='')}" if actual_key else ""
+    qs_api = stream_qs(actual_key, profile=profile)
     safe_chat = urllib.parse.quote(str(chat_id), safe="")
     safe_ids = urllib.parse.quote(str(message_ids), safe=",")
 
@@ -1071,6 +1549,7 @@ async def preview_player(chat_id: str, message_ids: str, request: Request, api_k
     hls_playlist_url = f"/stream/hls/{safe_chat}/{safe_ids}/playlist.m3u8{qs_api}" if hls_avail else ""
     info_url = f"/stream/hls/{safe_chat}/{safe_ids}/info.json{qs_api}" if hls_avail else ""
     chapters_url = f"/stream/hls/{safe_chat}/{safe_ids}/chapters.json{qs_api}" if hls_avail else ""
+    up_next_url, up_next_label = _find_local_up_next(chat_id, ordered, qs_api)
 
     direct_urls = []
     if len(ordered) > 1:
@@ -1137,6 +1616,7 @@ async def preview_player(chat_id: str, message_ids: str, request: Request, api_k
     if dur_label:
         subtitle_bits.append(dur_label)
 
+    resume_key = f"{profile}:{chat_id}:{message_ids}" if profile else f"{chat_id}:{message_ids}"
     cfg_obj = {
         "title": display_title,
         "hlsMasterUrl": hls_master_url,
@@ -1158,6 +1638,10 @@ async def preview_player(chat_id: str, message_ids: str, request: Request, api_k
         "sizeLabel": format_size(total_size) if total_size > 0 else "",
         "durationLabel": dur_label,
         "partCount": len(ordered),
+        "profile": profile,
+        "resumeKey": resume_key,
+        "upNextUrl": up_next_url,
+        "upNextLabel": up_next_label,
     }
 
     html = tpl.safe_substitute(
@@ -1167,6 +1651,9 @@ async def preview_player(chat_id: str, message_ids: str, request: Request, api_k
         warning_html=markupsafe.escape(diag["warning"]),
         warning_hidden="" if diag["warning"] else "hidden",
         direct_links_html=direct_links_html,
+        up_next_hidden="" if up_next_url else "hidden",
+        escaped_up_next_url=markupsafe.escape(up_next_url or "#"),
+        escaped_up_next_label=markupsafe.escape(up_next_label or "Up Next"),
         config_json=_js_safe_json(cfg_obj),
     )
     return HTMLResponse(
@@ -1264,14 +1751,17 @@ async def _render_series_catalog(
             desc += f"\n🏷 {' · '.join(badge_bits)}"
         if genres:
             desc += f"\n\n🎭 {', '.join(genres[:6])}"
-        if info.get("description"):
-            desc += f"\n\n{info['description'][:400]}"
+        ov_desc = str(ov.get("description") or "").strip()
+        disp_desc = ov_desc or (info.get("description") or "")
+        if disp_desc:
+            desc += f"\n\n{disp_desc[:400]}"
 
+        ov_poster = safe_https_url(ov.get("poster_url"))
         meta = {
             "id": show["meta_id"],
             "type": "series",
             "name": display_name,
-            "poster": info.get("poster") or logo_url,
+            "poster": ov_poster or info.get("poster") or logo_url,
             "description": desc,
         }
         if info.get("background"):
@@ -1528,7 +2018,8 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
 
     if catalog_id.startswith("tg-continue"):
         kind = "series" if catalog_id.endswith("series") else "movie"
-        metas = build_continue_metas(kind, logo_url)
+        profile = _request_profile(request)
+        metas = build_continue_metas(kind, logo_url, profile=profile)
         return {"metas": metas[skip:skip + PAGE_SIZE], "cacheMaxAge": 0}
 
     is_recent = catalog_id == "tg-recent"
@@ -1584,7 +2075,9 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
         if _is_tg_cooldown_error(e):
             return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"metas": []})
         if _is_tg_fatal_error(e):
-            return _cooldown_response(300, {"metas": []}, detail="Telegram authentication error.")
+            return _cooldown_response(300, {"metas": []}, kind="fatal")
+        if _is_bandwidth_cap_error(e):
+            return _cooldown_response(getattr(e, "retry_after", 3600), {"metas": []}, kind="bandwidth")
         logger.error(f"Catalog search failed: {e}")
         return {"metas": [], "cacheMaxAge": 0}
 
@@ -1611,7 +2104,9 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
         if _is_tg_cooldown_error(e):
             return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"metas": []})
         if _is_tg_fatal_error(e):
-            return _cooldown_response(300, {"metas": []}, detail="Telegram authentication error.")
+            return _cooldown_response(300, {"metas": []}, kind="fatal")
+        if _is_bandwidth_cap_error(e):
+            return _cooldown_response(getattr(e, "retry_after", 3600), {"metas": []}, kind="bandwidth")
         logger.error(f"Catalog collection failed: {e}")
         return {"metas": [], "cacheMaxAge": 0}
 
@@ -1690,15 +2185,18 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
             final_desc += f"\n📆 {display_year}"
         if genres:
             final_desc += f"\n🎭 {', '.join(genres[:6])}"
-        if info.get("description"):
-            final_desc += f"\n\n{info['description'][:300]}"
+        ov_desc = str(ov.get("description") or "").strip()
+        disp_desc = ov_desc or (info.get("description") or "")
+        if disp_desc:
+            final_desc += f"\n\n{disp_desc[:300]}"
 
+        ov_poster = safe_https_url(ov.get("poster_url"))
         meta = {
             "id": tg_id,
             "type": mtype,
             "name": display_name,
             "description": final_desc,
-            "poster": info.get("poster") or logo_url,
+            "poster": ov_poster or info.get("poster") or logo_url,
         }
         if info.get("background"):
             meta["background"] = info["background"]
@@ -1715,7 +2213,8 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
 
 @app.get("/meta/{type}/{meta_id:path}.json", dependencies=[Depends(verify_api_key)])
 @app.get("/{api_key}/meta/{type}/{meta_id:path}.json", dependencies=[Depends(verify_api_key)])
-async def meta_handler(type: str, meta_id: str, api_key: str = ""):
+async def meta_handler(type: str, meta_id: str, request: Request = None, api_key: str = ""):
+    _ = _request_profile(request)
     if type not in ("movie", "series") or not (meta_id.startswith("tgfile_") or meta_id.startswith("tgshow_")):
         return {"meta": {}}
 
@@ -1784,15 +2283,18 @@ async def meta_handler(type: str, meta_id: str, api_key: str = ""):
                 badge_bits.append("Split/HLS")
             if badge_bits:
                 desc += f"\n🏷 {' · '.join(badge_bits)}"
-            if info.get("description"):
-                desc += f"\n\n{info['description'][:500]}"
+            ov_desc = str(ov.get("description") or "").strip()
+            disp_desc = ov_desc or (info.get("description") or "")
+            if disp_desc:
+                desc += f"\n\n{disp_desc[:500]}"
 
+            ov_poster = safe_https_url(ov.get("poster_url"))
             meta = {
                 "id": meta_id,
                 "type": "series",
                 "name": display_name,
                 "description": desc,
-                "poster": info.get("poster") or logo_url,
+                "poster": ov_poster or info.get("poster") or logo_url,
                 "videos": videos,
             }
             bg = info.get("background") or banner_url
@@ -1876,6 +2378,7 @@ async def meta_handler(type: str, meta_id: str, api_key: str = ""):
         lookup_title = (ov.get("title") or "").strip() or (title_guess if title_guess and len(title_guess) >= 2 else "")
         lookup_year = ov.get("year") if ov.get("year") else year_guess
         release_info = str(ov["year"]) if ov.get("year") else ""
+        info_desc = ""
 
         try:
             if lookup_title and len(lookup_title) >= 2:
@@ -1893,12 +2396,19 @@ async def meta_handler(type: str, meta_id: str, api_key: str = ""):
                         bits.append(f"🎭 {', '.join(info['genres'][:6])}")
                     if bits:
                         description = f"{description}\n" + "\n".join(bits)
-                    if info.get("description"):
-                        description = f"{description}\n\n{info['description'][:400]}"
+                    info_desc = info.get("description") or ""
                 elif ov.get("year"):
                     description = f"{description}\n📆 {ov['year']}"
         except Exception as e:
             logger.debug(f"Meta enrichment failed for {meta_id}: {e}")
+
+        ov_desc = str(ov.get("description") or "").strip()
+        disp_desc = ov_desc or info_desc
+        if disp_desc:
+            description = f"{description}\n\n{disp_desc[:400]}"
+        ov_poster = safe_https_url(ov.get("poster_url"))
+        if ov_poster:
+            poster = ov_poster
 
         if not release_info and year_guess:
             release_info = str(year_guess)
@@ -1933,7 +2443,9 @@ async def meta_handler(type: str, meta_id: str, api_key: str = ""):
         if _is_tg_cooldown_error(e):
             return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"meta": {}})
         if _is_tg_fatal_error(e):
-            return _cooldown_response(300, {"meta": {}}, detail="Telegram authentication error.")
+            return _cooldown_response(300, {"meta": {}}, kind="fatal")
+        if _is_bandwidth_cap_error(e):
+            return _cooldown_response(getattr(e, "retry_after", 3600), {"meta": {}}, kind="bandwidth")
         logger.error(f"Failed to generate metadata for {meta_id}: {e}")
         return {"meta": {}}
 
@@ -1949,6 +2461,7 @@ def _append_direct_and_optional_hls_streams(
     actual_key: str,
     subs: list,
     with_sort_keys: bool = False,
+    profile: str = "",
 ) -> None:
     base_url = _addon_url()
     media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)
@@ -1957,10 +2470,11 @@ def _append_direct_and_optional_hls_streams(
     hls_plan = get_cached_hls_plan(chat_id, str(msg.id))
     hls_diag = extract_hls_diagnostics(hls_plan)
     hls_sum = format_hls_plan_summary(hls_plan)
-    extra_bits = [b for b in (cbadge, hls_sum) if b]
+    preset_hint = playback_preset_hint(hls_diag["vcodec"], hls_diag["acodec"], cbadge, hls_diag["hdr"])
+    extra_bits = [b for b in (cbadge, hls_sum, preset_hint) if b]
     extra_suffix = f" · {' · '.join(extra_bits)}" if extra_bits else ""
-    qs = stream_qs(actual_key, type_str)
-    preview_url = build_preview_url(chat_id, str(msg.id), actual_key)
+    qs = stream_qs(actual_key, type_str, profile=profile)
+    preview_url = build_preview_url(chat_id, str(msg.id), actual_key, profile=profile)
     stream_url = f"{base_url}/stream/file/{chat_id}/{msg.id}/{urllib.parse.quote(file_name, safe='')}{qs}"
     entry = {
         "name": f"▶ TG Play{res_tag(resolution)}",
@@ -2013,6 +2527,7 @@ async def _expand_standalone_zip_streams(
     cached_messages=None,
     entry_filter=None,
     with_sort_keys: bool = False,
+    profile: str = "",
 ) -> list:
     if tg_client_manager.client is None:
         return []
@@ -2029,7 +2544,7 @@ async def _expand_standalone_zip_streams(
         entry_sz = int(getattr(entry, "file_size", 0) or 0)
         stream_url = (
             f"{base_url}/stream/zip/{chat_id}/{msg.id}/"
-            f"{urllib.parse.quote(entry.filename, safe='')}{stream_qs(actual_key, type_str)}"
+            f"{urllib.parse.quote(entry.filename, safe='')}{stream_qs(actual_key, type_str, profile=profile)}"
         )
         subs = await find_subtitles_for_video(entry.filename, api_key=actual_key, cached_messages=cached_messages)
         s_item = {
@@ -2074,9 +2589,8 @@ def _zip_could_match_request(zip_name: str, caption: str, title: str, season=Non
     return True
 
 
-def _find_local_override_messages(imdb_id: str, media_type: str) -> tuple:
-    """Look up indexed local messages matching overrides for an IMDb ID with 0 Telegram RPCs."""
-    ov_matches = list_media_overrides_for_imdb(imdb_id, media_type)
+def _find_local_override_messages_for_rows(ov_matches: list) -> tuple:
+    """Look up indexed local messages matching override rows with 0 Telegram RPCs."""
     if not ov_matches:
         return [], []
     _flush_albums_safe()
@@ -2105,20 +2619,53 @@ def _find_local_override_messages(imdb_id: str, media_type: str) -> tuple:
     return ov_matches, found
 
 
+def _find_local_override_messages(imdb_id: str, media_type: str) -> tuple:
+    """Look up indexed local messages matching overrides for an IMDb ID with 0 Telegram RPCs."""
+    return _find_local_override_messages_for_rows(list_media_overrides_for_imdb(imdb_id, media_type))
+
+
+def _override_target_id_matches(ov: dict, target_id: str) -> tuple:
+    """Return (has_id_constraint, matched) comparing override IMDb/anime IDs against target_id."""
+    if not ov or not target_id:
+        return False, False
+    want = target_id.strip().lower()
+    if ":" in want:
+        candidates = set()
+        for k in ("anime_id", "imdb_id", "external_id"):
+            val = str(ov.get(k) or "").strip().lower()
+            if val:
+                candidates.add(val)
+        prov = str(ov.get("provider") or "").strip().lower()
+        ext = str(ov.get("external_id") or "").strip().lower()
+        if prov and ext and ":" not in ext:
+            candidates.add(f"{prov}:{ext}")
+        for prefix in ("kitsu", "anilist", "mal"):
+            pval = str(ov.get(f"{prefix}_id") or "").strip().lower()
+            if pval:
+                candidates.add(pval if ":" in pval else f"{prefix}:{pval}")
+        if not candidates:
+            return False, False
+        return True, (want in candidates)
+    ov_imdb = str(ov.get("imdb_id") or "").strip().lower()
+    if not ov_imdb:
+        return False, False
+    return True, (ov_imdb == want)
+
+
 def _override_matches_imdb(file_name: str, caption: str, imdb_id: str, season=None, episode=None) -> tuple:
     """Return (decision, override_dict) where decision is 'match', 'reject', or 'neutral'."""
     ov = get_media_override(f"{file_name} {caption}") or get_media_override(file_name)
     if not ov:
         return "neutral", {}
-    ov_imdb = str(ov.get("imdb_id") or "").strip().lower()
-    if ov_imdb:
-        if ov_imdb != imdb_id.lower():
+    has_id, id_matched = _override_target_id_matches(ov, imdb_id)
+    if has_id:
+        if not id_matched:
             return "reject", ov
         if (
             season is not None
             and episode is not None
             and not file_name.lower().endswith(".zip")
-            and not matches_episode(file_name, season, episode)
+            and not _episode_matches_override(file_name, ov, season, episode)
         ):
             return "reject", ov
         return "match", ov
@@ -2140,7 +2687,41 @@ def _pick_bounded_queries(queries: list, type_str: str) -> list:
     return selected
 
 
-async def _handle_direct_tgfile_stream(stream_id: str, type_str: str, actual_key: str) -> list:
+def _pick_bounded_anime_queries(matcher: VideoMatcher, primary_title: str, alt_titles: list, year, type_str: str, season, episode) -> list:
+    queries = []
+    seen = set()
+
+    def _push(q_list):
+        for q in q_list:
+            qn = str(q or "").strip()
+            if not qn:
+                continue
+            ql = qn.lower()
+            if ql not in seen:
+                seen.add(ql)
+                queries.append(qn)
+            if len(queries) >= 4:
+                return
+
+    if primary_title:
+        if type_str == "series" and season is not None and episode is not None:
+            _push(matcher.make_series_search_queries(primary_title, season, episode)[:2])
+        else:
+            _push(matcher.make_movie_search_queries(primary_title, year)[:2])
+    for alt in alt_titles or []:
+        if len(queries) >= 4:
+            break
+        alt_clean = str(alt or "").strip()
+        if not alt_clean:
+            continue
+        if type_str == "series" and season is not None and episode is not None:
+            _push(matcher.make_series_search_queries(alt_clean, season, episode)[:1])
+        else:
+            _push(matcher.make_movie_search_queries(alt_clean, year)[:1])
+    return queries[:4]
+
+
+async def _handle_direct_tgfile_stream(stream_id: str, type_str: str, actual_key: str, profile: str = "") -> list:
     is_zip_entry = "//" in stream_id
     base_stream_id, zip_entry_filename = stream_id.split("//", 1) if is_zip_entry else (stream_id, "")
     chat_id, msg_ids_str, is_split = parse_media_id(base_stream_id)
@@ -2157,7 +2738,7 @@ async def _handle_direct_tgfile_stream(stream_id: str, type_str: str, actual_key
         entry_csuf = f" · {entry_cb}" if entry_cb else ""
         stream_url = (
             f"{base_url}/stream/zip/{chat_id}/{msg_ids_str}/"
-            f"{urllib.parse.quote(zip_entry_filename, safe='')}{stream_qs(actual_key, type_str)}"
+            f"{urllib.parse.quote(zip_entry_filename, safe='')}{stream_qs(actual_key, type_str, profile=profile)}"
         )
         subs = await find_subtitles_for_video(zip_entry_filename, api_key=actual_key)
         return [{
@@ -2180,13 +2761,17 @@ async def _handle_direct_tgfile_stream(stream_id: str, type_str: str, actual_key
         if not base_name.lower().endswith(".zip") and not is_video_media(messages[0], base_name):
             return []
         resolution = parse_video_resolution(f"{base_name} {messages[0].caption or ''}")
-        built = await build_streams_for_split(chat_id, messages, base_name, type_str, actual_key, res_label=resolution)
+        built = await build_streams_for_split(
+            chat_id, messages, base_name, type_str, actual_key, res_label=resolution, profile=profile
+        )
         return [_strip_internal_stream_keys(s) for s in built]
 
     msg = messages[0]
     file_name = get_message_filename(msg)
     if file_name.lower().endswith(".zip"):
-        return await _expand_standalone_zip_streams(chat_id, msg, file_name, type_str, actual_key, with_sort_keys=False)
+        return await _expand_standalone_zip_streams(
+            chat_id, msg, file_name, type_str, actual_key, with_sort_keys=False, profile=profile
+        )
     if not is_video_media(msg, file_name):
         return []
     file_size = media_size(msg)
@@ -2194,7 +2779,8 @@ async def _handle_direct_tgfile_stream(stream_id: str, type_str: str, actual_key
     subs = await find_subtitles_for_video(file_name, api_key=actual_key)
     out = []
     _append_direct_and_optional_hls_streams(
-        out, chat_id, msg, file_name, file_size, resolution, type_str, actual_key, subs, with_sort_keys=False
+        out, chat_id, msg, file_name, file_size, resolution, type_str, actual_key, subs,
+        with_sort_keys=False, profile=profile,
     )
     return out
 
@@ -2211,17 +2797,23 @@ async def _score_and_build_streams(
     matcher: VideoMatcher,
     cached_messages: list,
     require_override_match: bool = False,
+    profile: str = "",
+    alt_titles=None,
+    abs_episode=None,
 ) -> list:
     valid_streams = []
 
     def _entry_matches(entry_fn: str) -> bool:
-        return matcher.calculate_match_score(
-            filename=entry_fn,
-            caption="",
-            title=movie_name,
+        return _score_match(
+            matcher,
+            entry_fn,
+            "",
+            movie_name,
             year=year,
             season=season,
             episode=episode,
+            alt_titles=alt_titles,
+            abs_episode=abs_episode,
         ) >= matcher.score_threshold
 
     for item in grouped_results:
@@ -2243,11 +2835,19 @@ async def _score_and_build_streams(
                         if not _zip_could_match_request(base_name, caption, movie_name, season=season):
                             continue
                     else:
-                        score = matcher.calculate_match_score(base_name, caption, movie_name, year=year, season=season, episode=episode)
+                        score = _score_match(
+                            matcher, base_name, caption, movie_name,
+                            year=year, season=season, episode=episode,
+                            alt_titles=alt_titles, abs_episode=abs_episode,
+                        )
                         if ov.get("title"):
                             score = max(
                                 score,
-                                matcher.calculate_match_score(ov["title"], caption, movie_name, year=ov.get("year") or year, season=season, episode=episode),
+                                _score_match(
+                                    matcher, ov["title"], caption, movie_name,
+                                    year=ov.get("year") or year, season=season, episode=episode,
+                                    alt_titles=alt_titles, abs_episode=abs_episode,
+                                ),
                             )
                         if score < matcher.score_threshold:
                             continue
@@ -2272,6 +2872,7 @@ async def _score_and_build_streams(
                 res_label=resolution,
                 cached_messages=cached_messages,
                 entry_filter=entry_filter,
+                profile=profile,
             )
             valid_streams.extend(built)
         else:
@@ -2294,11 +2895,19 @@ async def _score_and_build_streams(
                         if not _zip_could_match_request(file_name, caption, movie_name, season=season):
                             continue
                     else:
-                        score = matcher.calculate_match_score(file_name, caption, movie_name, year=year, season=season, episode=episode)
+                        score = _score_match(
+                            matcher, file_name, caption, movie_name,
+                            year=year, season=season, episode=episode,
+                            alt_titles=alt_titles, abs_episode=abs_episode,
+                        )
                         if ov.get("title"):
                             score = max(
                                 score,
-                                matcher.calculate_match_score(ov["title"], caption, movie_name, year=ov.get("year") or year, season=season, episode=episode),
+                                _score_match(
+                                    matcher, ov["title"], caption, movie_name,
+                                    year=ov.get("year") or year, season=season, episode=episode,
+                                    alt_titles=alt_titles, abs_episode=abs_episode,
+                                ),
                             )
                         if score < matcher.score_threshold:
                             continue
@@ -2308,7 +2917,8 @@ async def _score_and_build_streams(
                 try:
                     zip_streams = await _expand_standalone_zip_streams(
                         msg.chat.id, msg, file_name, type_str, actual_key,
-                        cached_messages=cached_messages, entry_filter=entry_filter, with_sort_keys=True,
+                        cached_messages=cached_messages, entry_filter=entry_filter,
+                        with_sort_keys=True, profile=profile,
                     )
                 except Exception as e:
                     if _is_tg_circuit_error(e):
@@ -2325,7 +2935,7 @@ async def _score_and_build_streams(
             subs = await find_subtitles_for_video(file_name, api_key=actual_key, cached_messages=cached_messages)
             _append_direct_and_optional_hls_streams(
                 valid_streams, msg.chat.id, msg, file_name, file_size, resolution, type_str, actual_key, subs,
-                with_sort_keys=True,
+                with_sort_keys=True, profile=profile,
             )
 
     valid_streams.sort(
@@ -2347,18 +2957,136 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
         raise HTTPException(status_code=403, detail="Unauthorized")
     if type not in ("movie", "series"):
         return {"streams": []}
+    profile = _request_profile(request)
 
     if stream_id.startswith("tgfile_"):
         try:
-            streams = await _handle_direct_tgfile_stream(stream_id, type, actual_key)
+            streams = await _handle_direct_tgfile_stream(stream_id, type, actual_key, profile=profile)
             return {"streams": streams, "cacheMaxAge": 0}
         except Exception as e:
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"streams": []})
             if _is_tg_fatal_error(e):
-                return _cooldown_response(300, {"streams": []}, detail="Telegram authentication error.")
+                return _cooldown_response(300, {"streams": []}, kind="fatal")
+            if _is_bandwidth_cap_error(e):
+                return _cooldown_response(getattr(e, "retry_after", 3600), {"streams": []}, kind="bandwidth")
             logger.error(f"Failed resolving stream for {stream_id}: {e}")
             return {"streams": [], "cacheMaxAge": 0}
+
+    if bool(getattr(Config, "ENABLE_ANIME_KITSU", False)) and _is_anime_id(stream_id):
+        provider, ext_id, season, episode = _parse_anime_request(stream_id, type)
+        if not provider or not ext_id:
+            return {"streams": []}
+        anime_key = f"{provider}:{ext_id}"
+        eff_season = season if season is not None else (1 if episode is not None else None)
+        try:
+            ov_rows = _call_override_list_for_anime(provider, ext_id, type)
+            ov_matches, ov_local_msgs = _find_local_override_messages_for_rows(ov_rows)
+            if ov_local_msgs:
+                ov_title = (ov_matches[0].get("title") or "").strip() if ov_matches else ""
+                ov_year = ov_matches[0].get("year") if ov_matches else None
+                ov_matcher = VideoMatcher()
+                ov_streams = await _score_and_build_streams(
+                    group_tg_messages(ov_local_msgs),
+                    anime_key,
+                    ov_title,
+                    ov_year,
+                    eff_season,
+                    episode,
+                    type,
+                    actual_key,
+                    ov_matcher,
+                    ov_local_msgs,
+                    require_override_match=True,
+                    profile=profile,
+                    abs_episode=episode,
+                )
+                if ov_streams:
+                    return {"streams": ov_streams, "cacheMaxAge": 0}
+
+            meta = await _call_get_anime_meta(provider, ext_id, type)
+            movie_name = str(meta.get("name") or meta.get("title") or "").strip()
+            if not movie_name and ov_matches:
+                movie_name = (ov_matches[0].get("title") or "").strip()
+            year = None
+            if meta.get("year"):
+                ym = _YEAR_ANY_RE.search(str(meta["year"]))
+                if ym:
+                    year = int(ym.group(1))
+            if year is None and ov_matches and ov_matches[0].get("year"):
+                year = ov_matches[0]["year"]
+            alt_titles = list(meta.get("alt_titles") or meta.get("aliases") or [])
+            abs_ep = meta.get("abs_episode") if meta.get("abs_episode") is not None else episode
+            if movie_name:
+                matcher = VideoMatcher()
+                queries_to_run = _pick_bounded_anime_queries(
+                    matcher, movie_name, alt_titles, year, type, eff_season, episode
+                )
+                logger.info(f"Resolved anime {anime_key} -> '{movie_name}'. Searching index ({len(queries_to_run)} queries)...")
+                search_results_lists = []
+                cooldown_wait = 0
+                fatal_auth = False
+                bw_cap = False
+                for q in queries_to_run:
+                    try:
+                        res = await tg_client_manager.search_messages(query=q, limit=100)
+                        search_results_lists.append(res)
+                    except Exception as se:
+                        if _is_tg_cooldown_error(se):
+                            cooldown_wait = max(cooldown_wait, getattr(se, "retry_after", _tg_cooldown_seconds()) or 1)
+                            break
+                        if _is_tg_fatal_error(se):
+                            fatal_auth = True
+                            break
+                        if _is_bandwidth_cap_error(se):
+                            bw_cap = True
+                            break
+                        search_results_lists.append(se)
+
+                seen_messages = set()
+                tg_results_flat = []
+                for res_list in search_results_lists:
+                    if isinstance(res_list, list):
+                        for msg in res_list:
+                            if msg and getattr(msg, "chat", None) and (msg.chat.id, msg.id) not in seen_messages:
+                                seen_messages.add((msg.chat.id, msg.id))
+                                tg_results_flat.append(msg)
+
+                if not tg_results_flat:
+                    if fatal_auth:
+                        return _cooldown_response(300, {"streams": []}, kind="fatal")
+                    if bw_cap:
+                        return _cooldown_response(3600, {"streams": []}, kind="bandwidth")
+                    wait_s = cooldown_wait or _tg_cooldown_seconds()
+                    if wait_s > 0:
+                        return _cooldown_response(wait_s, {"streams": []})
+
+                streams = await _score_and_build_streams(
+                    group_tg_messages(tg_results_flat),
+                    anime_key,
+                    movie_name,
+                    year,
+                    eff_season,
+                    episode,
+                    type,
+                    actual_key,
+                    matcher,
+                    tg_results_flat,
+                    require_override_match=False,
+                    profile=profile,
+                    alt_titles=alt_titles,
+                    abs_episode=abs_ep,
+                )
+                return {"streams": streams, "cacheMaxAge": 0}
+        except Exception as e:
+            if _is_tg_cooldown_error(e):
+                return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"streams": []})
+            if _is_tg_fatal_error(e):
+                return _cooldown_response(300, {"streams": []}, kind="fatal")
+            if _is_bandwidth_cap_error(e):
+                return _cooldown_response(getattr(e, "retry_after", 3600), {"streams": []}, kind="bandwidth")
+            logger.error(f"Anime metadata search/resolve failed for {stream_id}: {e}")
+        return {"streams": [], "cacheMaxAge": 0}
 
     if stream_id.startswith("tt"):
         imdb_id, season, episode = _parse_imdb_request(stream_id, type)
@@ -2383,6 +3111,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     matcher,
                     ov_local_msgs,
                     require_override_match=True,
+                    profile=profile,
                 )
                 if ov_streams:
                     return {"streams": ov_streams, "cacheMaxAge": 0}
@@ -2410,6 +3139,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                 search_results_lists = []
                 cooldown_wait = 0
                 fatal_auth = False
+                bw_cap = False
                 for q in queries_to_run:
                     try:
                         res = await tg_client_manager.search_messages(query=q, limit=100)
@@ -2420,6 +3150,9 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                             break
                         if _is_tg_fatal_error(se):
                             fatal_auth = True
+                            break
+                        if _is_bandwidth_cap_error(se):
+                            bw_cap = True
                             break
                         search_results_lists.append(se)
 
@@ -2434,7 +3167,9 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
 
                 if not tg_results_flat:
                     if fatal_auth:
-                        return _cooldown_response(300, {"streams": []}, detail="Telegram authentication error.")
+                        return _cooldown_response(300, {"streams": []}, kind="fatal")
+                    if bw_cap:
+                        return _cooldown_response(3600, {"streams": []}, kind="bandwidth")
                     wait_s = cooldown_wait or _tg_cooldown_seconds()
                     if wait_s > 0:
                         return _cooldown_response(wait_s, {"streams": []})
@@ -2451,6 +3186,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     matcher,
                     tg_results_flat,
                     require_override_match=False,
+                    profile=profile,
                 )
                 return {"streams": streams, "cacheMaxAge": 0}
 
@@ -2458,7 +3194,9 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"streams": []})
             if _is_tg_fatal_error(e):
-                return _cooldown_response(300, {"streams": []}, detail="Telegram authentication error.")
+                return _cooldown_response(300, {"streams": []}, kind="fatal")
+            if _is_bandwidth_cap_error(e):
+                return _cooldown_response(getattr(e, "retry_after", 3600), {"streams": []}, kind="bandwidth")
             logger.error(f"Cinemeta search/resolve failed: {e}")
 
     return {"streams": [], "cacheMaxAge": 0}
@@ -2495,8 +3233,82 @@ async def subtitles_handler(type: str, id_and_extra: str, request: Request, api_
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"subtitles": []})
             if _is_tg_fatal_error(e):
-                return _cooldown_response(300, {"subtitles": []}, detail="Telegram authentication error.")
+                return _cooldown_response(300, {"subtitles": []}, kind="fatal")
+            if _is_bandwidth_cap_error(e):
+                return _cooldown_response(getattr(e, "retry_after", 3600), {"subtitles": []}, kind="bandwidth")
             logger.error(f"Failed to resolve subtitles for {item_id}: {e}")
+
+    elif bool(getattr(Config, "ENABLE_ANIME_KITSU", False)) and _is_anime_id(item_id):
+        provider, ext_id, season, episode = _parse_anime_request(item_id, type)
+        if not provider or not ext_id:
+            return {"subtitles": []}
+        eff_season = season if season is not None else (1 if episode is not None else None)
+        try:
+            video_filename = _parse_subtitle_filename(effective_extra)
+            if video_filename:
+                subtitles = await find_subtitles_for_video(video_filename, api_key=actual_key)
+            else:
+                ov_rows = _call_override_list_for_anime(provider, ext_id, type)
+                ov_matches, ov_local_msgs = _find_local_override_messages_for_rows(ov_rows)
+                for msg in ov_local_msgs:
+                    fn = get_message_filename(msg)
+                    if not is_video_media(msg, fn):
+                        continue
+                    if type == "series" and eff_season is not None and episode is not None:
+                        ov_for_msg = get_media_override(f"{fn} {getattr(msg, 'caption', '') or ''}") or get_media_override(fn) or (ov_matches[0] if ov_matches else {})
+                        if not _episode_matches_override(fn, ov_for_msg, eff_season, episode):
+                            continue
+                    video_filename = fn
+                    break
+                if video_filename:
+                    subtitles = await find_subtitles_for_video(
+                        video_filename, api_key=actual_key, cached_messages=ov_local_msgs
+                    )
+                else:
+                    meta = await _call_get_anime_meta(provider, ext_id, type)
+                    movie_name = str(meta.get("name") or meta.get("title") or "").strip()
+                    year = None
+                    if meta.get("year"):
+                        ym = _YEAR_ANY_RE.search(str(meta["year"]))
+                        if ym:
+                            year = int(ym.group(1))
+                    alt_titles = list(meta.get("alt_titles") or meta.get("aliases") or [])
+                    abs_ep = meta.get("abs_episode") if meta.get("abs_episode") is not None else episode
+                    if movie_name:
+                        matcher = VideoMatcher()
+                        tg_results = await tg_client_manager.search_messages(query=movie_name, limit=50)
+                        best_fn = ""
+                        best_score = -1
+                        for msg in tg_results or []:
+                            fn = get_message_filename(msg)
+                            if not is_video_media(msg, fn):
+                                continue
+                            sc = _score_match(
+                                matcher,
+                                fn,
+                                getattr(msg, "caption", "") or "",
+                                movie_name,
+                                year=year,
+                                season=eff_season,
+                                episode=episode,
+                                alt_titles=alt_titles,
+                                abs_episode=abs_ep,
+                            )
+                            if sc >= matcher.score_threshold and sc > best_score:
+                                best_score = sc
+                                best_fn = fn
+                        if best_fn:
+                            subtitles = await find_subtitles_for_video(
+                                best_fn, api_key=actual_key, cached_messages=tg_results
+                            )
+        except Exception as e:
+            if _is_tg_cooldown_error(e):
+                return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"subtitles": []})
+            if _is_tg_fatal_error(e):
+                return _cooldown_response(300, {"subtitles": []}, kind="fatal")
+            if _is_bandwidth_cap_error(e):
+                return _cooldown_response(getattr(e, "retry_after", 3600), {"subtitles": []}, kind="bandwidth")
+            logger.error(f"Failed to resolve subtitles for anime ID {item_id}: {e}")
 
     elif item_id.startswith("tt"):
         imdb_id, season, episode = _parse_imdb_request(item_id, type)
@@ -2508,13 +3320,14 @@ async def subtitles_handler(type: str, id_and_extra: str, request: Request, api_
             if video_filename:
                 subtitles = await find_subtitles_for_video(video_filename, api_key=actual_key)
             else:
-                _, ov_local_msgs = _find_local_override_messages(imdb_id, type)
+                ov_matches, ov_local_msgs = _find_local_override_messages(imdb_id, type)
                 for msg in ov_local_msgs:
                     fn = get_message_filename(msg)
                     if not is_video_media(msg, fn):
                         continue
                     if type == "series" and season is not None and episode is not None:
-                        if not matches_episode(fn, season, episode):
+                        ov_for_msg = get_media_override(f"{fn} {getattr(msg, 'caption', '') or ''}") or get_media_override(fn) or (ov_matches[0] if ov_matches else {})
+                        if not _episode_matches_override(fn, ov_for_msg, season, episode):
                             continue
                     video_filename = fn
                     break
@@ -2558,7 +3371,9 @@ async def subtitles_handler(type: str, id_and_extra: str, request: Request, api_
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"subtitles": []})
             if _is_tg_fatal_error(e):
-                return _cooldown_response(300, {"subtitles": []}, detail="Telegram authentication error.")
+                return _cooldown_response(300, {"subtitles": []}, kind="fatal")
+            if _is_bandwidth_cap_error(e):
+                return _cooldown_response(getattr(e, "retry_after", 3600), {"subtitles": []}, kind="bandwidth")
             logger.error(f"Failed to resolve subtitles for IMDb ID {item_id}: {e}")
 
     return {"subtitles": subtitles, "cacheMaxAge": 0}

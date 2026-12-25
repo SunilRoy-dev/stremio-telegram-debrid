@@ -842,6 +842,134 @@ class TelegramClientManager:
             self._flood_wait_until - now_wall,
         )
 
+    def user_friendly_status_message(self) -> dict:
+        """Return a plain-English status alert dict with no secrets, IDs, or tracebacks."""
+        if self._fatal_error:
+            err_type = str(self._fatal_error.get("type") or "")
+            if err_type in ("AuthKeyUnregistered", "SessionRevoked", "SessionExpired", "AuthKeyInvalid"):
+                return {
+                    "level": "error",
+                    "title": "Telegram session expired or revoked",
+                    "message": (
+                        "Your saved Telegram sign-in is no longer valid, so requests are paused "
+                        "to protect your account."
+                    ),
+                    "action": "Generate a new session string or bot token and update it in /configure.",
+                }
+            if err_type == "AuthKeyDuplicated":
+                return {
+                    "level": "error",
+                    "title": "Telegram session used elsewhere",
+                    "message": (
+                        "This session was invalidated because it was opened from two places at once. "
+                        "Requests are paused."
+                    ),
+                    "action": "Create a fresh session string dedicated to this server and save it in /configure.",
+                }
+            if err_type == "UserDeactivatedBan":
+                return {
+                    "level": "error",
+                    "title": "Telegram account restricted",
+                    "message": (
+                        "Telegram reported that this account is restricted. "
+                        "All requests have been halted automatically."
+                    ),
+                    "action": "Check your account status in Telegram and update credentials in /configure if needed.",
+                }
+            if err_type == "UserDeactivated":
+                return {
+                    "level": "error",
+                    "title": "Telegram account deactivated",
+                    "message": (
+                        "Telegram reported that this account is no longer active. "
+                        "All requests have been halted."
+                    ),
+                    "action": "Configure an active account or bot token in /configure.",
+                }
+            return {
+                "level": "error",
+                "title": "Telegram sign-in error",
+                "message": "Telegram rejected further requests due to an account or session error.",
+                "action": "Review your credentials and reconnect in /configure.",
+            }
+
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        flood_rem = max(0.0, self._flood_wait_mono - now_mono, self._flood_wait_until - now_wall)
+        if flood_rem > 0:
+            wait_s = max(1, int(math.ceil(flood_rem)))
+            if self._cooldown_reason == "slowmode_wait":
+                return {
+                    "level": "warn",
+                    "title": "Telegram slow mode active",
+                    "message": (
+                        f"Telegram asked us to slow down for about {wait_s} seconds. "
+                        "New lookups are paused briefly."
+                    ),
+                    "action": "No action needed; requests will resume automatically when the timer ends.",
+                }
+            return {
+                "level": "warn",
+                "title": "Telegram rate limit active",
+                "message": (
+                    f"Telegram asked us to pause for about {wait_s} seconds. "
+                    "Cached items continue to work normally."
+                ),
+                "action": "Wait for the cooldown to finish automatically and avoid repeated manual syncs.",
+            }
+
+        trans_rem = max(0.0, self._transient_backoff_mono - now_mono)
+        if trans_rem > 0:
+            wait_s = max(1, int(math.ceil(trans_rem)))
+            return {
+                "level": "warn",
+                "title": "Temporary connection delay",
+                "message": (
+                    f"Telegram returned a temporary error, so new lookups are paused for about {wait_s} seconds."
+                ),
+                "action": "No action needed; the server will retry automatically.",
+            }
+
+        if self._flood_streak >= 2:
+            eff_gap = self.effective_rpc_gap()
+            return {
+                "level": "warn",
+                "title": "Extra pacing enabled",
+                "message": (
+                    f"After {int(self._flood_streak)} recent rate-limit notices, request spacing is widened "
+                    f"to {eff_gap:.2f}s to keep your account safe."
+                ),
+                "action": "Spacing returns to normal automatically after a short run of smooth requests.",
+            }
+
+        if not self.is_running:
+            missing_creds = (
+                not getattr(Config, "API_ID", None)
+                or not getattr(Config, "API_HASH", None)
+                or not (getattr(Config, "BOT_TOKEN", None) or getattr(Config, "USER_SESSION_STRING", None))
+                or not getattr(Config, "TELEGRAM_CHANNEL_ID", None)
+            )
+            if missing_creds:
+                return {
+                    "level": "warn",
+                    "title": "Telegram setup incomplete",
+                    "message": "Required Telegram credentials or channel settings are not configured yet.",
+                    "action": "Open /configure to finish connecting your Telegram account and channel.",
+                }
+            return {
+                "level": "warn",
+                "title": "Telegram client stopped",
+                "message": "The connection to Telegram is not currently active.",
+                "action": "Restart the server or re-save settings in /configure to reconnect.",
+            }
+
+        return {
+            "level": "ok",
+            "title": "Connected",
+            "message": "Telegram client is running normally with account-safe pacing enabled.",
+            "action": "",
+        }
+
     def get_status(self) -> dict:
         """Safe non-secret operational telemetry snapshot for /health and /status."""
         now_mono = time.monotonic()
@@ -868,6 +996,7 @@ class TelegramClientManager:
                 if backoff_active
                 else ""
             ),
+            "alert": self.user_friendly_status_message(),
             "channels": self._build_channel_status_summary(),
             "stats": dict(self._stats),
         }
