@@ -285,8 +285,26 @@ def get_stats() -> dict:
     }
 
 
+def _is_valid_internal_token_request(request: Request) -> bool:
+    """True only for direct proxy-free loopback requests carrying the ephemeral in-process token."""
+    if getattr(getattr(request, "state", None), "cf_proxy_authed", False):
+        return False
+    is_loopback = request.client is not None and request.client.host in ("127.0.0.1", "::1")
+    if not is_loopback:
+        return False
+    tok = request.query_params.get("internal_token", "")
+    if not tok:
+        return False
+    if any(request.headers.get(h) for h in _PROXY_DISQUALIFYING_HEADERS):
+        return False
+    from config import get_internal_request_token
+    return hmac.compare_digest(tok.encode("utf-8"), get_internal_request_token().encode("utf-8"))
+
+
 def _check_api_key(request: Request, api_key: str = "") -> str:
     if getattr(request.state, "cf_proxy_authed", False):
+        return ""
+    if _is_valid_internal_token_request(request):
         return ""
     actual_key = api_key or request.query_params.get("api_key", "")
     if Config.API_KEY and not hmac.compare_digest(actual_key.encode("utf-8"), Config.API_KEY.encode("utf-8")):

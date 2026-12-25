@@ -2083,6 +2083,7 @@ class _PartSession:
         self.p_idx = p_idx
         self.audio_idx = audio_idx
         self.audio_only = bool(audio_only)
+        self.use_segment_muxer = bool(audio_only)
         self.part = plan["parts"][p_idx]
         self.base_s_idx = base_s_idx
         self.last_served_idx = base_s_idx - 1
@@ -2103,7 +2104,7 @@ class _PartSession:
         path = self.seg_path(s_idx)
         if not os.path.exists(path):
             return False
-        if not self.audio_only:
+        if not self.use_segment_muxer:
             # -f hls uses atomic temp_file rename so existence guarantees completion.
             return True
         # -f segment writes in place: treat as complete once next segment exists or ffmpeg exited.
@@ -2176,7 +2177,8 @@ class _PartSession:
 
         seg_pattern = os.path.join(self.temp_dir, "seg_%05d.ts")
         use_fmp4 = (self.plan.get("hls_segment_type") == "fmp4") and not self.audio_only
-        if self.audio_only or (is_mid_seek and not use_fmp4):
+        self.use_segment_muxer = self.audio_only or (is_mid_seek and not use_fmp4)
+        if self.use_segment_muxer:
             # Use exact planned segment boundary cuts on mid-seek (video & audio-only) so
             # segment indices and durations never drift from playlist.m3u8 / audio/{idx}.m3u8.
             ref_origin = part_ref_start if part_ref_start > 0.0 else fmt_start
@@ -2934,11 +2936,13 @@ async def hls_master(chat_id: str, message_ids: str, request: Request, api_key: 
     audio_tracks = plan.get("audio_tracks") or []
     subtitle_tracks = plan.get("subtitle_tracks") or []
 
+    is_fmp4 = plan.get("hls_segment_type") == "fmp4"
     lines = [
         "#EXTM3U",
-        "#EXT-X-VERSION:7",
-        "#EXT-X-INDEPENDENT-SEGMENTS",
+        f"#EXT-X-VERSION:{7 if is_fmp4 else 4}",
     ]
+    if is_fmp4:
+        lines.append("#EXT-X-INDEPENDENT-SEGMENTS")
 
     default_audio_idx = int(plan.get("default_audio_idx") or 0)
     if audio_tracks and not any(int(tr["index"]) == default_audio_idx for tr in audio_tracks):

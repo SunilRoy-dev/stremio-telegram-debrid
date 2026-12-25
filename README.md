@@ -116,6 +116,12 @@ Every service below has a one-click deploy button.
 - **Instant seeking:** jump forward or backward smoothly on both normal videos and combined split videos.
 - **Links that refresh automatically:** Telegram file links expire after a few hours. If a link expires mid-video, the addon safely refreshes it so playback keeps going.
 - **Automatic subtitles:** upload a `.srt` or `.vtt` file with a matching name next to your video and it shows up automatically in Stremio's subtitle menu (`.ass` files are also picked up).
+- **Browser preview player (upgraded):** open `/preview/...` (for Telegram) or `/preview/gdrive/...` (for Google Drive) directly in your browser. Includes an embedded & companion subtitle menu, `±0.5s` sync offset, font size selector, Picture-in-Picture, **Direct / HLS** toggle, **Auto-play Up Next** 5-second countdown, live buffer/bandwidth/dropped-frame stats, and extra shortcuts (`Space`, `←/→`, `J/K/L`, `C`, `↑/↓`, `0–9`, `F`, `M`, `N`).
+- **Optional `fMP4` HLS mode:** switch `HLS_SEGMENT_TYPE` to `fmp4` in `/configure` if you want HLS playback for AV1, VP9, or HDR videos (default `ts` stays on maximum-compatibility MPEG-TS).
+- **Google Drive backup & fallback:** optionally connect your own Google Drive via `rclone serve http`. Episodes group neatly under one card (`Season N` folders collapse automatically), and if Telegram is temporarily rate-limited or unreachable, matching Google Drive copies still play.
+- **Smarter search & Continue Watching:** supports non-Latin titles (such as Hindi, Japanese, Korean, Cyrillic, and Arabic), real Kitsu / AniList / MAL title search when anime lookup is enabled, hides older unfinished episodes once the latest watched episode is over 95% done, and merges backups using `newer_wins` by default.
+- **Live status pill & Nuvio / M3U links:** the landing page shows a live Online / Degraded / GDrive status badge, copyable manifest and M3U playlist links, family profile links (`/p/name/manifest.json`), and Nuvio setup instructions.
+- **Stricter wizard login:** `API_KEY` no longer unlocks `/configure` — only `CONFIG_PASSWORD` (or the one-time Setup Token on first run) can sign in.
 - **ZIP archives (not recommended):** playback from `.zip` and split `.zip.001` files works, but seeking does not. See the [ZIP section](#zip-support-read-this-before-uploading).
 
 ### Safety and control
@@ -167,8 +173,21 @@ The easiest way to set up and manage everything — no editing config files need
 - **Export / import basic settings:** download or upload your tuning settings as a small file to reuse on another server — passwords, keys, tokens, and channel IDs are **never** included.
 - **Advanced & safety settings (Section 6):** adjust pacing, search speed limit, memory mode (`auto` / `low` for 512 MB hosts / `standard`), optional Kitsu anime lookup (off by default), preferred subtitle language, monthly bandwidth warning/cap, separate channel rows, album grouping, and gap sync — the defaults are already safe for most people.
 - **Pick your poster/metadata provider & fallback (Section 6):** choose TMDB, Cinemeta/IMDb, optional Kitsu (or AniList/MAL), or optional TVDB with your own API key — automatically falls back if a key isn't set or nothing matches.
-- **Deployment & streaming mode (Section 6):** switch between standard hosting (`auto`), local PC + Cloudflare Tunnel, 24/7 Oracle VPS + Cloudflare Tunnel, self-hosted Cloudflare Worker proxy ([guide](deployment/cloudflare/README.md)), or Cloudflare Workers Paid ($5/mo) direct edge ([guide](deployment/cloudflare-mtproto/README.md)), plus set your `CF_TUNNEL_URL` when using a tunnel.
-- **Own Google Drive via rclone (Section 6):** turn on personal Google Drive browsing by pointing the addon to your `rclone serve http` server (with optional username/password and folder path). Saving updates clears the Drive cache right away so changes show up immediately.
+- **Deployment & streaming mode (Section 6):** switch between standard hosting (`auto`), local PC + Cloudflare Tunnel, 24/7 Oracle VPS + Cloudflare Tunnel, self-hosted Cloudflare Worker proxy ([guide](deployment/cloudflare/README.md)), or Cloudflare Workers Paid ($5/mo) direct edge template ([guide](deployment/cloudflare-mtproto/README.md)), plus set your `CF_TUNNEL_URL` when using a tunnel.
+- **HLS segment format (Section 6):** keep `ts` (default MPEG-TS, works everywhere) or switch to `fmp4` for AV1, VP9, and HDR HLS streams.
+- **Own Google Drive via rclone (Section 6):** turn on personal Google Drive browsing by pointing the addon to your `rclone serve http` server (with optional username/password and root folder path), then click **Test rclone connection** to verify it before saving. Saving clears the Drive cache right away.
+
+**How to turn on the new features in `/configure`:**
+
+| Feature | Where in `/configure` | What to set |
+| :--- | :--- | :--- |
+| **Manual Upload Tagging** | **Section 13** (Upload Tagging) | Enter title, IMDb/anime ID, type, and starting season/episode, click **Start Session**, upload files to Telegram, then click **Stop Session** when done. Use **Quick-Tag** for older uploads. |
+| **Google Drive via `rclone`** | **Section 6** (Google Drive) | Turn on **Enable Google Drive (rclone)**, paste your `rclone serve http` URL (plus optional username, password, and starting folder), click **Test rclone connection**, then **Save & apply**. |
+| **Cloudflare Tunnel (free)** | **Section 6** (Deployment mode) | Pick `local_tunnel` (your PC) or `cloud_vps` (Oracle VPS), paste your `https://...` tunnel URL into `CF_TUNNEL_URL`, then **Save & apply**. |
+| **Cloudflare Worker proxy** | **Section 6** (Cloudflare stream) | Pick `cloudflare` or `both` in `CF_STREAM_MODE`, enter your deployed Worker HTTPS URL (`CF_STREAM_URL`) and the same 16+ char `CF_STREAM_SECRET`, then **Save & apply**. |
+| **`fMP4` HLS (AV1 / VP9 / HDR)** | **Section 6** (HLS segment format) | Change `HLS_SEGMENT_TYPE` from `ts` to `fmp4`, then **Save & apply**. |
+| **Anime / TVDB lookup** | **Section 6** (Metadata) | Turn on `ENABLE_ANIME_KITSU` (or `ENABLE_TVDB` with `TVDB_API_KEY`) and pick `META_PROVIDER` / `META_FALLBACK_PROVIDER`, then **Save & apply**. |
+| **Family profiles & M3U** | Top link box / Landing page | Type a profile name (for example `kids`) to copy `/p/kids/manifest.json` for Stremio/Nuvio, or copy `/playlist.m3u` for VLC/MPV/Kodi. |
 
 > [!TIP]
 > **Uploaded a new video?** It shows up automatically right away. If you ever want to refresh older cached results, click **Clear search cache** (your watch history stays safe). If your server was offline during an upload, click **Resync channels**.
@@ -177,7 +196,71 @@ The easiest way to set up and manage everything — no editing config files need
 > **Only the owner can claim `/configure`.** Random visitors cannot claim your deployment.
 > - **Recommended:** set `CONFIG_PASSWORD` in your hosting platform's environment variables before starting so `/configure` is locked immediately.
 > - **Deploying without `CONFIG_PASSWORD`?** The server creates a one-time **Setup Token** and prints it only in your server logs (Render/Koyeb/Heroku/Docker logs or terminal). Paste that token into `/configure` along with your new password to claim it — once claimed, the token is deleted automatically.
+> - `API_KEY` only protects your Stremio/Nuvio links — it **never** unlocks `/configure`.
 > - To turn `/configure` off completely, set `DISABLE_WIZARD=true`.
+
+---
+
+## Manual upload tagging (simple guide)
+
+Use this when filenames are messy (for example `video_01.mkv`, `clip.mp4`, or forwarded files with no title) and you **do not** want to rename or edit messages in Telegram. Tags are stored locally in the addon's database and never touch your Telegram messages.
+
+**Option 1 — Tag as you upload (timed session):**
+1. Open `/configure` → **Section 13 (Manual Upload Tagging)**.
+2. Fill in the **Title**, **IMDb ID** (like `tt1234567`) or **Anime ID** (`kitsu:123` / `anilist:123` / `mal:123`), **Type** (`movie` or `series`), and for shows the **Season** and starting **Episode** (Season `0` works for specials).
+3. Click **Start Session**.
+4. Upload your videos to your Telegram channel normally. Each upload is tagged automatically in order — split parts (`.001`/`.002`, `Part 1`/`Part 2`) automatically share the same episode number.
+5. Made a mistake on the last file? Click **Undo Last** to remove its tag and step the episode number back.
+6. Click **Stop Session** when you finish uploading.
+
+**Option 2 — Tag older files already in your channel:**
+1. In **Section 13** (or by clicking **Tag File** next to an item in the **Unmatched / no-poster files** list), enter the channel slot (`Channel 1`, `Channel 2`, etc.), message ID, and title/ID details.
+2. Save the tag — it takes effect right away with zero extra Telegram scans.
+
+**Tip:** When you download a backup in `/configure`, all manual upload tags are included automatically (and restoring merges safely with `newer_wins`).
+
+---
+
+## Google Drive via `rclone` (simple guide)
+
+Connect your own personal Google Drive alongside Telegram — great as a second library **and** as a backup if Telegram rate-limits you temporarily.
+
+1. On your PC or VPS where `rclone` is installed and signed in to your Google Drive, start the read-only HTTP server:
+   ```bash
+   rclone serve http mygdrive:Media --addr 127.0.0.1:8080 --user myuser --pass mypassword
+   ```
+   *(Replace `mygdrive:Media` with your own rclone remote name and folder.)*
+2. Open `/configure` → **Section 6 (Google Drive via rclone)**.
+3. Turn on **Enable Google Drive (rclone)**.
+4. Fill in:
+   - **rclone URL:** e.g. `http://127.0.0.1:8080` (local PC/LAN IPs are allowed; cloud-metadata/link-local addresses are blocked for safety).
+   - **Username / Password:** the same `--user` and `--pass` you passed to `rclone` (password is stored as a secret and never shown again).
+   - **Root folder:** leave `/` to scan the served folder, or set a subfolder like `/Videos`.
+   - **Cache TTL:** how many seconds to keep directory listings cached (default `300`).
+5. Click **Test rclone connection** to make sure the addon can reach your server.
+6. Click **Save & apply**, then refresh your addon in Stremio or Nuvio.
+
+**What you get automatically:**
+- Two new rows: **Google Drive Movies** and **Google Drive Series** (with `Season 1`, `Season 2`, `Season 0` subfolders collapsed under one show card).
+- Sidecar subtitles (`.srt`, `.vtt`, `.ass`, `.ssa`, `.sub`) in the **same folder** match automatically without colliding across folders.
+- Browser preview at `/preview/gdrive/<file_id>` with subtitle controls and keyboard shortcuts.
+- Automatic **fallback** during Telegram outages or cooldowns whenever a matching file exists on Drive.
+
+---
+
+## Which Cloudflare option should I pick?
+
+All Cloudflare options are optional — pick the one that matches where you run the addon:
+
+| Option | Monthly cost | Uses Render bandwidth? | Best for | Setup guide |
+| :--- | :--- | :--- | :--- | :--- |
+| **PC + Cloudflare Tunnel** | Free | No (streams from your PC) | Watching while your PC is on, with a safe HTTPS link and no router port-forwarding | [cloudflare-tunnel/README.md](deployment/cloudflare-tunnel/README.md) |
+| **Oracle Free VPS + Cloudflare Tunnel** | Free | No (Oracle gives 10 TB/mo) | Best free 24/7 setup while your PC stays off | [oracle-vps/README.md](deployment/oracle-vps/README.md) |
+| **Cloudflare Worker HTTP Proxy** | Free / Workers tier | Yes (traffic still passes through your server) | Custom HTTPS stream domain + expiring HMAC-signed `/stream/` links (never shares Telegram secrets with Cloudflare) | [cloudflare/README.md](deployment/cloudflare/README.md) |
+| **Cloudflare Workers Paid (MTProto)** | \$5/mo | No (direct from edge) | *Template & guide only* — this repo provides `wrangler.toml` and architecture notes, not a bundled `src/index.js` | [cloudflare-mtproto/README.md](deployment/cloudflare-mtproto/README.md) |
+
+> [!TIP]
+> Most users get the best free experience from **Oracle Free VPS + Cloudflare Tunnel** (24/7, 10 TB/mo) or **PC + Cloudflare Tunnel** (simplest home setup). None of the Cloudflare Tunnel or HTTP Proxy modes ever share your Telegram session string with Cloudflare.
 
 ---
 

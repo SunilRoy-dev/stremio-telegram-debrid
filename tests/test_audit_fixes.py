@@ -393,6 +393,78 @@ def test_is_internal_request_blocks_spoofed_proxy_and_accepts_token():
     assert streaming.is_internal_request(valid_tok) is True
 
 
+def test_streaming_check_api_key_allows_loopback_internal_token_only(monkeypatch):
+    from fastapi import HTTPException
+    monkeypatch.setattr(Config, "API_KEY", "streamsecret123")
+    tok = config.get_internal_request_token()
+
+    ok_req = _make_request("/stream/file/-1001/1/a.mkv", query=f"internal_token={tok}", client_host="127.0.0.1")
+    assert streaming._check_api_key(ok_req) == ""
+
+    bare_int = _make_request("/stream/file/-1001/1/a.mkv", query="internal=1", client_host="127.0.0.1")
+    with pytest.raises(HTTPException) as ei1:
+        streaming._check_api_key(bare_int)
+    assert ei1.value.status_code == 403
+
+    proxied_tok = _make_request(
+        "/stream/file/-1001/1/a.mkv",
+        query=f"internal_token={tok}",
+        client_host="127.0.0.1",
+        headers={"cf-connecting-ip": "203.0.113.9"},
+    )
+    with pytest.raises(HTTPException) as ei2:
+        streaming._check_api_key(proxied_tok)
+    assert ei2.value.status_code == 403
+
+    remote_tok = _make_request("/stream/file/-1001/1/a.mkv", query=f"internal_token={tok}", client_host="203.0.113.5")
+    with pytest.raises(HTTPException) as ei3:
+        streaming._check_api_key(remote_tok)
+    assert ei3.value.status_code == 403
+
+
+def test_hls_master_version_ts_vs_fmp4(monkeypatch):
+    import hls
+
+    async def _fake_plan(chat_id, msg_ids, local_base):
+        return {
+            "chat_id": -1001,
+            "msg_ids": "1",
+            "parts": [{"msg_id": 1, "filename": "a.mkv", "segments": [(0.0, 6.0)], "size": 1000}],
+            "audio_tracks": [],
+            "default_audio_idx": 0,
+            "subtitle_tracks": [],
+            "chapters": [],
+            "total_duration": 6.0,
+            "total_size": 1000,
+            "audio_copy": True,
+            "hls_supported": True,
+            "hls_segment_type": fake_mode["seg"],
+            "warning": None,
+            "codecs": "avc1.640028,mp4a.40.2",
+            "hdr": None,
+        }
+
+    fake_mode = {"seg": "ts"}
+    monkeypatch.setattr(hls, "is_available", lambda: True)
+    monkeypatch.setattr(hls, "get_hls_plan", _fake_plan)
+    monkeypatch.setattr(Config, "API_KEY", "")
+
+    async def _run():
+        transport = httpx.ASGITransport(app=addon.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            r_ts = await ac.get("/stream/hls/-1001/1/master.m3u8")
+            assert r_ts.status_code == 200
+            assert "#EXT-X-VERSION:4" in r_ts.text
+
+            fake_mode["seg"] = "fmp4"
+            r_fmp4 = await ac.get("/stream/hls/-1001/1/master.m3u8")
+            assert r_fmp4.status_code == 200
+            assert "#EXT-X-VERSION:7" in r_fmp4.text
+            assert "#EXT-X-INDEPENDENT-SEGMENTS" in r_fmp4.text
+
+    asyncio.run(_run())
+
+
 # ---------------------------------------------------------------------------
 # 6. Catalog: double-dot filenames & CF subtitle signing
 # ---------------------------------------------------------------------------
