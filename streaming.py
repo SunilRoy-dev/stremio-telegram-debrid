@@ -393,9 +393,10 @@ def parse_http_range(range_header: Optional[str], total_size: int) -> Tuple[int,
     Supports 'bytes=start-end', 'bytes=start-', and suffix 'bytes=-N'.
     Returns (start, end, is_partial).
     """
+    range_re = r"^\s*bytes\s*=\s*([0-9]{0,20})\s*-\s*([0-9]{0,20})\s*$"
     if total_size <= 0:
-        if range_header and re.match(r"^\s*bytes\s*=\s*([0-9]*)\s*-\s*([0-9]*)\s*$", range_header, re.IGNORECASE | re.ASCII):
-            m0 = re.match(r"^\s*bytes\s*=\s*([0-9]*)\s*-\s*([0-9]*)\s*$", range_header, re.IGNORECASE | re.ASCII)
+        if range_header:
+            m0 = re.match(range_re, range_header, re.IGNORECASE | re.ASCII)
             if m0 and (m0.group(1) or m0.group(2)):
                 raise HTTPException(
                     status_code=416,
@@ -406,8 +407,14 @@ def parse_http_range(range_header: Optional[str], total_size: int) -> Tuple[int,
     if not range_header:
         return 0, total_size - 1, False
 
-    m = re.match(r"^\s*bytes\s*=\s*([0-9]*)\s*-\s*([0-9]*)\s*$", range_header, re.IGNORECASE | re.ASCII)
+    m = re.match(range_re, range_header, re.IGNORECASE | re.ASCII)
     if not m:
+        if re.match(r"^\s*bytes\s*=\s*[0-9]*\s*-\s*[0-9]*\s*$", range_header, re.IGNORECASE | re.ASCII):
+            raise HTTPException(
+                status_code=416,
+                detail="Range Not Satisfiable",
+                headers={"Content-Range": f"bytes */{total_size}"},
+            )
         return 0, total_size - 1, False
 
     start_s, end_s = m.group(1), m.group(2)
@@ -416,7 +423,14 @@ def parse_http_range(range_header: Optional[str], total_size: int) -> Tuple[int,
 
     if not start_s:
         # Suffix byte range: last N bytes
-        suffix_len = int(end_s)
+        try:
+            suffix_len = int(end_s)
+        except ValueError:
+            raise HTTPException(
+                status_code=416,
+                detail="Range Not Satisfiable",
+                headers={"Content-Range": f"bytes */{total_size}"},
+            )
         if suffix_len <= 0:
             raise HTTPException(
                 status_code=416,
@@ -748,7 +762,7 @@ def record_play(
     msg_id,
     profile: str = "",
 ):
-    if request.method != "GET" or request.query_params.get("internal") == "1":
+    if request.method != "GET" or is_internal_request(request):
         return
     kind = request.query_params.get("type", "movie")
     if kind not in ("movie", "series"):
@@ -1029,6 +1043,38 @@ async def _stream_subtitle_bytes(msg, chat_id_val) -> bytes:
                     pass
 
 
+_PROXY_DISQUALIFYING_HEADERS = (
+    "x-forwarded-for",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "cf-ray",
+    "true-client-ip",
+    "forwarded",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+)
+
+
+def is_internal_request(request: Request) -> bool:
+    """Honor internal loopback requests via per-process token or direct proxy-free loopback."""
+    state_val = getattr(getattr(request, "state", None), "is_internal", None)
+    if isinstance(state_val, bool):
+        return state_val
+    if getattr(getattr(request, "state", None), "cf_proxy_authed", False):
+        return False
+    is_loopback = request.client is not None and request.client.host in ("127.0.0.1", "::1")
+    if not is_loopback:
+        return False
+    tok = request.query_params.get("internal_token", "")
+    if tok:
+        import hmac
+        from config import get_internal_request_token
+        return hmac.compare_digest(tok.encode("utf-8"), get_internal_request_token().encode("utf-8"))
+    if request.query_params.get("internal") != "1":
+        return False
+    return not any(request.headers.get(h) for h in _PROXY_DISQUALIFYING_HEADERS)
+
+
 @router.api_route("/stream/subtitle/{chat_id}/{message_id}/{filename:path}", methods=["GET", "HEAD"])
 async def tg_subtitle_proxy(
     chat_id: str,
@@ -1038,6 +1084,11 @@ async def tg_subtitle_proxy(
     api_key: str = "",
 ):
     _check_api_key(request, api_key)
+    is_internal = is_internal_request(request)
+    if not is_internal and request.method != "HEAD":
+        allowed, bw_info = check_bandwidth_cap()
+        if not allowed:
+            return _bandwidth_exceeded_response(bw_info)
     chat_id_val = _to_int_chat(chat_id)
 
     try:
@@ -1071,20 +1122,23 @@ async def tg_subtitle_proxy(
     else:
         content_type = "text/plain; charset=utf-8"
 
+    cache_key = (str(chat_id_val), message_id, _media_sig(msg))
+    cached = _sub_cache_get(cache_key)
     headers = {
         "Content-Disposition": content_disposition(filename),
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Expose-Headers": "X-Subtitle-Encoding",
         "Cache-Control": "no-cache",
         "X-Content-Type-Options": "nosniff",
-        "Content-Length": str(sub_size),
     }
+    if cached is not None:
+        headers["Content-Length"] = str(len(cached))
+    elif not is_text_sub:
+        headers["Content-Length"] = str(sub_size)
 
     if request.method == "HEAD":
         return Response(status_code=200, media_type=content_type, headers=headers)
 
-    cache_key = (str(chat_id_val), message_id, _media_sig(msg))
-    cached = _sub_cache_get(cache_key)
     if cached is not None:
         if is_text_sub:
             if lower.endswith(".sub") and cached.startswith(_VOBSUB_PACK_MAGIC):
@@ -1093,7 +1147,8 @@ async def tg_subtitle_proxy(
             else:
                 headers["X-Subtitle-Encoding"] = _sub_cache_get_encoding(cache_key)
         headers["Content-Length"] = str(len(cached))
-        _record_bandwidth_bytes(len(cached))
+        if not is_internal:
+            _record_bandwidth_bytes(len(cached))
         return Response(content=cached, media_type=content_type, headers=headers)
 
     logger.info(f"Streaming subtitle '{filename}' (msg {message_id})")
@@ -1115,7 +1170,8 @@ async def tg_subtitle_proxy(
         _sub_cache_put(cache_key, content)
 
     headers["Content-Length"] = str(len(content))
-    _record_bandwidth_bytes(len(content))
+    if not is_internal:
+        _record_bandwidth_bytes(len(content))
     return Response(content=content, media_type=content_type, headers=headers)
 
 
@@ -1128,8 +1184,8 @@ async def tg_stream_proxy(
     api_key: str = "",
 ):
     _check_api_key(request, api_key)
-    is_internal = request.query_params.get("internal") == "1"
-    if not is_internal:
+    is_internal = is_internal_request(request)
+    if not is_internal and request.method != "HEAD":
         allowed, bw_info = check_bandwidth_cap()
         if not allowed:
             return _bandwidth_exceeded_response(bw_info)
@@ -1155,18 +1211,6 @@ async def tg_stream_proxy(
     mime_type = infer_video_mime(filename, getattr(media, "mime_type", None))
     start, end, is_partial = parse_http_range(request.headers.get("Range"), file_size)
 
-    record_play(
-        request,
-        f"file:{chat_id_val}:{message_id}",
-        f"tgfile_{chat_id_val}_{message_id}",
-        filename,
-        file_size,
-        start,
-        chat_id_val,
-        message_id,
-        profile=request.query_params.get("profile", ""),
-    )
-
     headers = build_stream_headers(filename, start, end, file_size, is_partial)
     status_code = 206 if is_partial else 200
 
@@ -1182,6 +1226,18 @@ async def tg_stream_proxy(
     }]
 
     await _ensure_start_block_ready(chat_id_val, chunks, start, end)
+    profile = str(request.query_params.get("profile", "") or getattr(request.state, "profile", "") or "").strip()[:64]
+    record_play(
+        request,
+        f"file:{chat_id_val}:{message_id}",
+        f"tgfile_{chat_id_val}_{message_id}",
+        filename,
+        file_size,
+        start,
+        chat_id_val,
+        message_id,
+        profile=profile,
+    )
 
     logger.info(f"Streaming '{filename}' (bytes {start}-{end}/{file_size}) [{status_code}]")
     return StreamingResponse(
@@ -1201,8 +1257,8 @@ async def tg_split_stream_proxy(
     api_key: str = "",
 ):
     _check_api_key(request, api_key)
-    is_internal = request.query_params.get("internal") == "1"
-    if not is_internal:
+    is_internal = is_internal_request(request)
+    if not is_internal and request.method != "HEAD":
         allowed, bw_info = check_bandwidth_cap()
         if not allowed:
             return _bandwidth_exceeded_response(bw_info)
@@ -1241,6 +1297,15 @@ async def tg_split_stream_proxy(
         total_size += fsize
 
     start, end, is_partial = parse_http_range(request.headers.get("Range"), total_size)
+    mime_type = infer_video_mime(filename, getattr(chunks[0]["media"], "mime_type", None))
+    headers = build_stream_headers(filename, start, end, total_size, is_partial)
+    status_code = 206 if is_partial else 200
+
+    if request.method == "HEAD":
+        return Response(status_code=status_code, media_type=mime_type, headers=headers)
+
+    await _ensure_start_block_ready(chat_id_val, chunks, start, end)
+    profile = str(request.query_params.get("profile", "") or getattr(request.state, "profile", "") or "").strip()[:64]
     record_play(
         request,
         f"split:{chat_id_val}:{message_ids}",
@@ -1250,17 +1315,8 @@ async def tg_split_stream_proxy(
         start,
         chat_id_val,
         msg_id_list[0],
-        profile=request.query_params.get("profile", ""),
+        profile=profile,
     )
-
-    mime_type = infer_video_mime(filename, getattr(chunks[0]["media"], "mime_type", None))
-    headers = build_stream_headers(filename, start, end, total_size, is_partial)
-    status_code = 206 if is_partial else 200
-
-    if request.method == "HEAD":
-        return Response(status_code=status_code, media_type=mime_type, headers=headers)
-
-    await _ensure_start_block_ready(chat_id_val, chunks, start, end)
 
     logger.info(
         f"Streaming split '{filename}' ({len(chunks)} parts, bytes {start}-{end}/{total_size}) [{status_code}]"
@@ -1282,8 +1338,8 @@ async def tg_zip_stream_proxy(
     api_key: str = "",
 ):
     _check_api_key(request, api_key)
-    is_internal = request.query_params.get("internal") == "1"
-    if not is_internal:
+    is_internal = is_internal_request(request)
+    if not is_internal and request.method != "HEAD":
         allowed, bw_info = check_bandwidth_cap()
         if not allowed:
             return _bandwidth_exceeded_response(bw_info)
@@ -1321,23 +1377,17 @@ async def tg_zip_stream_proxy(
 
     file_size = max(0, int(target_entry.file_size or 0))
     mime_type = infer_video_mime(filename)
-    start, end, is_partial = parse_http_range(request.headers.get("Range"), file_size)
-
-    zip_prefix = "tgfile_splitzip_" if len(msg_id_list) > 1 else "tgfile_zip_"
-    record_play(
-        request,
-        f"zip:{chat_id_val}:{message_ids}:{filename}",
-        f"{zip_prefix}{chat_id_val}_{message_ids}//{filename}",
-        filename,
-        file_size,
-        start,
-        chat_id_val,
-        msg_id_list[0],
-        profile=request.query_params.get("profile", ""),
-    )
-
-    headers = build_stream_headers(filename, start, end, file_size, is_partial)
-    status_code = 206 if is_partial else 200
+    is_deflated = target_entry.compress_type == zipfile.ZIP_DEFLATED
+    if is_deflated:
+        # Compressed ZIP entries cannot seek efficiently; do not falsely advertise byte ranges
+        start, end, is_partial = 0, max(0, file_size - 1), False
+        headers = build_stream_headers(filename, start, end, file_size, False)
+        headers["Accept-Ranges"] = "none"
+        status_code = 200
+    else:
+        start, end, is_partial = parse_http_range(request.headers.get("Range"), file_size)
+        headers = build_stream_headers(filename, start, end, file_size, is_partial)
+        status_code = 206 if is_partial else 200
 
     if request.method == "HEAD":
         return Response(status_code=status_code, media_type=mime_type, headers=headers)
@@ -1351,6 +1401,9 @@ async def tg_zip_stream_proxy(
         _raise_if_tg_unavailable(e)
         logger.error(f"Failed locating ZIP entry '{filename}': {e}")
         raise HTTPException(status_code=500, detail="Failed reading ZIP entry header")
+
+    zip_prefix = "tgfile_splitzip_" if len(msg_id_list) > 1 else "tgfile_zip_"
+    profile = str(request.query_params.get("profile", "") or getattr(request.state, "profile", "") or "").strip()[:64]
 
     if target_entry.compress_type == zipfile.ZIP_STORED:
         stream_start = data_start + start
@@ -1367,6 +1420,17 @@ async def tg_zip_stream_proxy(
             for part in reader.parts
         ]
         await _ensure_start_block_ready(chat_id_val, chunks, stream_start, stream_end)
+        record_play(
+            request,
+            f"zip:{chat_id_val}:{message_ids}:{filename}",
+            f"{zip_prefix}{chat_id_val}_{message_ids}//{filename}",
+            filename,
+            file_size,
+            start,
+            chat_id_val,
+            msg_id_list[0],
+            profile=profile,
+        )
         logger.info(f"Streaming stored ZIP entry '{filename}' (raw {stream_start}-{stream_end}) [{status_code}]")
         return StreamingResponse(
             _count_stream_bytes(stream_telegram_parts(chat_id_val, chunks, stream_start, stream_end), is_internal=is_internal),
@@ -1375,9 +1439,23 @@ async def tg_zip_stream_proxy(
             headers=headers,
         )
 
+    record_play(
+        request,
+        f"zip:{chat_id_val}:{message_ids}:{filename}",
+        f"{zip_prefix}{chat_id_val}_{message_ids}//{filename}",
+        filename,
+        file_size,
+        start,
+        chat_id_val,
+        msg_id_list[0],
+        profile=profile,
+    )
     logger.info(f"Streaming compressed ZIP entry '{filename}' (type {target_entry.compress_type})")
     return StreamingResponse(
-        _count_stream_bytes(zip_compressed_generator(reader, filename, start, end), is_internal=is_internal),
+        _count_stream_bytes(
+            zip_compressed_generator(reader, filename, start, end, header_offset=target_entry.header_offset),
+            is_internal=is_internal,
+        ),
         status_code=status_code,
         media_type=mime_type,
         headers=headers,

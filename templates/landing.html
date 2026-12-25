@@ -3,11 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Telegram Addon by SunilRoy-dev</title>
-    <meta name="description" content="Stream private Telegram files directly inside Stremio. Secure, lightweight, and ranges-supported proxy.">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
+    <meta name="referrer" content="no-referrer">
+    <title>Telegram &amp; Cloud Addon by SunilRoy-dev</title>
+    <meta name="description" content="Stream private Telegram files (and optional own Google Drive via rclone) directly inside Stremio and Nuvio.">
     <style>
         :root {
             --bg-dark: #09090b;
@@ -19,8 +17,8 @@
             --color-primary: #2563eb;
             --color-primary-hover: #1d4ed8;
             --color-accent: #60a5fa;
-            --font-title: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            --font-body: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            --font-title: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
@@ -31,25 +29,27 @@
             align-items: center;
             justify-content: center;
             min-height: 100vh;
-            padding: 40px 20px;
+            padding: 36px 16px;
             overflow-x: hidden;
         }
         .app-card {
             background-color: var(--bg-card);
             border: 1px solid var(--border-muted);
             border-radius: 12px;
-            padding: 40px;
+            padding: 36px;
             width: 100%;
-            max-width: 680px;
+            max-width: 700px;
             box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
-            position: relative;
+        }
+        @media (max-width: 560px) {
+            .app-card { padding: 22px 16px; }
         }
         .nav-header {
             display: flex;
             justify-content: space-between;
             align-items: center;
-            margin-bottom: 32px;
-            gap: 8px;
+            margin-bottom: 28px;
+            gap: 10px;
             flex-wrap: wrap;
         }
         .brand {
@@ -58,13 +58,28 @@
             gap: 10px;
             font-family: var(--font-title);
             font-weight: 700;
-            font-size: 1.1rem;
+            font-size: 1.08rem;
             letter-spacing: -0.02em;
             color: var(--text-primary);
         }
-        .brand-logo { width: 28px; height: 28px; }
-        .header-actions { display: flex; gap: 8px; }
-        .star-badge, .config-badge {
+        .brand-logo { width: 28px; height: 28px; flex-shrink: 0; }
+        .status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 0.72rem;
+            font-weight: 600;
+            border: 1px solid var(--border-muted);
+            background: #09090b;
+            color: var(--text-secondary);
+        }
+        .status-pill.ok { border-color: rgba(34, 197, 94, 0.45); color: #86efac; }
+        .status-pill.warn { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
+        .status-pill.err { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+        .header-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+        .star-badge, .config-badge, .btn-config {
             display: inline-flex;
             align-items: center;
             gap: 6px;
@@ -73,90 +88,101 @@
             font-size: 0.78rem;
             font-weight: 700;
             text-decoration: none;
-            transition: all 0.25s ease;
+            transition: all 0.2s ease;
         }
         .star-badge {
             background: linear-gradient(135deg, #fbbf24 0%, #d97706 100%);
             color: #09090b;
-            box-shadow: 0 0 15px rgba(251, 191, 36, 0.3);
         }
-        .star-badge:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 0 20px rgba(251, 191, 36, 0.6);
-            color: #000000;
-        }
-        .config-badge {
+        .config-badge, .btn-config {
             background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
             color: #ffffff;
-            box-shadow: 0 0 15px rgba(37, 99, 235, 0.3);
         }
-        .config-badge:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 0 20px rgba(37, 99, 235, 0.6);
-            color: #ffffff;
+        .star-badge:focus-visible, .config-badge:focus-visible, .btn-config:focus-visible,
+        .btn:focus-visible, .btn-copy:focus-visible, .copy-btn:focus-visible,
+        .troubleshoot-summary:focus-visible, .url-box:focus-visible {
+            outline: 2px solid var(--color-accent);
+            outline-offset: 2px;
         }
-        .hero { text-align: center; margin-bottom: 32px; }
+        .hero { text-align: center; margin-bottom: 26px; }
         .hero h1 {
             font-family: var(--font-title);
-            font-size: 2rem;
+            font-size: 1.95rem;
             font-weight: 700;
             line-height: 1.25;
             letter-spacing: -0.02em;
-            margin: 8px 0 16px;
+            margin: 6px 0 12px;
             color: #ffffff;
         }
         .hero p {
-            font-size: 0.95rem;
+            font-size: 0.94rem;
             color: var(--text-secondary);
             line-height: 1.5;
-            max-width: 520px;
-            margin: 0 auto;
+            max-width: 540px;
+            margin: 0 auto 12px;
         }
         .url-section {
             background: #09090b;
             border: 1px solid var(--border-muted);
             border-radius: 8px;
-            padding: 20px;
-            margin-bottom: 24px;
+            padding: 18px;
+            margin-bottom: 18px;
         }
         .section-title {
+            display: block;
             font-family: var(--font-title);
-            font-size: 0.8rem;
+            font-size: 0.78rem;
             font-weight: 700;
             text-transform: uppercase;
             letter-spacing: 0.05em;
             color: var(--text-secondary);
-            margin-bottom: 12px;
+            margin-bottom: 10px;
         }
-        .input-group { display: flex; gap: 10px; }
+        .input-group { display: flex; gap: 10px; flex-wrap: wrap; }
         .url-box {
-            flex: 1;
+            flex: 1 1 200px;
+            min-width: 0;
             background-color: #18181b;
             border: 1px solid #27272a;
             color: var(--text-primary);
-            padding: 12px 16px;
+            padding: 11px 14px;
             border-radius: 6px;
-            font-size: 0.85rem;
+            font-size: 0.84rem;
             font-family: monospace;
             outline: none;
             transition: border-color 0.2s;
         }
         .url-box:focus { border-color: var(--color-primary); }
-        .btn-copy {
+        .btn-copy, .copy-btn {
             background: #27272a;
             border: 1px solid #3f3f46;
             color: var(--text-primary);
-            padding: 0 16px;
+            padding: 10px 16px;
             border-radius: 6px;
-            font-size: 0.85rem;
+            font-size: 0.84rem;
             font-weight: 500;
             cursor: pointer;
             display: inline-flex;
             align-items: center;
+            justify-content: center;
             gap: 6px;
             transition: all 0.2s;
+            min-height: 40px;
         }
-        .btn-copy:hover { background: #3f3f46; border-color: #52525b; }
+        .btn-copy:hover, .copy-btn:hover { background: #3f3f46; border-color: #52525b; }
+        .profile-row {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 12px;
+            align-items: center;
+        }
+        .profile-hint {
+            font-size: 0.76rem;
+            color: var(--text-muted);
+            margin-top: 8px;
+            line-height: 1.45;
+        }
         .button-group {
             display: grid;
             grid-template-columns: 1fr;
@@ -171,7 +197,7 @@
             color: var(--text-secondary);
             text-align: center;
             line-height: 1.5;
-            margin-bottom: 24px;
+            margin-bottom: 20px;
         }
         .compat-note strong { color: var(--text-primary); }
         .compat-note code {
@@ -183,6 +209,14 @@
             color: var(--text-primary);
             font-family: monospace;
         }
+        .http-note {
+            font-size: 0.76rem;
+            color: #fcd34d;
+            text-align: center;
+            margin-top: -12px;
+            margin-bottom: 18px;
+        }
+        .http-note[hidden] { display: none !important; }
         .btn {
             padding: 12px 20px;
             font-family: var(--font-body);
@@ -196,6 +230,7 @@
             justify-content: center;
             gap: 8px;
             transition: all 0.2s;
+            min-height: 44px;
         }
         .btn-primary { background-color: var(--color-primary); color: #ffffff; }
         .btn-primary:hover { background-color: var(--color-primary-hover); }
@@ -206,7 +241,7 @@
             border: 1px solid var(--border-muted);
             border-radius: 8px;
             padding: 16px;
-            margin-bottom: 24px;
+            margin-bottom: 22px;
         }
         .troubleshoot-summary {
             font-family: var(--font-title);
@@ -217,7 +252,6 @@
             display: flex;
             align-items: center;
             user-select: none;
-            outline: none;
         }
         .troubleshoot-content {
             margin-top: 14px;
@@ -232,8 +266,8 @@
         .features-grid {
             display: grid;
             grid-template-columns: 1fr;
-            gap: 16px;
-            margin-bottom: 32px;
+            gap: 14px;
+            margin-bottom: 26px;
         }
         @media (min-width: 600px) {
             .features-grid { grid-template-columns: 1fr 1fr; }
@@ -242,24 +276,24 @@
             background: #18181b;
             border: 1px solid var(--border-muted);
             border-radius: 8px;
-            padding: 20px;
+            padding: 18px;
         }
         .feature-icon {
-            width: 36px;
-            height: 36px;
+            width: 34px;
+            height: 34px;
             background: #27272a;
             border-radius: 6px;
             display: flex;
             align-items: center;
             justify-content: center;
             color: var(--color-accent);
-            margin-bottom: 12px;
+            margin-bottom: 10px;
         }
         .feature-title {
             font-family: var(--font-title);
-            font-size: 0.95rem;
+            font-size: 0.94rem;
             font-weight: 600;
-            margin-bottom: 6px;
+            margin-bottom: 5px;
             color: var(--text-primary);
         }
         .feature-desc { font-size: 0.8rem; color: var(--text-secondary); line-height: 1.45; }
@@ -267,8 +301,8 @@
             background: #18181b;
             border: 1px solid var(--border-muted);
             border-radius: 8px;
-            padding: 20px;
-            margin-bottom: 32px;
+            padding: 18px;
+            margin-bottom: 24px;
         }
         .license-title {
             font-family: var(--font-title);
@@ -283,10 +317,10 @@
             font-size: 0.78rem;
             color: var(--text-muted);
             border-top: 1px solid var(--border-muted);
-            padding-top: 24px;
+            padding-top: 20px;
             line-height: 1.6;
         }
-        .footer a { color: var(--text-secondary); text-decoration: none; font-weight: 500; transition: color 0.2s; }
+        .footer a { color: var(--text-secondary); text-decoration: none; font-weight: 500; }
         .footer a:hover { color: var(--text-primary); text-decoration: underline; }
         .footer em { display: block; margin-top: 6px; color: var(--text-muted); font-style: normal; }
     </style>
@@ -295,7 +329,7 @@
     <div class="app-card">
         <div class="nav-header">
             <div class="brand">
-                <svg class="brand-logo" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <svg class="brand-logo" aria-hidden="true" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                     <path d="M12 22C17.5228 22 22 17.5228 22 12C22 6.47715 17.5228 2 12 2C6.47715 2 2 6.47715 2 12C2 17.5228 6.47715 22 12 22Z" fill="url(#logoGrad)"/>
                     <path fill-rule="evenodd" clip-rule="evenodd" d="M16.974 8.23272C17.1568 7.2796 16.2004 6.5492 15.3533 6.94008L6.46743 11.0398C5.72727 11.3813 5.76103 12.4431 6.51651 12.7336L8.85507 13.6331C9.52554 13.891 10.2831 13.7828 10.8553 13.3486L14.4754 10.6011C14.6195 10.4917 14.7766 10.7042 14.6534 10.8406L11.597 14.2238C11.107 14.7663 11.2335 15.6322 11.854 16.015L15.3854 18.1936C16.1471 18.6635 17.1264 18.0673 17.0792 17.1685L16.974 8.23272Z" fill="white"/>
                     <defs>
@@ -305,15 +339,12 @@
                         </linearGradient>
                     </defs>
                 </svg>
-                Stremio Telegram Addon
+                Stremio &amp; Nuvio Telegram Addon
             </div>
             <div class="header-actions">
-                <a href="/configure" class="config-badge">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
-                    Configure
-                </a>
+                ${wizard_nav_html}
                 <a href="https://github.com/SunilRoy-dev/stremio-telegram-debrid" target="_blank" rel="noopener noreferrer" class="star-badge">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none" style="margin-right: 4px;"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+                    <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
                     Star on GitHub
                 </a>
             </div>
@@ -321,51 +352,58 @@
 
         <div class="hero">
             <h1>Stremio Telegram Addon</h1>
-            <p>A self-hosted Stremio addon proxy to stream videos, audios, and segmented archive parts directly from Telegram — with catalogs, TMDB posters, genre rows and Continue Watching.</p>
+            <p>Stream videos, audio, subtitles, and split files directly from your private Telegram channels (and optional own Google Drive via rclone) inside Stremio, Nuvio, VLC, MPV, or Kodi.</p>
+            <div class="status-pill" id="addonStatusPill" aria-live="polite">Checking status...</div>
         </div>
 
         ${api_key_section}
         <div class="url-section">
-            <div class="section-title">Addon Manifest URL</div>
+            <label class="section-title" for="manifestUrl">Addon Manifest URL (Stremio &amp; Nuvio)</label>
+            <div class="profile-row">
+                <input class="url-box" id="profileInput" type="text" maxlength="24" autocomplete="off" spellcheck="false" aria-label="Optional family profile name" placeholder="Optional profile name (e.g. kids, alice)">
+            </div>
             <div class="input-group">
-                <input class="url-box" id="manifestUrl" type="text" readonly value="${escaped_manifest_url}">
-                <button class="btn-copy" id="btnCopy" onclick="copyManifestUrl()">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
-                    <span id="btnCopyText">Copy</span>
+                <input class="url-box" id="manifestUrl" type="text" readonly aria-label="Stremio and Nuvio manifest URL" value="${escaped_manifest_url}">
+                <button class="btn-copy" type="button" id="btnCopy" aria-label="Copy manifest URL">
+                    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                    <span id="btnCopyText" aria-live="polite">Copy</span>
                 </button>
             </div>
+            <div class="input-group" style="margin-top: 10px;">
+                <input class="url-box" id="m3uUrl" type="text" readonly aria-label="M3U playlist URL for VLC, MPV, or Kodi" value="">
+                <button class="btn-copy" type="button" id="btnCopyM3u" aria-label="Copy M3U playlist URL">
+                    <span id="btnCopyM3uText" aria-live="polite">Copy M3U</span>
+                </button>
+            </div>
+            <div class="profile-hint">Profile URL: <code>/p/name/manifest.json</code> (with an API key: <code>/{api_key}/p/{name}/manifest.json</code>).</div>
         </div>
 
         <div class="button-group">
             <a class="btn btn-primary" id="installApp" href="stremio://${escaped_stremio_url}">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
                 Install on Stremio App
             </a>
             <a class="btn btn-secondary" id="installWeb" href="${escaped_web_stremio_url}" target="_blank" rel="noopener noreferrer">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
                 Install on Stremio Web
             </a>
         </div>
+        <div class="http-note" id="httpOriginNote" hidden>Local HTTP detected — use <strong>Copy</strong> and paste the URL manually inside Stremio / Nuvio (browsers may block mixed content on Stremio Web).</div>
 
-        <p class="compat-note">Also works in <strong>Nuvio</strong> — paste the same manifest URL under Settings → Addons. Need separate family watch history? Use <code>/p/name/manifest.json</code>.</p>
+        <p class="compat-note"><strong>Nuvio:</strong> Settings → Add-ons → paste the Manifest URL above. <strong>VLC / MPV / Kodi:</strong> open the M3U playlist link above.</p>
 
         <details class="troubleshoot-details">
             <summary class="troubleshoot-summary">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 8px; color: #fbbf24;"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 8px; color: #fbbf24;"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
                 Local Deployment Troubleshooting
             </summary>
             <div class="troubleshoot-content">
-                This error <strong>only occurs in local HTTP deployments</strong>. If you deploy this project to a secure public HTTPS server (such as Render, Koyeb or a VPS), this installation button will work <strong>flawlessly</strong>.
-                <br><br>
-                For local deployments, Stremio's desktop protocol handler (<strong>stremio://</strong>) strips local ports and forces HTTPS, resulting in connection failure.
-                <br><br>
-                <strong>How to install locally:</strong>
+                For local HTTP deployments, Stremio's desktop protocol handler (<strong>stremio://</strong>) strips local ports and forces HTTPS. Non-localhost HTTP LAN IPs may also be blocked by Stremio Web as mixed content.
                 <ol>
-                    <li>Click the <strong>Copy</strong> button on the manifest URL field above.</li>
-                    <li>Open the <strong>Stremio Desktop App</strong>.</li>
-                    <li>Navigate to <strong>Add-ons</strong> (puzzle icon in the sidebar).</li>
-                    <li>Paste the copied URL directly into the <strong>Add-on Repository URL</strong> input box at the bottom and click <strong>Install</strong>.</li>
-                    <li>Alternatively, use the <strong>Install on Stremio Web</strong> button above.</li>
+                    <li>Click <strong>Copy</strong> on the manifest URL above.</li>
+                    <li>Open the <strong>Stremio</strong> desktop/mobile app (or <strong>Nuvio</strong>).</li>
+                    <li>Open <strong>Add-ons</strong>, paste the URL into the repository box, and click <strong>Install</strong>.</li>
+                    <li>For remote HTTPS access from your TV or phone, pair with Cloudflare Tunnel (<code>deployment/cloudflare-tunnel/</code>).</li>
                 </ol>
             </div>
         </details>
@@ -373,45 +411,31 @@
         <div class="features-grid">
             <div class="feature-card">
                 <div class="feature-icon">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+                    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
                 </div>
                 <div class="feature-title">Segmented &amp; Multi-Audio HLS</div>
-                <div class="feature-desc">Stitches split parts (.001, .part1, 1of2) via ffmpeg with multi-audio master playlists, embedded WebVTT subtitles, chapter markers, and individual parts.</div>
+                <div class="feature-desc">Stitches split parts (.001, .part1, 1of2) via ffmpeg with multi-audio master playlists, embedded WebVTT subtitles, chapter markers, and optional fMP4 mode.</div>
             </div>
             <div class="feature-card">
                 <div class="feature-icon">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M3 9h18M9 21V9"></path></svg>
+                    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M3 9h18M9 21V9"></path></svg>
                 </div>
-                <div class="feature-title">Catalogs, Smart Filters &amp; Posters</div>
-                <div class="feature-desc">Recently Added, genre rows, channel-scoped catalogs (no private IDs exposed), quality/container filters (4K, MKV, Split/HLS), and TMDB/Cinemeta posters.</div>
+                <div class="feature-title">Catalogs, Google Drive &amp; Posters</div>
+                <div class="feature-desc">Recently Added, genre rows, channel rows, optional rclone Google Drive backup/fallback, and TMDB / TVDB / Cinemeta / anime metadata.</div>
             </div>
             <div class="feature-card">
                 <div class="feature-icon">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+                    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
                 </div>
-                <div class="feature-title">Continue Watching</div>
-                <div class="feature-desc">Tracks start/seek/stop events and builds a Continue Watching feed, with optional play logs in your Telegram channel.</div>
+                <div class="feature-title">Continue Watching &amp; Profiles</div>
+                <div class="feature-desc">Tracks playback progress per family profile with smarter Next Up deduplication and optional Telegram play logs.</div>
             </div>
             <div class="feature-card">
                 <div class="feature-icon">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+                    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
                 </div>
-                <div class="feature-title">Companion &amp; Embedded Subtitles</div>
-                <div class="feature-desc">Automatically discovers local companion .srt/.vtt uploads with zero extra API calls and extracts embedded text subtitles for HLS streams.</div>
-            </div>
-            <div class="feature-card">
-                <div class="feature-icon">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
-                </div>
-                <div class="feature-title">Wizard, Overrides &amp; Rate Limiting</div>
-                <div class="feature-desc">Password-protected /configure wizard with live health telemetry, manual title/IMDb overrides, duplicate-file finder, overrides &amp; watch-history backup/restore, low-memory mode, cooldown-gated resync, and optional rate limits.</div>
-            </div>
-            <div class="feature-card">
-                <div class="feature-icon">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>
-                </div>
-                <div class="feature-title">FTS5 Index &amp; Anti-Ban Safety</div>
-                <div class="feature-desc">Persistent SQLite FTS5 search with accent/typo tolerance, channel cursors, album debouncing, adaptive backoff, and FloodWait protection.</div>
+                <div class="feature-title">Web Player &amp; Subtitles</div>
+                <div class="feature-desc">Built-in preview player with embedded/companion subtitles, sync offset, PiP, auto-play Next Episode, and UTF-8 subtitle decoding.</div>
             </div>
         </div>
 
@@ -429,68 +453,130 @@
     </div>
 
     <script>
-        const addonBaseUrl = ${addon_url_js};
-        const baseManifestUrl = addonBaseUrl + "/manifest.json";
+        (function () {
+            "use strict";
+            const rawBase = ${addon_url_js};
+            const addonBaseUrl = (rawBase && String(rawBase).trim())
+                ? String(rawBase).trim().replace(/\/+$/, "")
+                : String(window.location.origin || "").replace(/\/+$/, "");
+            let copyTimer = null;
+            let m3uTimer = null;
 
-        function updateManifestUrl() {
-            const apiKeyInput = document.getElementById("apiKeyInput");
-            const manifestUrlEl = document.getElementById("manifestUrl");
-            const installAppEl = document.getElementById("installApp");
-            const installWebEl = document.getElementById("installWeb");
-
-            const apiKey = apiKeyInput
-                ? apiKeyInput.value.trim()
-                : (new URLSearchParams(window.location.search).get("api_key") || "");
-
-            let manifestUrl = baseManifestUrl;
-            if (apiKey) {
-                const encodedKey = encodeURIComponent(apiKey);
-                manifestUrl = addonBaseUrl + "/" + encodedKey + "/manifest.json";
+            function cleanProfile(val) {
+                return String(val || "").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24);
             }
-            const stremioUrl = manifestUrl.replace(/^https?:\/\//, "");
 
-            if (manifestUrlEl) manifestUrlEl.value = manifestUrl;
-            if (installAppEl) installAppEl.href = "stremio://" + stremioUrl;
-            if (installWebEl) installWebEl.href = "https://web.stremio.com/#/addons?addon=" + encodeURIComponent(manifestUrl);
-        }
+            function updateManifestUrl() {
+                const apiKeyInput = document.getElementById("apiKeyInput");
+                const profileInput = document.getElementById("profileInput");
+                const manifestUrlEl = document.getElementById("manifestUrl");
+                const m3uUrlEl = document.getElementById("m3uUrl");
+                const installAppEl = document.getElementById("installApp");
+                const installWebEl = document.getElementById("installWeb");
 
-        function showCopyFeedback(ok) {
-            const btnText = document.getElementById("btnCopyText");
-            const copyBtn = document.getElementById("btnCopy");
-            const originalText = "Copy";
-            btnText.textContent = ok ? "Copied!" : "Copy failed";
-            copyBtn.style.background = ok ? "#22c55e" : "#ef4444";
-            copyBtn.style.borderColor = ok ? "#22c55e" : "#ef4444";
-            copyBtn.style.color = "#ffffff";
+                const apiKey = apiKeyInput ? apiKeyInput.value.trim() : "";
+                const profile = profileInput ? cleanProfile(profileInput.value) : "";
+                const keyPrefix = apiKey ? ("/" + encodeURIComponent(apiKey)) : "";
+                const profPrefix = profile ? ("/p/" + profile) : "";
 
-            setTimeout(() => {
-                btnText.textContent = originalText;
-                copyBtn.style.background = "";
-                copyBtn.style.borderColor = "";
-                copyBtn.style.color = "";
-            }, 2000);
-        }
+                const manifestUrl = addonBaseUrl + keyPrefix + profPrefix + "/manifest.json";
+                const m3uUrl = addonBaseUrl + keyPrefix + profPrefix + "/playlist.m3u";
+                const stremioUrl = manifestUrl.replace(/^https?:\/\//, "");
 
-        function copyManifestUrl() {
-            const copyText = document.getElementById("manifestUrl");
-            copyText.select();
-            copyText.setSelectionRange(0, 99999);
-            const fallbackCopy = () => {
-                try {
-                    const ok = document.execCommand("copy");
-                    showCopyFeedback(ok);
-                } catch (err) {
-                    showCopyFeedback(false);
+                if (manifestUrlEl) manifestUrlEl.value = manifestUrl;
+                if (m3uUrlEl) m3uUrlEl.value = m3uUrl;
+                if (installAppEl) installAppEl.href = "stremio://" + stremioUrl;
+                if (installWebEl) installWebEl.href = "https://web.stremio.com/#/addons?addon=" + encodeURIComponent(manifestUrl);
+            }
+
+            function showFeedback(btnEl, textEl, ok, defaultText, timerRefSetter) {
+                textEl.textContent = ok ? "Copied!" : "Copy failed";
+                btnEl.style.background = ok ? "#22c55e" : "#ef4444";
+                btnEl.style.borderColor = ok ? "#22c55e" : "#ef4444";
+                btnEl.style.color = "#ffffff";
+                const id = setTimeout(() => {
+                    textEl.textContent = defaultText;
+                    btnEl.style.background = "";
+                    btnEl.style.borderColor = "";
+                    btnEl.style.color = "";
+                }, 2000);
+                timerRefSetter(id);
+            }
+
+            function copyInput(inputId, btnId, textId, defaultText, isM3u) {
+                const input = document.getElementById(inputId);
+                const btn = document.getElementById(btnId);
+                const text = document.getElementById(textId);
+                if (!input || !btn || !text) return;
+                if (isM3u && m3uTimer) { clearTimeout(m3uTimer); m3uTimer = null; }
+                if (!isM3u && copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
+                const setter = (id) => { if (isM3u) m3uTimer = id; else copyTimer = id; };
+                input.select();
+                input.setSelectionRange(0, 99999);
+                const fallback = () => {
+                    let ok = false;
+                    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+                    showFeedback(btn, text, ok, defaultText, setter);
+                };
+                if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                    navigator.clipboard.writeText(input.value).then(() => showFeedback(btn, text, true, defaultText, setter)).catch(fallback);
+                } else {
+                    fallback();
                 }
-            };
-            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-                navigator.clipboard.writeText(copyText.value).then(() => showCopyFeedback(true)).catch(fallbackCopy);
-            } else {
-                fallbackCopy();
             }
-        }
 
-        window.addEventListener("load", updateManifestUrl);
+            document.getElementById("btnCopy")?.addEventListener("click", () => copyInput("manifestUrl", "btnCopy", "btnCopyText", "Copy", false));
+            document.getElementById("btnCopyM3u")?.addEventListener("click", () => copyInput("m3uUrl", "btnCopyM3u", "btnCopyM3uText", "Copy M3U", true));
+            document.getElementById("apiKeyInput")?.addEventListener("input", updateManifestUrl);
+            document.getElementById("profileInput")?.addEventListener("input", updateManifestUrl);
+            document.getElementById("toggleApiKeyBtn")?.addEventListener("click", (e) => {
+                const inp = document.getElementById("apiKeyInput");
+                if (!inp) return;
+                const showing = inp.type === "text";
+                inp.type = showing ? "password" : "text";
+                e.currentTarget.textContent = showing ? "Show" : "Hide";
+            });
+
+            if (window.location.protocol === "http:" && !["localhost", "127.0.0.1"].includes(window.location.hostname)) {
+                const note = document.getElementById("httpOriginNote");
+                if (note) note.hidden = false;
+            }
+
+            // Strip any accidental ?api_key= query string from address bar history
+            try {
+                const urlObj = new URL(window.location.href);
+                if (urlObj.searchParams.has("api_key")) {
+                    urlObj.searchParams.delete("api_key");
+                    window.history.replaceState({}, document.title, urlObj.pathname + urlObj.search + urlObj.hash);
+                }
+            } catch (e) {}
+
+            fetch("/health", { cache: "no-store" })
+                .then((r) => r.ok ? r.json() : null)
+                .then((data) => {
+                    const pill = document.getElementById("addonStatusPill");
+                    if (!pill || !data) return;
+                    if (!data.configured) {
+                        pill.textContent = "Setup needed — open /configure";
+                        pill.className = "status-pill warn";
+                    } else if (data.status === "degraded") {
+                        pill.textContent = data.telegram_flood_wait_seconds > 0
+                            ? ("Rate-limited (" + data.telegram_flood_wait_seconds + "s cooldown)")
+                            : "Degraded — check /configure";
+                        pill.className = "status-pill warn";
+                    } else {
+                        const gd = (data.gdrive && data.gdrive.enabled) ? " · GDrive ON" : "";
+                        pill.textContent = "Online & ready" + gd;
+                        pill.className = "status-pill ok";
+                    }
+                })
+                .catch(() => {
+                    const pill = document.getElementById("addonStatusPill");
+                    if (pill) { pill.textContent = "Status unavailable"; pill.className = "status-pill err"; }
+                });
+
+            updateManifestUrl();
+        })();
     </script>
 </body>
 </html>

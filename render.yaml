@@ -73,6 +73,8 @@ services:
         value: "true"
       - key: MEMORY_MODE
         value: "auto" # auto | low | standard (use "low" for 512 MB free tier)
+      - key: HLS_SEGMENT_TYPE
+        value: "ts" # ts (default MPEG-TS) | fmp4 (opt-in fragmented MP4 for AV1/VP9/HDR HLS)
       - key: ENABLE_ANIME_KITSU
         value: "false" # Optional anime metadata lookup via Kitsu (off by default)
       - key: PREFERRED_SUB_LANG
@@ -91,6 +93,10 @@ services:
         sync: false # Optional TheTVDB v4 API key (secret)
       - key: TVDB_PIN
         sync: false # Optional TheTVDB subscriber PIN (secret)
+      - key: DEPLOYMENT_MODE
+        value: "auto" # auto | local_tunnel | cloud_vps | cloud_worker | cloud_worker_mtproto
+      - key: CF_TUNNEL_URL
+        value: "" # Optional HTTPS URL of your Cloudflare Tunnel
       - key: CF_STREAM_MODE
         value: "off" # off | cloudflare | both (self-hosted Worker proxy)
       - key: CF_STREAM_URL
@@ -99,5 +105,17 @@ services:
         sync: false # Optional HMAC signing secret (min 16 chars when enabled)
       - key: CF_STREAM_TTL_HOURS
         value: "24" # Signed Cloudflare stream link lifetime in hours (1-168)
+      - key: GDRIVE_RCLONE_ENABLED
+        value: "false" # Optional personal Google Drive via rclone serve http
+      - key: GDRIVE_RCLONE_URL
+        value: "" # Base HTTP/HTTPS URL of your rclone serve http server
+      - key: GDRIVE_RCLONE_USER
+        sync: false # Optional HTTP Basic Auth username for rclone
+      - key: GDRIVE_RCLONE_PASS
+        sync: false # Optional HTTP Basic Auth password for rclone (secret)
+      - key: GDRIVE_RCLONE_ROOT
+        value: "/" # Starting directory path inside the rclone remote
+      - key: GDRIVE_RCLONE_TTL
+        value: "300" # Directory listing cache TTL in seconds (30-86400)
       - key: DATA_DIR
         value: "/app/data"

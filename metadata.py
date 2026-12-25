@@ -61,8 +61,9 @@ _PROVIDER_LIMITS = {
 }
 
 _RETRYABLE_STATUSES = {500, 502, 503, 504}
-_API_KEY_REDACT_RE = re.compile(r"(api_key=)[^&\s]+", re.IGNORECASE)
+_API_KEY_REDACT_RE = re.compile(r"(api_?key=)[^&\s]+", re.IGNORECASE)
 _BEARER_REDACT_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
+_PIN_REDACT_RE = re.compile(r'("(?:apikey|api_key|pin)"\s*:\s*")[^"]+(")', re.IGNORECASE)
 _UNAMBIGUOUS_SPLIT_RE = re.compile(
     r"(?:\.0\d{2,3}$|[._\- ]0\d{2,3}\.[a-z0-9]{2,5}$|"
     r"(?:[\(\[\s._\-]+)(?:cd|dis[ck])[._\- ]*\d{1,3}|"
@@ -77,6 +78,9 @@ _http_client_loop = None
 _loop_sems: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _loop_locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _loop_inflight: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_loop_clients: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_loop_client_locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_bg_close_tasks: set = set()
 
 _provider_last_call = {p: 0.0 for p in _ALL_PROVIDERS}
 _provider_cooldown_until = {p: 0.0 for p in _ALL_PROVIDERS}
@@ -123,7 +127,16 @@ _YEAR_RE = re.compile(r"(?<![A-Za-z0-9])(19\d{2}|20[0-3]\d)(?![A-Za-z0-9])")
 
 def _redact(text: str) -> str:
     redacted = _API_KEY_REDACT_RE.sub(r"\1***", str(text or ""))
-    return _BEARER_REDACT_RE.sub(r"\1***", redacted)
+    redacted = _BEARER_REDACT_RE.sub(r"\1***", redacted)
+    return _PIN_REDACT_RE.sub(r"\1***\2", redacted)
+
+
+def clear_l1_cache() -> None:
+    """Clear in-memory metadata L1 cache (called on cache clear or config change)."""
+    _l1_cache.clear()
+    _tvdb_token_cache["cred_hash"] = ""
+    _tvdb_token_cache["token"] = ""
+    _tvdb_token_cache["expires"] = 0.0
 
 
 def _get_loop_sem(provider: str) -> asyncio.Semaphore:
@@ -224,61 +237,55 @@ def _schedule_close_old_client(old_client: httpx.AsyncClient, old_loop) -> None:
         return
     try:
         if old_loop is not None and not old_loop.is_closed() and old_loop.is_running():
-            old_loop.call_soon_threadsafe(lambda c=old_client: old_loop.create_task(c.aclose()))
+            def _spawn(c=old_client, lp=old_loop):
+                t = lp.create_task(c.aclose())
+                _bg_close_tasks.add(t)
+                t.add_done_callback(lambda done: (_bg_close_tasks.discard(done), _consume_task_exc(done)))
+            old_loop.call_soon_threadsafe(_spawn)
             return
-    except Exception:
-        pass
-    try:
-        transport = getattr(old_client, "_transport", None)
-        if transport is not None and hasattr(transport, "_pool"):
-            pool = transport._pool
-            if hasattr(pool, "close"):
-                res = pool.close()
-                if asyncio.iscoroutine(res):
-                    res.close()
     except Exception:
         pass
 
 
 async def _get_client() -> httpx.AsyncClient:
-    global _http_client, _http_client_loop
     loop = asyncio.get_running_loop()
-    if _http_client is None or _http_client.is_closed or _http_client_loop is not loop:
-        old_client = _http_client
-        old_loop = _http_client_loop
-        if old_client is not None and not old_client.is_closed:
-            if old_loop is loop:
-                try:
-                    await old_client.aclose()
-                except Exception:
-                    pass
-            else:
-                _schedule_close_old_client(old_client, old_loop)
-        _http_client = httpx.AsyncClient(
+    client = _loop_clients.get(loop)
+    if client is not None and not client.is_closed:
+        return client
+    lock = _loop_client_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _loop_client_locks[loop] = lock
+    async with lock:
+        client = _loop_clients.get(loop)
+        if client is not None and not client.is_closed:
+            return client
+        client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=4.0, read=6.0, write=4.0, pool=4.0),
             limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
             follow_redirects=True,
             headers={"User-Agent": "stremio-telegram-debrid/1.0"},
         )
-        _http_client_loop = loop
-    return _http_client
+        _loop_clients[loop] = client
+        return client
 
 
 async def close_client():
-    global _http_client, _http_client_loop
-    client = _http_client
-    client_loop = _http_client_loop
-    _http_client = None
-    _http_client_loop = None
-    if client is not None and not client.is_closed:
-        try:
-            running = asyncio.get_running_loop()
-            if client_loop is None or client_loop is running:
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is not None:
+        client = _loop_clients.pop(running, None)
+        if client is not None and not client.is_closed:
+            try:
                 await client.aclose()
-            else:
-                _schedule_close_old_client(client, client_loop)
-        except Exception:
-            pass
+            except Exception:
+                pass
+    for lp, c in list(_loop_clients.items()):
+        if lp is not running:
+            _loop_clients.pop(lp, None)
+            _schedule_close_old_client(c, lp)
 
 
 async def _http_request_json(
@@ -364,7 +371,8 @@ async def _http_request_json(
 
             if status in (401, 403):
                 _stats["errors"] += 1
-                _set_provider_cooldown(provider, _AUTH_COOLDOWN_S, f"HTTP {status}", kind="auth")
+                cooldown = _AUTH_COOLDOWN_S if status == 401 else 60.0
+                _set_provider_cooldown(provider, cooldown, f"HTTP {status}", kind="auth" if status == 401 else "transient")
                 return status, None
 
             if status in _RETRYABLE_STATUSES:
@@ -462,16 +470,34 @@ def _norm_compare(text: str) -> str:
     if not text:
         return ""
     decomposed = unicodedata.normalize("NFKD", text)
-    ascii_ish = "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
-    return re.sub(r"[^a-z0-9]", "", ascii_ish.lower())
+    cleaned = "".join(c for c in decomposed if unicodedata.category(c) != "Mn").lower()
+    # Keep Unicode alphanumerics and Indic spacing vowel marks (Mc) so CJK/Hindi/Cyrillic/Arabic titles match
+    return "".join(c for c in cleaned if c.isalnum() or unicodedata.category(c) == "Mc")
 
 
 def _norm_tokens(text: str) -> list:
     if not text:
         return []
     decomposed = unicodedata.normalize("NFKD", text)
-    ascii_ish = "".join(c for c in decomposed if unicodedata.category(c) != "Mn").lower()
-    return [tok for tok in re.sub(r"[^a-z0-9\s]", " ", ascii_ish).split() if tok]
+    cleaned = "".join(c for c in decomposed if unicodedata.category(c) != "Mn").lower()
+    spaced = "".join(c if (c.isalnum() or unicodedata.category(c) == "Mc" or c.isspace()) else " " for c in cleaned)
+    return [tok for tok in spaced.split() if tok]
+
+
+_SEQUEL_TOKEN_RE = re.compile(r"^(?:[1-9]\d*|ii|iii|iv|v|vi|vii|viii|ix|x)$")
+
+
+def _extract_sequel_marker(tokens: list) -> str:
+    """Return trailing sequel number/roman marker when part of 'Part 2' / 'Title 2', else ''."""
+    if not tokens:
+        return ""
+    last = tokens[-1]
+    if last in {"ii", "iii", "iv", "vi", "vii", "viii", "ix"}:
+        return {"ii": "2", "iii": "3", "iv": "4", "vi": "6", "vii": "7", "viii": "8", "ix": "9"}[last]
+    if last.isdigit() and len(last) <= 2 and int(last) >= 1:
+        if len(tokens) >= 2 and (tokens[-2] in {"part", "pt", "vol", "volume", "chapter"} or int(last) <= 9):
+            return str(int(last))
+    return ""
 
 
 def _candidate_relevance(query_title: str, cand_title: str, query_year, cand_year) -> Optional[tuple]:
@@ -488,8 +514,15 @@ def _candidate_relevance(query_title: str, cand_title: str, query_year, cand_yea
     if len(qnorm) <= 2 and not exact:
         return None
 
-    q_tokens = set(_norm_tokens(query_title))
-    c_tokens = set(_norm_tokens(cand_title))
+    q_tok_list = _norm_tokens(query_title)
+    c_tok_list = _norm_tokens(cand_title)
+    q_seq = _extract_sequel_marker(q_tok_list)
+    c_seq = _extract_sequel_marker(c_tok_list)
+    if not exact and q_seq and c_seq and q_seq != c_seq:
+        return None
+
+    q_tokens = set(q_tok_list)
+    c_tokens = set(c_tok_list)
     overlap = len(q_tokens & c_tokens) / max(1, len(q_tokens))
     jaccard = len(q_tokens & c_tokens) / max(1, len(q_tokens | c_tokens))
     len_ratio = min(len(qnorm), len(cnorm)) / max(len(qnorm), len(cnorm))
@@ -501,6 +534,8 @@ def _candidate_relevance(query_title: str, cand_title: str, query_year, cand_yea
     year_score = 0
     if query_year and cand_year:
         diff = abs(int(cand_year) - int(query_year))
+        if diff > 5:
+            return None
         if diff > 3 and not exact:
             return None
         year_score = 2 if diff == 0 else (1 if diff == 1 else -1)
@@ -537,9 +572,9 @@ def derive_title_year(filename: str, strip_split: bool = False) -> tuple:
     )
     title = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", title)
     title = re.sub(
-        r"(?<![A-Za-z0-9])(2160p|1080p|720p|480p|360p|4k|uhd|hdr|hdr10|dv|10bit|8bit|"
-        r"x264|x265|h\.?264|h\.?265|hevc|av1|xvid|aac|aac5\.1|dts|ddp?5\.1|dd\+|atmos|truehd|flac|"
-        r"hdrip|web[- ]?dl|web[- ]?rip|dual[- ]?audio|esub?s?|m-sub?s?|subbed|dubbed|extended|remastered)(?![A-Za-z0-9])",
+        r"(?<![A-Za-z0-9])(2160p|1440p|1080p|720p|576p|480p|360p|4k|8k|uhd|fhd|hdr|hdr10\+?|dv|10bit|8bit|"
+        r"x264|x265|h\.?264|h\.?265|hevc|avc|av1|xvid|divx|aac|aac5\.1|ac3|eac3|dts|ddp?5\.1|ddp|dd\+|opus|atmos|truehd|flac|"
+        r"hdrip|bluray|bdrip|brrip|remux|hdtv|dvdrip|repack|proper|imax|multi|web[- ]?dl|web[- ]?rip|dual[- ]?audio|e-?subs?|m-?subs?|subbed|dubbed|extended|remastered)(?![A-Za-z0-9])",
         " ",
         title,
         flags=re.IGNORECASE,
@@ -587,7 +622,9 @@ def resolve_provider_order() -> list[str]:
     candidates = []
     if primary == "auto":
         candidates.extend(["tmdb", "cinemeta"] if _is_provider_usable("tmdb") else ["cinemeta"])
-        if fallback != "none" and fallback not in candidates:
+        if fallback == "none":
+            candidates = ["tmdb"] if _is_provider_usable("tmdb") else ["cinemeta"]
+        elif fallback not in candidates:
             candidates.append(fallback)
     else:
         candidates.append(primary)
@@ -609,12 +646,12 @@ def resolve_provider_order() -> list[str]:
 
 def cache_key_for(title: str, mtype: str, year, language: str) -> str:
     y = year or ""
-    base = f"{mtype}:{language}:{y}:{(title or '').strip().lower()}"
-    primary, fallback = _meta_provider_settings()
-    if primary == "auto" and fallback == "cinemeta":
-        return base
+    norm_lang = (language or "en-US").strip().lower()
     order = resolve_provider_order()
     tag = ",".join(order) if order else "none"
+    base = f"{mtype}:{norm_lang}:{y}:{(title or '').strip().lower()}"
+    if tag == "cinemeta":
+        return base
     return f"{base}|{tag}"
 
 
@@ -701,6 +738,15 @@ async def _enrich_tmdb(title: str, mtype: str, year, language: str, include_imdb
         return {}, "transient"
 
     results = data.get("results") or []
+    if not results and "year" in params:
+        retry_params = {k: v for k, v in params.items() if k != "year"}
+        r_status, r_data = await _http_get_json(
+            "tmdb",
+            f"https://api.themoviedb.org/3/search/{endpoint}",
+            params=retry_params,
+        )
+        if r_status == 200 and r_data:
+            results = r_data.get("results") or []
     if not results:
         return {}, "miss"
 
@@ -708,7 +754,7 @@ async def _enrich_tmdb(title: str, mtype: str, year, language: str, include_imdb
     best_score = None
     for r in results:
         rdate = r.get("release_date") or r.get("first_air_date") or ""
-        ryear = int(rdate[:4]) if len(rdate) >= 4 and rdate[:4].isascii() and rdate[:4].isdigit() else None
+        ryear = _parse_year_value(rdate)
         cand_names = [
             r.get("title") or r.get("name") or "",
             r.get("original_title") or r.get("original_name") or "",
@@ -726,7 +772,7 @@ async def _enrich_tmdb(title: str, mtype: str, year, language: str, include_imdb
         return {}, "miss"
 
     date = best.get("release_date") or best.get("first_air_date") or ""
-    out_year = int(date[:4]) if len(date) >= 4 and date[:4].isascii() and date[:4].isdigit() else year
+    out_year = _parse_year_value(date) or year
 
     result = {
         "name": best.get("title") or best.get("name") or title,
@@ -886,9 +932,12 @@ async def _enrich_one(title: str, mtype: str, year, language: str) -> tuple:
                 result, state = await _enrich_cinemeta_search(title, mtype, year)
             elif prov == "tvdb":
                 result, state = await _enrich_tvdb_search(title, mtype, year)
-            elif prov in _ANIME_PROVIDERS:
-                # No title search helper exists for anime ID providers; fall through gracefully.
-                continue
+            elif prov == "kitsu":
+                result, state = await _enrich_kitsu_search(title, mtype, year)
+            elif prov == "anilist":
+                result, state = await _enrich_anilist_search(title, mtype, year)
+            elif prov == "mal":
+                result, state = await _enrich_mal_search(title, mtype, year)
             else:
                 continue
         except asyncio.CancelledError:
@@ -1108,8 +1157,14 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _ANILIST_MEDIA_QUERY = (
     "query ($id: Int) { "
     "Media(id: $id, type: ANIME) { "
-    "id format title { romaji english native } synonyms seasonYear episodes coverImage { large } description "
+    "id format title { romaji english native } synonyms seasonYear startDate { year } episodes coverImage { large } description "
     "} }"
+)
+_ANILIST_SEARCH_QUERY = (
+    "query ($search: String, $type: MediaType) { "
+    "Page(perPage: 8) { media(search: $search, type: $type) { "
+    "id format title { romaji english native } synonyms seasonYear startDate { year } episodes coverImage { large } description "
+    "} } }"
 )
 
 
@@ -1144,8 +1199,8 @@ def _clean_anime_description(text: str) -> str:
     if not text:
         return ""
     cleaned = _HTML_BR_RE.sub("\n", str(text))
-    cleaned = _HTML_TAG_RE.sub("", cleaned)
     cleaned = html.unescape(cleaned)
+    cleaned = _HTML_TAG_RE.sub("", cleaned)
     return re.sub(r"[ \t]+", " ", cleaned).strip()
 
 
@@ -1185,7 +1240,8 @@ def _parse_year_value(raw) -> Optional[int]:
         return raw if 1800 <= raw <= 2100 else None
     s = str(raw).strip()
     if len(s) >= 4 and s[:4].isascii() and s[:4].isdigit():
-        return int(s[:4])
+        val = int(s[:4])
+        return val if 1800 <= val <= 2100 else None
     return None
 
 
@@ -1244,20 +1300,23 @@ async def _fetch_anilist_meta(ext_id: str) -> tuple:
         for err in errors:
             if isinstance(err, dict):
                 err_status = err.get("status")
-                if err_status == 429 or (isinstance(err_status, int) and err_status >= 500):
-                    return {}, "transient"
+                err_msg = str(err.get("message") or "").lower()
+                if err_status == 404 or "not found" in err_msg:
+                    continue
+                return {}, "transient"
         return {}, "miss"
     t = media.get("title") if isinstance(media.get("title"), dict) else {}
     primary = (t.get("english") or t.get("romaji") or t.get("native") or "").strip()
     alt_candidates = [t.get("romaji"), t.get("english"), t.get("native")] + list(media.get("synonyms") or [])
     cover = media.get("coverImage") if isinstance(media.get("coverImage"), dict) else {}
+    start_date = media.get("startDate") if isinstance(media.get("startDate"), dict) else {}
     media_type = "movie" if str(media.get("format") or "").strip().upper() == "MOVIE" else "series"
     return {
         "id": f"anilist:{ext_id}",
         "provider": "anilist",
         "title": primary,
         "alt_titles": _dedupe_alt_titles(primary, alt_candidates),
-        "year": _parse_year_value(media.get("seasonYear")),
+        "year": _parse_year_value(media.get("seasonYear")) or _parse_year_value(start_date.get("year")),
         "poster": cover.get("large") or None,
         "description": _clean_anime_description(media.get("description") or ""),
         "episode_count": _parse_positive_int(media.get("episodes")),
@@ -1311,6 +1370,159 @@ _ANIME_FETCHERS = {
     "anilist": _fetch_anilist_meta,
     "mal": _fetch_mal_meta,
 }
+
+
+def _pick_best_anime_candidate(title: str, year, candidates: list[dict]) -> Optional[dict]:
+    best = None
+    best_score = None
+    for cand in candidates:
+        names = [cand.get("name") or ""] + list(cand.get("alt_titles") or [])
+        cand_best = None
+        for nm in names:
+            rel = _candidate_relevance(title, nm, year, cand.get("year"))
+            if rel is not None and (cand_best is None or rel > cand_best):
+                cand_best = rel
+        if cand_best is not None and (best_score is None or cand_best > best_score):
+            best_score = cand_best
+            best = cand
+    return best
+
+
+async def _enrich_kitsu_search(title: str, mtype: str, year) -> tuple:
+    if not getattr(Config, "ENABLE_ANIME_KITSU", False):
+        return {}, "miss"
+    params = {"filter[text]": title, "page[limit]": 8}
+    status, data = await _http_get_json(
+        "kitsu",
+        "https://kitsu.io/api/edge/anime",
+        params=params,
+        headers={"Accept": "application/vnd.api+json"},
+    )
+    if status == 404:
+        return {}, "miss"
+    if status != 200 or not isinstance(data, dict):
+        return {}, "transient"
+    items = data.get("data") or []
+    if not isinstance(items, list) or not items:
+        return {}, "miss"
+    cands = []
+    for node in items:
+        if not isinstance(node, dict):
+            continue
+        eid = str(node.get("id") or "").strip()
+        attrs = node.get("attributes") if isinstance(node.get("attributes"), dict) else {}
+        titles_map = attrs.get("titles") if isinstance(attrs.get("titles"), dict) else {}
+        primary = (
+            attrs.get("canonicalTitle")
+            or titles_map.get("en")
+            or titles_map.get("en_jp")
+            or titles_map.get("ja_jp")
+            or ""
+        ).strip()
+        poster_obj = attrs.get("posterImage") if isinstance(attrs.get("posterImage"), dict) else {}
+        poster = poster_obj.get("large") or poster_obj.get("medium") or poster_obj.get("original") or None
+        cands.append({
+            "name": primary,
+            "alt_titles": _dedupe_alt_titles(primary, list(titles_map.values()) + list(attrs.get("abbreviatedTitles") or [])),
+            "poster": poster,
+            "background": poster,
+            "description": _clean_anime_description(attrs.get("synopsis") or attrs.get("description") or ""),
+            "genres": ["Animation"],
+            "year": _parse_year_value(attrs.get("startDate")),
+            "imdb_id": f"kitsu:{eid}" if eid else None,
+            "source": "kitsu",
+        })
+    best = _pick_best_anime_candidate(title, year, cands)
+    if not best:
+        return {}, "miss"
+    best.pop("alt_titles", None)
+    return best, "ok"
+
+
+async def _enrich_anilist_search(title: str, mtype: str, year) -> tuple:
+    if not getattr(Config, "ENABLE_ANIME_KITSU", False):
+        return {}, "miss"
+    body = {"query": _ANILIST_SEARCH_QUERY, "variables": {"search": title, "type": "ANIME"}}
+    status, data = await _http_post_json(
+        "anilist",
+        "https://graphql.anilist.co",
+        json_body=body,
+        headers={"Accept": "application/json"},
+    )
+    if status == 404:
+        return {}, "miss"
+    if status != 200 or not isinstance(data, dict):
+        return {}, "transient"
+    page = (data.get("data") or {}).get("Page") if isinstance(data.get("data"), dict) else None
+    items = page.get("media") if isinstance(page, dict) else None
+    if not isinstance(items, list) or not items:
+        if data.get("errors"):
+            return {}, "transient"
+        return {}, "miss"
+    cands = []
+    for media in items:
+        if not isinstance(media, dict):
+            continue
+        t = media.get("title") if isinstance(media.get("title"), dict) else {}
+        primary = (t.get("english") or t.get("romaji") or t.get("native") or "").strip()
+        cover = media.get("coverImage") if isinstance(media.get("coverImage"), dict) else {}
+        sd = media.get("startDate") if isinstance(media.get("startDate"), dict) else {}
+        eid = media.get("id")
+        cands.append({
+            "name": primary,
+            "alt_titles": _dedupe_alt_titles(primary, [t.get("romaji"), t.get("english"), t.get("native")] + list(media.get("synonyms") or [])),
+            "poster": cover.get("extraLarge") or cover.get("large") or None,
+            "background": cover.get("extraLarge") or cover.get("large") or None,
+            "description": _clean_anime_description(media.get("description") or ""),
+            "genres": ["Animation"],
+            "year": _parse_year_value(media.get("seasonYear")) or _parse_year_value(sd.get("year")),
+            "imdb_id": f"anilist:{eid}" if eid else None,
+            "source": "anilist",
+        })
+    best = _pick_best_anime_candidate(title, year, cands)
+    if not best:
+        return {}, "miss"
+    best.pop("alt_titles", None)
+    return best, "ok"
+
+
+async def _enrich_mal_search(title: str, mtype: str, year) -> tuple:
+    if not getattr(Config, "ENABLE_ANIME_KITSU", False):
+        return {}, "miss"
+    status, data = await _http_get_json("mal", "https://api.jikan.moe/v4/anime", params={"q": title, "limit": 8})
+    if status == 404:
+        return {}, "miss"
+    if status != 200 or not isinstance(data, dict):
+        return {}, "transient"
+    items = data.get("data") or []
+    if not isinstance(items, list) or not items:
+        return {}, "miss"
+    cands = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        primary = (item.get("title_english") or item.get("title") or "").strip()
+        aired = item.get("aired") if isinstance(item.get("aired"), dict) else {}
+        images = item.get("images") if isinstance(item.get("images"), dict) else {}
+        jpg = images.get("jpg") if isinstance(images.get("jpg"), dict) else {}
+        poster = jpg.get("large_image_url") or jpg.get("image_url") or None
+        eid = item.get("mal_id")
+        cands.append({
+            "name": primary,
+            "alt_titles": _dedupe_alt_titles(primary, [item.get("title"), item.get("title_english"), item.get("title_japanese")] + list(item.get("title_synonyms") or [])),
+            "poster": poster,
+            "background": poster,
+            "description": _clean_anime_description(item.get("synopsis") or ""),
+            "genres": ["Animation"],
+            "year": _parse_year_value(item.get("year")) or _parse_year_value(aired.get("from")),
+            "imdb_id": f"mal:{eid}" if eid else None,
+            "source": "mal",
+        })
+    best = _pick_best_anime_candidate(title, year, cands)
+    if not best:
+        return {}, "miss"
+    best.pop("alt_titles", None)
+    return best, "ok"
 
 
 async def get_anime_meta(provider: str, ext_id: str) -> dict:
@@ -1566,9 +1778,9 @@ def _normalize_tvdb_item(node: dict, fallback_name: str = "") -> dict:
     trans = node.get("translations") if isinstance(node.get("translations"), dict) else {}
     overviews = node.get("overviews") if isinstance(node.get("overviews"), dict) else {}
     primary = str(
-        node.get("name")
-        or trans.get("eng")
+        trans.get("eng")
         or trans.get("en")
+        or node.get("name")
         or fallback_name
         or ""
     ).strip()
@@ -1707,6 +1919,11 @@ async def _enrich_tvdb_search(query: str, media_type: str = "series", year=None)
         return {}, "transient"
 
     results = data.get("data") or []
+    if (not isinstance(results, list) or not results) and "year" in params:
+        retry_params = {k: v for k, v in params.items() if k != "year"}
+        r_status, r_data = await _tvdb_get_json("/search", params=retry_params)
+        if r_status == 200 and isinstance(r_data, dict):
+            results = r_data.get("data") or []
     if not isinstance(results, list) or not results:
         return {}, "miss"
 
@@ -1812,7 +2029,7 @@ def get_stats() -> dict:
         if p != "tvdb" or tvdb_on or _provider_cooldown_remaining(p) > 0
     }
     return {
-        "tmdb_configured": bool(Config.TMDB_API_KEY),
+        "tmdb_configured": bool(str(getattr(Config, "TMDB_API_KEY", "") or "").strip()),
         "anime_enabled": bool(getattr(Config, "ENABLE_ANIME_KITSU", False)),
         "tvdb_enabled": tvdb_on,
         "meta_provider": primary,

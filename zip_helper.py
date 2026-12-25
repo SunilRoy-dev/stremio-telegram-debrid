@@ -1,6 +1,7 @@
 import io
 import time
 import asyncio
+import concurrent.futures
 import threading
 import zipfile
 import logging
@@ -265,7 +266,7 @@ class SyncTelegramFile(io.RawIOBase):
                     raise TimeoutError(f"Timed out reading ZIP data after {self.timeout:.1f}s")
                 try:
                     return fut.result(timeout=min(_SYNC_POLL_S, remaining))
-                except TimeoutError:
+                except (TimeoutError, concurrent.futures.TimeoutError):
                     continue
         except Exception:
             fut.cancel()
@@ -305,11 +306,23 @@ class SyncTelegramFile(io.RawIOBase):
             return n
 
 
+_zip_list_inflight: dict = {}
+
+
+def _is_safe_zip_entry_name(name: str) -> bool:
+    if not name or "\\" in name or name.startswith("/") or "\x00" in name:
+        return False
+    if len(name) >= 2 and name[1] == ":" and name[0].isalpha():
+        return False
+    return not any(seg == ".." for seg in name.split("/"))
+
+
 def _list_zip_files_sync(
     reader: TelegramSeekableReader,
     loop: asyncio.AbstractEventLoop,
+    stop_event: threading.Event = None,
 ) -> Tuple[list, bool]:
-    sync_file = SyncTelegramFile(reader, loop)
+    sync_file = SyncTelegramFile(reader, loop, stop_event=stop_event)
     buffered = io.BufferedReader(sync_file, buffer_size=_BLOCK_SIZE)
     try:
         with zipfile.ZipFile(buffered) as zf:
@@ -317,8 +330,14 @@ def _list_zip_files_sync(
             for info in zf.infolist():
                 if info.is_dir():
                     continue
-                if info.flag_bits & 0x1:
+                if info.flag_bits & (0x1 | 0x40):
                     logger.warning(f"Skipping encrypted ZIP entry '{info.filename}'")
+                    continue
+                if getattr(info, "volume", 0) != 0:
+                    logger.warning(f"Skipping multi-disk ZIP entry '{info.filename}'")
+                    continue
+                if not _is_safe_zip_entry_name(info.filename):
+                    logger.warning(f"Skipping unsafe ZIP entry path '{info.filename}'")
                     continue
                 if info.compress_type not in _SUPPORTED_COMPRESS_TYPES:
                     logger.warning(
@@ -472,36 +491,66 @@ async def list_zip_files(client, messages: Union[Message, List[Message]]) -> lis
     first_block = await reader.fetch_block(0, 0)
     if not first_block:
         return []
+    if first_block.startswith(b"PK\x07\x08"):
+        logger.warning(f"Spanned ZIP archive (zip -s) is not supported for streaming: {cache_key}")
+        _neg_zip_set(cache_key, current_revs)
+        return []
     if not first_block.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         _neg_zip_set(cache_key, current_revs)
         return []
 
     loop = asyncio.get_running_loop()
-    entries, is_definitive = await anyio.to_thread.run_sync(_list_zip_files_sync, reader, loop)
-    if entries:
-        cache.cache_set(
-            "zip",
-            cache_key,
-            {
-                "revs": current_revs,
-                "entries": [
-                    {
-                        "filename": e.filename,
-                        "file_size": e.file_size,
-                        "compress_type": e.compress_type,
-                        "header_offset": e.header_offset,
-                    }
-                    for e in entries
-                ],
-            },
-            ttl=86400,
+    if cache_key in _zip_list_inflight:
+        return await _zip_list_inflight[cache_key]
+
+    fut = loop.create_future()
+    _zip_list_inflight[cache_key] = fut
+    stop_event = threading.Event()
+    try:
+        entries, is_definitive = await anyio.to_thread.run_sync(
+            _list_zip_files_sync, reader, loop, stop_event
         )
-    elif is_definitive and not reader.had_read_error:
-        _neg_zip_set(cache_key, current_revs)
-    return entries
+        if entries:
+            cache.cache_set(
+                "zip",
+                cache_key,
+                {
+                    "revs": current_revs,
+                    "entries": [
+                        {
+                            "filename": e.filename,
+                            "file_size": e.file_size,
+                            "compress_type": e.compress_type,
+                            "header_offset": e.header_offset,
+                        }
+                        for e in entries
+                    ],
+                },
+                ttl=86400,
+            )
+        elif is_definitive and not reader.had_read_error:
+            _neg_zip_set(cache_key, current_revs)
+        if not fut.done():
+            fut.set_result(entries)
+        return entries
+    except asyncio.CancelledError:
+        stop_event.set()
+        if not fut.done():
+            fut.cancel()
+        raise
+    except Exception as e:
+        stop_event.set()
+        if not fut.done():
+            fut.set_exception(e)
+        raise
+    finally:
+        stop_event.set()
+        _zip_list_inflight.pop(cache_key, None)
 
 
 async def get_zip_entry_data_offset(reader: TelegramSeekableReader, header_offset: int) -> int:
+    if header_offset < 0 or header_offset >= reader.total_size:
+        raise ValueError("Invalid ZIP entry header offset")
     header = await reader.read_range(header_offset, header_offset + 29)
     if len(header) < 30 or header[:4] != b"PK\x03\x04":
         raise ValueError("Invalid ZIP local header")
@@ -510,7 +559,13 @@ async def get_zip_entry_data_offset(reader: TelegramSeekableReader, header_offse
     return header_offset + 30 + filename_len + extra_len
 
 
-async def zip_compressed_generator(reader: TelegramSeekableReader, entry_name: str, start: int, end: int):
+async def zip_compressed_generator(
+    reader: TelegramSeekableReader,
+    entry_name: str,
+    start: int,
+    end: int,
+    header_offset: Optional[int] = None,
+):
     loop = asyncio.get_running_loop()
     send_stream, receive_stream = anyio.create_memory_object_stream(max_buffer_size=4)
     stop_event = threading.Event()
@@ -521,7 +576,7 @@ async def zip_compressed_generator(reader: TelegramSeekableReader, entry_name: s
             try:
                 fut.result(timeout=_SYNC_POLL_S)
                 return True
-            except TimeoutError:
+            except (TimeoutError, concurrent.futures.TimeoutError):
                 continue
         fut.cancel()
         return False
@@ -531,7 +586,13 @@ async def zip_compressed_generator(reader: TelegramSeekableReader, entry_name: s
             sync_file = SyncTelegramFile(reader, loop, stop_event=stop_event)
             buffered = io.BufferedReader(sync_file, buffer_size=_BLOCK_SIZE)
             with zipfile.ZipFile(buffered) as zf:
-                with zf.open(entry_name) as f:
+                target_info = None
+                if header_offset is not None:
+                    for info in zf.infolist():
+                        if info.filename == entry_name and info.header_offset == header_offset:
+                            target_info = info
+                            break
+                with zf.open(target_info if target_info is not None else entry_name) as f:
                     if start > 0:
                         remaining = start
                         while remaining > 0 and not stop_event.is_set():

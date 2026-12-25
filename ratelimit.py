@@ -86,11 +86,12 @@ def _client_ip(request) -> str:
                 parsed = _parse_ip_candidate(parts[idx])
                 if parsed:
                     return parsed
-        real_ip = request.headers.get("x-real-ip")
-        if real_ip:
-            parsed = _parse_ip_candidate(real_ip)
-            if parsed:
-                return parsed
+        else:
+            real_ip = request.headers.get("x-real-ip")
+            if real_ip:
+                parsed = _parse_ip_candidate(real_ip)
+                if parsed:
+                    return parsed
     client = getattr(request, "client", None)
     host = getattr(client, "host", None) if client else None
     return _safe_ip_str(host) or "unknown"

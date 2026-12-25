@@ -11,6 +11,7 @@ services:
     environment:
       - DATA_DIR=/app/data
       - MEMORY_MODE=${MEMORY_MODE:-auto}
+      - HLS_SEGMENT_TYPE=${HLS_SEGMENT_TYPE:-ts}
       - ENABLE_ANIME_KITSU=${ENABLE_ANIME_KITSU:-false}
       - PREFERRED_SUB_LANG=${PREFERRED_SUB_LANG:-}
       - MONTHLY_BANDWIDTH_WARN_GB=${MONTHLY_BANDWIDTH_WARN_GB:-0}
@@ -20,10 +21,18 @@ services:
       - ENABLE_TVDB=${ENABLE_TVDB:-false}
       - TVDB_API_KEY=${TVDB_API_KEY:-}
       - TVDB_PIN=${TVDB_PIN:-}
+      - DEPLOYMENT_MODE=${DEPLOYMENT_MODE:-auto}
+      - CF_TUNNEL_URL=${CF_TUNNEL_URL:-}
       - CF_STREAM_MODE=${CF_STREAM_MODE:-off}
       - CF_STREAM_URL=${CF_STREAM_URL:-}
       - CF_STREAM_SECRET=${CF_STREAM_SECRET:-}
       - CF_STREAM_TTL_HOURS=${CF_STREAM_TTL_HOURS:-24}
+      - GDRIVE_RCLONE_ENABLED=${GDRIVE_RCLONE_ENABLED:-false}
+      - GDRIVE_RCLONE_URL=${GDRIVE_RCLONE_URL:-}
+      - GDRIVE_RCLONE_USER=${GDRIVE_RCLONE_USER:-}
+      - GDRIVE_RCLONE_PASS=${GDRIVE_RCLONE_PASS:-}
+      - GDRIVE_RCLONE_ROOT=${GDRIVE_RCLONE_ROOT:-/}
+      - GDRIVE_RCLONE_TTL=${GDRIVE_RCLONE_TTL:-300}
     volumes:
       # Persistent SQLite cache + wizard config (survives restarts; ensure UID 1000 can write)
       - ./data:/app/data

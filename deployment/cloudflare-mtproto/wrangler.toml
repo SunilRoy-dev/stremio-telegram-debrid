@@ -1,0 +1,22 @@
+# Cloudflare Workers Paid ($5/month) — Self-Hosted Direct MTProto Edge Worker
+# Deploy in YOUR own Cloudflare account so Telegram credentials stay encrypted
+# in Cloudflare Worker Secrets and 0 video bytes pass through Render.
+
+name = "stremio-tg-mtproto-edge"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[durable_objects]
+bindings = [
+  { name = "MTPROTO_POOL", class_name = "MtprotoStreamSession" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MtprotoStreamSession"]
+
+[vars]
+ALLOWED_ORIGIN = "*"
+# Never put TG_API_ID, TG_API_HASH, TG_BOT_TOKEN, TG_SESSION, or CF_STREAM_SECRET here.
+# Store all of them with `npx wrangler secret put <NAME>`.

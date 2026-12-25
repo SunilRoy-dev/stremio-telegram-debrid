@@ -421,7 +421,8 @@ def stream_qs(actual_key: str, type_str: str = "", profile: str = "") -> str:
 
 
 def build_preview_url(chat_id, msg_ids_str: str, actual_key: str = "", profile: str = "") -> str:
-    base = (getattr(Config, "ADDON_URL", "") or "").strip().rstrip("/")
+    from config import get_effective_addon_url
+    base = get_effective_addon_url()
     if not base:
         return ""
     params = []
@@ -434,7 +435,7 @@ def build_preview_url(chat_id, msg_ids_str: str, actual_key: str = "", profile: 
     return f"{base}/preview/{urllib.parse.quote(str(chat_id), safe='')}/{urllib.parse.quote(str(msg_ids_str), safe=',')}{qs}"
 
 
-_CF_STREAM_KINDS = frozenset({"file", "split", "zip", "subtitle", "hls"})
+_CF_STREAM_KINDS = frozenset({"file", "split", "zip", "subtitle", "hls", "gdrive", "gdrive-sub"})
 
 
 def is_cf_stream_enabled() -> bool:
@@ -456,9 +457,16 @@ def _cf_sign_prefix(path: str) -> str:
     """
     if not isinstance(path, str) or not path or not path.startswith("/"):
         return ""
-    if ".." in path or "\\" in path or "\x00" in path:
+    if "\\" in path or "\x00" in path:
         return ""
-    parts = [s for s in path.split("/") if s]
+    raw_segs = path.split("/")
+    for seg in raw_segs:
+        if seg in (".", ".."):
+            return ""
+        dec = urllib.parse.unquote(seg)
+        if dec in (".", "..") or "\\" in dec or "\x00" in dec:
+            return ""
+    parts = [s for s in raw_segs if s]
     if len(parts) < 4 or parts[0] != "stream" or parts[1] not in _CF_STREAM_KINDS:
         return ""
     return "/" + "/".join(parts[:4])
@@ -548,6 +556,20 @@ def apply_cf_stream_mode(streams: list) -> list:
             if bh.get("bingeGroup"):
                 bh["bingeGroup"] = f"{bh['bingeGroup']}-cf"
             cf_item["behaviorHints"] = bh
+
+        # Sign companion subtitle URLs inside CF stream entries so origin host & API_KEY never leak
+        if isinstance(item.get("subtitles"), list) and item["subtitles"]:
+            signed_subs = []
+            for sub in item["subtitles"]:
+                if isinstance(sub, dict) and isinstance(sub.get("url"), str):
+                    s_cf = sign_cf_stream_url(sub["url"])
+                    if s_cf:
+                        sc = dict(sub)
+                        sc["url"] = s_cf
+                        signed_subs.append(sc)
+                        continue
+                signed_subs.append(sub)
+            cf_item["subtitles"] = signed_subs
 
         if mode == "cloudflare":
             if cf_url not in seen_urls:
@@ -1153,9 +1175,16 @@ async def find_subtitles_for_video(video_filename: str, api_key: str = "", cache
         if key in seen_msg_ids:
             return
         seen_msg_ids.add(key)
+        from config import get_effective_addon_url
+        eff_base = get_effective_addon_url()
+        sub_url = f"{eff_base}/stream/subtitle/{cid}/{mid_int}/{urllib.parse.quote(sub_fn, safe='')}{query_param}"
+        if str(getattr(Config, "CF_STREAM_MODE", "off") or "off").strip().lower() == "cloudflare":
+            signed_sub = sign_cf_stream_url(sub_url)
+            if signed_sub:
+                sub_url = signed_sub
         subtitles.append({
             "id": f"tgsub_{cid}_{mid_int}",
-            "url": f"{Config.ADDON_URL}/stream/subtitle/{cid}/{mid_int}/{urllib.parse.quote(sub_fn, safe='')}{query_param}",
+            "url": sub_url,
             "lang": _detect_subtitle_lang(sub_fn),
         })
 
@@ -1376,7 +1405,9 @@ async def build_streams_for_split(
                 entry_tag = res_tag(entry_res)
                 entry_cbadge = get_container_badge(entry.filename)
                 entry_csuf = f" · {entry_cbadge}" if entry_cbadge else ""
-                url = f"{Config.ADDON_URL}/stream/zip/{chat_id}/{msg_ids}/{urllib.parse.quote(entry.filename, safe='')}{qs}"
+                from config import get_effective_addon_url
+                eff_base = get_effective_addon_url()
+                url = f"{eff_base}/stream/zip/{chat_id}/{msg_ids}/{urllib.parse.quote(entry.filename, safe='/')}{qs}"
                 subs = await find_subtitles_for_video(entry.filename, api_key=actual_key, cached_messages=cached_messages)
                 sz = int(getattr(entry, "file_size", 0) or 0)
                 stream_item = {
@@ -1418,7 +1449,9 @@ async def build_streams_for_split(
 
         hls_entries = []
         if hls.is_available():
-            hls_url = f"{Config.ADDON_URL}/stream/hls/{chat_id}/{msg_ids}/playlist.m3u8{qs}"
+            from config import get_effective_addon_url
+            eff_base = get_effective_addon_url()
+            hls_url = f"{eff_base}/stream/hls/{chat_id}/{msg_ids}/playlist.m3u8{qs}"
             title_meta = f"🎬 HLS combined ({total_parts} parts){container_suffix}"
             if hls_meta:
                 title_meta += f" · {hls_meta}"
@@ -1441,7 +1474,9 @@ async def build_streams_for_split(
             hls_entries.append(item)
 
             if hls_diag["audio_count"] > 1:
-                master_url = f"{Config.ADDON_URL}/stream/hls/{chat_id}/{msg_ids}/master.m3u8{qs}"
+                from config import get_effective_addon_url
+                eff_base = get_effective_addon_url()
+                master_url = f"{eff_base}/stream/hls/{chat_id}/{msg_ids}/master.m3u8{qs}"
                 master_meta = f"🎧 Multi-Audio HLS ({hls_diag['audio_count']} tracks · {total_parts} parts){container_suffix}"
                 if hls_meta:
                     master_meta += f" · {hls_meta}"
@@ -1473,7 +1508,9 @@ async def build_streams_for_split(
             part_csuf = f" · {part_cbadge}" if part_cbadge else ""
             part_preset = playback_preset_hint(hls_diag["vcodec"], hls_diag["acodec"], part_cbadge, hls_diag["hdr"])
             part_psuf = f" · {part_preset}" if part_preset else ""
-            url = f"{Config.ADDON_URL}/stream/file/{chat_id}/{part_msg.id}/{urllib.parse.quote(part_fn, safe='')}{qs}"
+            from config import get_effective_addon_url
+            eff_base = get_effective_addon_url()
+            url = f"{eff_base}/stream/file/{chat_id}/{part_msg.id}/{urllib.parse.quote(part_fn, safe='')}{qs}"
             p_item = {
                 "name": f"▶ TG Play (Part {idx}/{total_parts}){rtag}",
                 "title": (
@@ -1500,7 +1537,9 @@ async def build_streams_for_split(
             out.extend(hls_entries)
         return out
 
-    stream_url = f"{Config.ADDON_URL}/stream/split/{chat_id}/{msg_ids}/{urllib.parse.quote(base_name, safe='')}{qs}"
+    from config import get_effective_addon_url
+    eff_base = get_effective_addon_url()
+    stream_url = f"{eff_base}/stream/split/{chat_id}/{msg_ids}/{urllib.parse.quote(base_name, safe='')}{qs}"
     raw_item = {
         "name": f"▶ TG Play (Split · {len(parts)} Parts){rtag}",
         "title": (

@@ -1,0 +1,28 @@
+# Free & Safe Cloudflare Tunnel overlay for stremio-telegram-debrid
+# Usage:
+#   docker compose -f docker-compose.yml -f deployment/cloudflare-tunnel/docker-compose.tunnel.yml up -d
+#
+# Required env var in .env (or shell):
+#   CLOUDFLARE_TUNNEL_TOKEN=<token from Cloudflare Zero Trust -> Networks -> Tunnels>
+#
+# In the Cloudflare Zero Trust dashboard, point your Public Hostname to:
+#   Service: HTTP  |  URL: addon:7860
+
+services:
+  addon:
+    environment:
+      - TRUST_PROXY_HEADERS=true
+      - TRUST_PROXY_HOPS=1
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: tg-stremio-cloudflared
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env}
+    depends_on:
+      addon:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

@@ -26,39 +26,23 @@
             --ok-bg: rgba(34, 197, 94, 0.12);
             --ok-border: rgba(34, 197, 94, 0.35);
             --ok-text: #86efac;
+            --cue-font-size: 1.05rem;
             --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
+        [hidden] { display: none !important; }
         body {
             font-family: var(--font);
             background: var(--bg-dark);
             color: var(--text-primary);
             min-height: 100vh;
-            padding: 24px 16px 40px;
+            padding: 22px 14px 40px;
             display: flex;
             justify-content: center;
         }
-        .shell {
-            width: 100%;
-            max-width: 980px;
-            display: flex;
-            flex-direction: column;
-            gap: 16px;
-        }
-        .topbar {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-            flex-wrap: wrap;
-        }
-        .brand {
-            font-weight: 700;
-            font-size: 0.95rem;
-            color: var(--text-primary);
-            text-decoration: none;
-            letter-spacing: -0.01em;
-        }
+        .shell { width: 100%; max-width: 980px; display: flex; flex-direction: column; gap: 14px; }
+        .topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+        .brand { font-weight: 700; font-size: 0.95rem; color: var(--text-primary); text-decoration: none; }
         .brand span { color: var(--color-accent); }
         .card {
             background: var(--bg-card);
@@ -67,196 +51,74 @@
             padding: 18px;
             box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
         }
-        .title {
-            font-size: 1.25rem;
-            font-weight: 700;
-            line-height: 1.35;
-            word-break: break-word;
-        }
-        .subtitle {
-            color: var(--text-secondary);
-            font-size: 0.85rem;
-            margin-top: 4px;
-        }
-        .badges {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-            margin-top: 12px;
-        }
+        .title { font-size: 1.25rem; font-weight: 700; line-height: 1.35; word-break: break-word; }
+        .subtitle { color: var(--text-secondary); font-size: 0.85rem; margin-top: 4px; }
+        .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
         .badge {
-            display: inline-flex;
-            align-items: center;
-            padding: 4px 10px;
-            border-radius: 999px;
-            font-size: 0.75rem;
-            font-weight: 600;
-            background: var(--bg-elevated);
-            border: 1px solid var(--border-muted);
-            color: var(--text-primary);
+            display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px;
+            font-size: 0.75rem; font-weight: 600; background: var(--bg-elevated);
+            border: 1px solid var(--border-muted); color: var(--text-primary);
         }
-        .badge.ok {
-            background: var(--ok-bg);
-            border-color: var(--ok-border);
-            color: var(--ok-text);
-        }
-        .badge.warn {
-            background: var(--warn-bg);
-            border-color: var(--warn-border);
-            color: var(--warn-text);
-        }
+        .badge.ok { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-text); }
+        .badge.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
         .alert {
-            border-radius: 8px;
-            padding: 10px 14px;
-            font-size: 0.85rem;
-            line-height: 1.45;
-            border: 1px solid var(--warn-border);
-            background: var(--warn-bg);
-            color: var(--warn-text);
-            margin-top: 12px;
+            border-radius: 8px; padding: 10px 14px; font-size: 0.85rem; line-height: 1.45;
+            border: 1px solid var(--warn-border); background: var(--warn-bg); color: var(--warn-text); margin-top: 12px;
         }
-        .alert.error {
-            border-color: var(--err-border);
-            background: var(--err-bg);
-            color: var(--err-text);
-        }
-        .alert[hidden] { display: none; }
+        .alert.error { border-color: var(--err-border); background: var(--err-bg); color: var(--err-text); }
         .player-wrap {
-            position: relative;
-            background: #000000;
-            border-radius: 10px;
-            overflow: hidden;
-            border: 1px solid var(--border-muted);
-            aspect-ratio: 16 / 9;
+            position: relative; background: #000; border-radius: 10px; overflow: hidden;
+            border: 1px solid var(--border-muted); aspect-ratio: 16 / 9;
         }
-        video {
-            width: 100%;
-            height: 100%;
-            display: block;
-            background: #000000;
+        video { width: 100%; height: 100%; display: block; background: #000; }
+        video::cue { font-size: var(--cue-font-size); background: rgba(0, 0, 0, 0.72); color: #fff; }
+        .upnext-overlay {
+            position: absolute; inset: auto 14px 56px auto; background: rgba(15, 23, 42, 0.92);
+            border: 1px solid var(--color-accent); border-radius: 10px; padding: 12px 14px;
+            display: flex; flex-direction: column; gap: 8px; max-width: 280px; z-index: 4;
+        }
+        .stats-bar {
+            margin-top: 8px; font-family: monospace; font-size: 0.74rem; color: var(--text-secondary);
+            background: #09090b; border: 1px solid var(--border-muted); border-radius: 8px; padding: 8px 10px;
         }
         .status-line {
-            margin-top: 10px;
-            font-size: 0.82rem;
-            color: var(--text-secondary);
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 8px;
+            margin-top: 10px; font-size: 0.82rem; color: var(--text-secondary);
+            display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
         }
-        .controls-grid {
-            display: grid;
-            grid-template-columns: 1fr;
-            gap: 14px;
-        }
-        .section-label {
-            font-size: 0.78rem;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            color: var(--text-muted);
-            margin-bottom: 8px;
-        }
-        .pill-row {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-        }
+        .controls-grid { display: grid; grid-template-columns: 1fr; gap: 14px; }
+        .section-label { font-size: 0.76rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin-bottom: 8px; }
+        .pill-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
         .btn {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 8px 13px;
-            border-radius: 8px;
-            border: 1px solid var(--border-muted);
-            background: var(--bg-elevated);
-            color: var(--text-primary);
-            font-size: 0.83rem;
-            font-weight: 600;
-            cursor: pointer;
-            text-decoration: none;
-            transition: background 0.15s ease, border-color 0.15s ease;
+            display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+            padding: 8px 13px; border-radius: 8px; border: 1px solid var(--border-muted);
+            background: var(--bg-elevated); color: var(--text-primary); font-size: 0.83rem;
+            font-weight: 600; cursor: pointer; text-decoration: none; transition: background 0.15s, border-color 0.15s;
         }
-        .btn:hover {
-            background: #2a2a33;
-            border-color: #3f3f46;
-        }
-        .btn.primary {
-            background: var(--color-primary);
-            border-color: var(--color-primary);
-            color: #ffffff;
-        }
-        .btn.primary:hover {
-            background: var(--color-primary-hover);
-        }
-        .btn.active {
-            background: rgba(37, 99, 235, 0.22);
-            border-color: var(--color-accent);
-            color: #dbeafe;
-        }
-        .chapter-time {
-            font-variant-numeric: tabular-nums;
-            color: var(--color-accent);
-            font-size: 0.78rem;
-        }
+        .btn:hover { background: #2a2a33; border-color: #3f3f46; }
+        .btn:focus-visible, .select:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+        .btn.primary { background: var(--color-primary); border-color: var(--color-primary); color: #fff; }
+        .btn.primary:hover { background: var(--color-primary-hover); }
+        .btn.active { background: rgba(37, 99, 235, 0.22); border-color: var(--color-accent); color: #dbeafe; }
+        .btn.sm { padding: 5px 10px; font-size: 0.78rem; }
+        .chapter-time { font-variant-numeric: tabular-nums; color: var(--color-accent); font-size: 0.78rem; }
         .select {
-            padding: 6px 10px;
-            border-radius: 8px;
-            border: 1px solid var(--border-muted);
-            background: var(--bg-elevated);
-            color: var(--text-primary);
-            font-size: 0.82rem;
-            font-weight: 600;
-            cursor: pointer;
+            padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-muted);
+            background: var(--bg-elevated); color: var(--text-primary); font-size: 0.82rem; font-weight: 600; cursor: pointer;
         }
-        .select:focus-visible {
-            outline: 2px solid var(--color-accent);
-            outline-offset: 1px;
-        }
-        .player-actions {
-            display: flex;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 8px;
-        }
-        .speed-label {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            font-size: 0.8rem;
-            color: var(--text-secondary);
-        }
+        .player-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+        .speed-label { display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--text-secondary); }
         .resume-banner {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            flex-wrap: wrap;
-            gap: 10px;
-            margin-top: 10px;
-            padding: 8px 12px;
-            border-radius: 8px;
-            border: 1px solid rgba(96, 165, 250, 0.35);
-            background: rgba(37, 99, 235, 0.12);
-            color: #dbeafe;
-            font-size: 0.83rem;
+            display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+            margin-top: 10px; padding: 8px 12px; border-radius: 8px;
+            border: 1px solid rgba(96, 165, 250, 0.35); background: rgba(37, 99, 235, 0.12); color: #dbeafe; font-size: 0.83rem;
         }
-        .resume-banner[hidden] { display: none; }
-        .shortcuts-hint {
-            margin-top: 8px;
-            font-size: 0.76rem;
-            color: var(--text-muted);
-        }
-        .footer {
-            text-align: center;
-            font-size: 0.78rem;
-            color: var(--text-muted);
-            margin-top: 4px;
-        }
+        .shortcuts-hint { margin-top: 8px; font-size: 0.75rem; color: var(--text-muted); line-height: 1.5; }
+        .footer { text-align: center; font-size: 0.78rem; color: var(--text-muted); margin-top: 4px; }
         @media (max-width: 640px) {
-            body { padding: 14px 10px 28px; }
-            .card { padding: 14px; }
+            body { padding: 12px 8px 28px; }
+            .card { padding: 13px; }
             .title { font-size: 1.05rem; }
+            .btn { min-height: 44px; }
         }
     </style>
 </head>
@@ -275,21 +137,31 @@
             <h1 class="title" id="mediaTitle">${escaped_title}</h1>
             <div class="subtitle" id="mediaSubtitle">${escaped_subtitle}</div>
             <div class="badges" id="badgesRow">${badges_html}</div>
-            <div class="alert" id="warningBanner" ${warning_hidden}>${warning_html}</div>
-            <div class="alert error" id="errorBanner" hidden></div>
+            <div class="alert" id="warningBanner" role="status" aria-live="polite" ${warning_hidden}>${warning_html}</div>
+            <div class="alert error" id="errorBanner" role="alert" aria-live="assertive" hidden></div>
         </section>
 
         <section class="card">
             <div class="player-wrap" id="playerWrap">
-                <video id="videoEl" controls playsinline preload="metadata"></video>
+                <video id="videoEl" controls playsinline preload="metadata" crossorigin="anonymous" aria-label="Video player"></video>
+                <div class="upnext-overlay" id="upNextOverlay" hidden>
+                    <div id="upNextOverlayText" style="font-size:0.84rem;font-weight:600;"></div>
+                    <div class="pill-row">
+                        <a class="btn primary sm" id="upNextPlayNow" href="#">Play Now</a>
+                        <button class="btn sm" id="upNextCancelBtn" type="button">Cancel</button>
+                    </div>
+                </div>
             </div>
-            <div class="resume-banner" id="resumeBanner" hidden>
+            <div class="resume-banner" id="resumeBanner" role="status" aria-live="polite" hidden>
                 <span id="resumeText"></span>
-                <button class="btn" id="startOverBtn" type="button">Start over</button>
+                <button class="btn sm" id="startOverBtn" type="button">Start over</button>
             </div>
             <div class="status-line">
-                <span id="playbackStatus">Initializing player...</span>
+                <span id="playbackStatus" aria-live="polite">Initializing player...</span>
                 <div class="player-actions">
+                    <button class="btn sm" id="toggleModeBtn" type="button" hidden>Switch to Direct</button>
+                    <button class="btn sm" id="pipBtn" type="button" hidden>PiP</button>
+                    <button class="btn sm" id="statsToggleBtn" type="button" aria-pressed="false">Stats</button>
                     <label class="speed-label" for="speedSelect">
                         <span>Speed</span>
                         <select class="select" id="speedSelect" aria-label="Playback speed">
@@ -304,8 +176,9 @@
                     <span id="modeBadge"></span>
                 </div>
             </div>
+            <div class="stats-bar" id="statsBar" hidden>No stats yet</div>
             <div class="shortcuts-hint">
-                Shortcuts: Space play/pause · ←/→ ±10s · M mute · F fullscreen · N next episode
+                Shortcuts: Space / K play-pause · ←/→ or J/L ±10s · ↑/↓ volume · M mute · C captions · F fullscreen · 0–9 jump% · N next episode
             </div>
         </section>
 
@@ -313,6 +186,25 @@
             <div id="audioSection" hidden>
                 <div class="section-label">Audio Tracks</div>
                 <div class="pill-row" id="audioTracksRow"></div>
+            </div>
+
+            <div id="subSection" hidden>
+                <div class="section-label">Subtitles &amp; Sync</div>
+                <div class="pill-row" id="subTracksRow"></div>
+                <div class="pill-row" style="margin-top:8px;">
+                    <button class="btn sm" id="subEarlierBtn" type="button">−0.5s</button>
+                    <span id="subOffsetLabel" style="font-size:0.78rem;color:var(--text-secondary);">Offset: 0.0s</span>
+                    <button class="btn sm" id="subLaterBtn" type="button">+0.5s</button>
+                    <button class="btn sm" id="subResetBtn" type="button">Reset</button>
+                    <label class="speed-label" for="subSizeSelect" style="margin-left:6px;">
+                        <span>Size</span>
+                        <select class="select" id="subSizeSelect" aria-label="Subtitle font size">
+                            <option value="0.85rem">Small</option>
+                            <option value="1.05rem" selected>Normal</option>
+                            <option value="1.3rem">Large</option>
+                        </select>
+                    </label>
+                </div>
             </div>
 
             <div id="chaptersSection" hidden>
@@ -327,7 +219,7 @@
         </section>
 
         <footer class="footer">
-            Personal media preview player · No tracking · If browser codec playback fails, use a direct link in Stremio or VLC.
+            Personal media preview player · No tracking · If browser codec playback fails, switch to Direct or open in Stremio / VLC.
         </footer>
     </main>
 
@@ -347,14 +239,28 @@
             var startOverBtn = document.getElementById("startOverBtn");
             var speedSelect = document.getElementById("speedSelect");
             var upNextBtn = document.getElementById("upNextBtn");
+            var upNextOverlay = document.getElementById("upNextOverlay");
+            var upNextOverlayText = document.getElementById("upNextOverlayText");
+            var upNextPlayNow = document.getElementById("upNextPlayNow");
+            var upNextCancelBtn = document.getElementById("upNextCancelBtn");
             var audioSection = document.getElementById("audioSection");
             var audioRow = document.getElementById("audioTracksRow");
+            var subSection = document.getElementById("subSection");
+            var subRow = document.getElementById("subTracksRow");
+            var subOffsetLabel = document.getElementById("subOffsetLabel");
+            var subSizeSelect = document.getElementById("subSizeSelect");
             var chaptersSection = document.getElementById("chaptersSection");
             var chaptersRow = document.getElementById("chaptersRow");
             var copyBtn = document.getElementById("copyUrlBtn");
             var stremioLink = document.getElementById("stremioLink");
+            var toggleModeBtn = document.getElementById("toggleModeBtn");
+            var pipBtn = document.getElementById("pipBtn");
+            var statsToggleBtn = document.getElementById("statsToggleBtn");
+            var statsBar = document.getElementById("statsBar");
 
             var hlsInstance = null;
+            var isUsingHls = false;
+            var safariMetaHandler = null;
             var currentAudioIdx = 0;
             var currentStreamUrl = cfg.streamCopyUrl || cfg.hlsMasterUrl || cfg.hlsPlaylistUrl || "";
             var resumeStorageKey = "tg_preview_pos:" + (cfg.resumeKey || window.location.pathname);
@@ -365,13 +271,18 @@
             var hasSpecific503Error = false;
             var errorProbed = false;
             var currentSpeed = 1;
+            var networkRetries = 0;
+            var mediaRetries = 0;
+            var subOffsetSec = 0;
+            var statsTimer = null;
+            var countdownTimer = null;
+            var activeSubKey = "off";
 
             function safeNextUrl() {
                 var raw = (cfg && typeof cfg.upNextUrl === "string") ? cfg.upNextUrl.trim() : "";
-                if (raw && raw.charAt(0) === "/" && raw.charAt(1) !== "/") return raw;
+                if (raw && raw.charAt(0) === "/" && raw.charAt(1) !== "/" && raw.charAt(1) !== "\\") return raw;
                 return "";
             }
-
             var nextUrl = safeNextUrl();
             if (upNextBtn) {
                 if (nextUrl) {
@@ -382,41 +293,33 @@
                     upNextBtn.hidden = true;
                 }
             }
-
             if (cfg.stremioUrl) {
                 stremioLink.href = cfg.stremioUrl;
             } else {
-                stremioLink.style.display = "none";
+                stremioLink.hidden = true;
+            }
+            if (pipBtn && document.pictureInPictureEnabled) {
+                pipBtn.hidden = false;
+                pipBtn.addEventListener("click", function () {
+                    if (document.pictureInPictureElement) {
+                        document.exitPictureInPicture().catch(function () {});
+                    } else if (video.requestPictureInPicture) {
+                        video.requestPictureInPicture().catch(function () {});
+                    }
+                });
             }
 
-            function readStorage(key) {
-                try {
-                    return window.localStorage.getItem(key);
-                } catch (e) {
-                    return null;
-                }
-            }
-
-            function writeStorage(key, val) {
-                try {
-                    window.localStorage.setItem(key, String(val));
-                } catch (e) {}
-            }
-
-            function removeStorage(key) {
-                try {
-                    window.localStorage.removeItem(key);
-                } catch (e) {}
-            }
+            function readStorage(key) { try { return window.localStorage.getItem(key); } catch (e) { return null; } }
+            function writeStorage(key, val) { try { window.localStorage.setItem(key, String(val)); } catch (e) {} }
+            function removeStorage(key) { try { window.localStorage.removeItem(key); } catch (e) {} }
 
             function applyPlaybackSpeed(val) {
                 var num = Number(val);
-                if (!isFinite(num) || num < 0.25 || num > 4) num = 1;
+                if (!isFinite(num) || num < 0.5 || num > 2) num = 1;
                 currentSpeed = num;
                 try { video.playbackRate = num; } catch (e) {}
                 if (speedSelect) speedSelect.value = String(num);
             }
-
             var savedSpeed = readStorage(speedStorageKey);
             if (savedSpeed) applyPlaybackSpeed(savedSpeed);
             if (speedSelect) {
@@ -429,18 +332,12 @@
             var savedPosRaw = readStorage(resumeStorageKey);
             if (savedPosRaw !== null) {
                 var savedPosNum = Number(savedPosRaw);
-                if (isFinite(savedPosNum) && savedPosNum >= 5) {
-                    pendingResumeAt = savedPosNum;
-                } else {
-                    removeStorage(resumeStorageKey);
-                }
+                if (isFinite(savedPosNum) && savedPosNum >= 5) pendingResumeAt = savedPosNum;
+                else removeStorage(resumeStorageKey);
             }
-
             if (startOverBtn) {
                 startOverBtn.addEventListener("click", function () {
-                    pendingResumeAt = 0;
-                    resumeApplied = true;
-                    removeStorage(resumeStorageKey);
+                    pendingResumeAt = 0; resumeApplied = true; removeStorage(resumeStorageKey);
                     if (resumeBanner) resumeBanner.hidden = true;
                     try { video.currentTime = 0; } catch (e) {}
                 });
@@ -448,45 +345,36 @@
 
             copyBtn.addEventListener("click", function () {
                 if (!currentStreamUrl) return;
+                var done = function (ok) {
+                    copyBtn.textContent = ok ? "Copied" : "Copy failed";
+                    setTimeout(function () { copyBtn.textContent = "Copy Stream URL"; }, 1600);
+                };
                 if (navigator.clipboard && navigator.clipboard.writeText) {
-                    navigator.clipboard.writeText(currentStreamUrl).then(function () {
-                        copyBtn.textContent = "Copied";
-                        setTimeout(function () { copyBtn.textContent = "Copy Stream URL"; }, 1600);
-                    }).catch(function () {});
+                    navigator.clipboard.writeText(currentStreamUrl).then(function () { done(true); }).catch(function () {
+                        var ta = document.createElement("textarea");
+                        ta.value = currentStreamUrl; document.body.appendChild(ta); ta.select();
+                        var ok = false; try { ok = document.execCommand("copy"); } catch (e) {}
+                        ta.remove(); done(ok);
+                    });
+                } else {
+                    var ta = document.createElement("textarea");
+                    ta.value = currentStreamUrl; document.body.appendChild(ta); ta.select();
+                    var ok = false; try { ok = document.execCommand("copy"); } catch (e) {}
+                    ta.remove(); done(ok);
                 }
             });
 
-            function setStatus(msg, mode) {
-                statusEl.textContent = msg;
-                if (mode !== undefined) modeEl.textContent = mode;
-            }
-
-            function showError(msg, is503) {
-                if (!msg) return;
-                if (is503) hasSpecific503Error = true;
-                errEl.textContent = msg;
-                errEl.hidden = false;
-            }
-
-            function showWarning(msg) {
-                if (!msg) return;
-                warnEl.textContent = msg;
-                warnEl.hidden = false;
-            }
-
+            function setStatus(msg, mode) { statusEl.textContent = msg; if (mode !== undefined) modeEl.textContent = mode; }
+            function showError(msg, is503) { if (!msg) return; if (is503) hasSpecific503Error = true; errEl.textContent = msg; errEl.hidden = false; }
+            function showWarning(msg) { if (!msg) return; warnEl.textContent = msg; warnEl.hidden = false; }
             function formatTime(sec) {
                 var total = Math.max(0, Math.floor(Number(sec) || 0));
-                var h = Math.floor(total / 3600);
-                var m = Math.floor((total % 3600) / 60);
-                var s = total % 60;
-                var mm = m < 10 ? "0" + m : String(m);
-                var ss = s < 10 ? "0" + s : String(s);
+                var h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+                var mm = m < 10 ? "0" + m : String(m), ss = s < 10 ? "0" + s : String(s);
                 return h > 0 ? h + ":" + mm + ":" + ss : m + ":" + ss;
             }
-
             function format503FromPayload(data, retryAfter) {
-                var detail = "";
-                var action = "";
+                var detail = "", action = "";
                 if (data && typeof data === "object") {
                     if (data.detail) detail = String(data.detail).trim();
                     if (data.action) action = String(data.action).trim();
@@ -497,39 +385,30 @@
                 }
                 return action ? (detail + " " + action) : detail;
             }
-
             function handle503Response(resp) {
                 var retryAfter = resp.headers ? (resp.headers.get("Retry-After") || "") : "";
                 return resp.json().catch(function () { return null; }).then(function (data) {
-                    var msg = format503FromPayload(data, retryAfter);
                     setStatus("Temporarily unavailable", "503");
-                    showError(msg, true);
+                    showError(format503FromPayload(data, retryAfter), true);
                     return null;
                 });
             }
 
             function maybeSaveResumePosition(force) {
-                var cur = Number(video.currentTime) || 0;
-                var dur = Number(video.duration) || 0;
-                if (dur > 0 && (cur / dur) >= 0.95) {
-                    removeStorage(resumeStorageKey);
-                    return;
-                }
+                var cur = Number(video.currentTime) || 0, dur = Number(video.duration) || 0;
+                if (dur > 0 && (cur / dur) >= 0.95) { removeStorage(resumeStorageKey); return; }
                 if (cur < 5) return;
                 var now = Date.now();
                 if (!force && (now - lastSaveMs) < 5000) return;
                 lastSaveMs = now;
                 writeStorage(resumeStorageKey, Math.floor(cur));
             }
-
             function tryApplyResume(explicitTarget) {
                 var target = (explicitTarget && explicitTarget > 0) ? explicitTarget : (!resumeApplied ? pendingResumeAt : 0);
                 if (!target || target <= 0) return;
                 var dur = Number(video.duration) || 0;
                 if (dur > 0 && (target / dur) >= 0.95) {
-                    pendingResumeAt = 0;
-                    resumeApplied = true;
-                    removeStorage(resumeStorageKey);
+                    pendingResumeAt = 0; resumeApplied = true; removeStorage(resumeStorageKey);
                     if (resumeBanner) resumeBanner.hidden = true;
                     return;
                 }
@@ -539,37 +418,152 @@
                         resumeText.textContent = "Resumed at " + formatTime(target);
                         resumeBanner.hidden = false;
                     }
-                    resumeApplied = true;
-                    pendingResumeAt = 0;
+                    resumeApplied = true; pendingResumeAt = 0;
                 } catch (e) {}
             }
 
-            video.addEventListener("loadedmetadata", function () {
-                applyPlaybackSpeed(currentSpeed);
-                tryApplyResume(0);
+            function shiftAllCues(delta) {
+                subOffsetSec = Math.round((subOffsetSec + delta) * 10) / 10;
+                if (subOffsetLabel) subOffsetLabel.textContent = "Offset: " + (subOffsetSec >= 0 ? "+" : "") + subOffsetSec.toFixed(1) + "s";
+                var ttList = video.textTracks || [];
+                for (var i = 0; i < ttList.length; i++) {
+                    var cues = ttList[i].cues;
+                    if (!cues) continue;
+                    for (var j = 0; j < cues.length; j++) {
+                        try {
+                            cues[j].startTime = Math.max(0, cues[j].startTime + delta);
+                            cues[j].endTime = Math.max(0.05, cues[j].endTime + delta);
+                        } catch (e) {}
+                    }
+                }
+            }
+            document.getElementById("subEarlierBtn")?.addEventListener("click", function () { shiftAllCues(-0.5); });
+            document.getElementById("subLaterBtn")?.addEventListener("click", function () { shiftAllCues(0.5); });
+            document.getElementById("subResetBtn")?.addEventListener("click", function () { if (subOffsetSec !== 0) shiftAllCues(-subOffsetSec); });
+            subSizeSelect?.addEventListener("change", function () {
+                document.documentElement.style.setProperty("--cue-font-size", subSizeSelect.value);
             });
-            video.addEventListener("timeupdate", function () {
-                maybeSaveResumePosition(false);
-            });
-            video.addEventListener("pause", function () {
-                maybeSaveResumePosition(true);
-            });
+
+            function applySubSelection(key) {
+                activeSubKey = key;
+                if (hlsInstance && typeof hlsInstance.subtitleTrack === "number") {
+                    if (key.indexOf("hls:") === 0) {
+                        hlsInstance.subtitleTrack = Number(key.slice(4));
+                        hlsInstance.subtitleDisplay = true;
+                    } else {
+                        hlsInstance.subtitleTrack = -1;
+                        hlsInstance.subtitleDisplay = false;
+                    }
+                }
+                var ttList = video.textTracks || [];
+                for (var i = 0; i < ttList.length; i++) {
+                    var t = ttList[i];
+                    if (key === "off") t.mode = "disabled";
+                    else if (key.indexOf("ext:") === 0 && t.label === key.slice(4)) t.mode = "showing";
+                    else if (key.indexOf("ext:") === 0) t.mode = "disabled";
+                }
+                renderSubtitleControls();
+            }
+
+            function renderSubtitleControls() {
+                var items = [];
+                if (hlsInstance && Array.isArray(hlsInstance.subtitleTracks)) {
+                    hlsInstance.subtitleTracks.forEach(function (tr, idx) {
+                        items.push({ key: "hls:" + idx, label: (tr.name || tr.lang || ("Track " + (idx + 1))) + " (HLS)" });
+                    });
+                }
+                if (Array.isArray(cfg.companionSubtitles)) {
+                    cfg.companionSubtitles.forEach(function (s) {
+                        items.push({ key: "ext:" + (s.label || s.lang || "Sub"), label: s.label || s.lang || "Subtitle" });
+                    });
+                }
+                if (!items.length) { subSection.hidden = true; return; }
+                subRow.innerHTML = "";
+                var offBtn = document.createElement("button");
+                offBtn.type = "button"; offBtn.className = "btn sm" + (activeSubKey === "off" ? " active" : "");
+                offBtn.textContent = "Off"; offBtn.setAttribute("aria-pressed", String(activeSubKey === "off"));
+                offBtn.addEventListener("click", function () { applySubSelection("off"); });
+                subRow.appendChild(offBtn);
+                items.forEach(function (it) {
+                    var b = document.createElement("button");
+                    b.type = "button"; b.className = "btn sm" + (activeSubKey === it.key ? " active" : "");
+                    b.textContent = it.label; b.setAttribute("aria-pressed", String(activeSubKey === it.key));
+                    b.addEventListener("click", function () { applySubSelection(it.key); });
+                    subRow.appendChild(b);
+                });
+                subSection.hidden = false;
+            }
+
+            if (Array.isArray(cfg.companionSubtitles)) {
+                cfg.companionSubtitles.forEach(function (s) {
+                    var tr = document.createElement("track");
+                    tr.kind = "subtitles";
+                    tr.label = s.label || s.lang || "Subtitle";
+                    tr.srclang = (s.lang || "en").slice(0, 2);
+                    tr.src = s.url;
+                    video.appendChild(tr);
+                });
+            }
+
+            function stopCountdown() {
+                if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+                if (upNextOverlay) upNextOverlay.hidden = true;
+            }
+            upNextCancelBtn?.addEventListener("click", stopCountdown);
+
+            video.addEventListener("loadedmetadata", function () { applyPlaybackSpeed(currentSpeed); tryApplyResume(0); });
+            video.addEventListener("timeupdate", function () { maybeSaveResumePosition(false); });
+            video.addEventListener("pause", function () { maybeSaveResumePosition(true); });
             video.addEventListener("ended", function () {
                 removeStorage(resumeStorageKey);
                 if (resumeBanner) resumeBanner.hidden = true;
+                if (nextUrl && upNextOverlay && upNextOverlayText && upNextPlayNow) {
+                    var secs = 5;
+                    upNextPlayNow.href = nextUrl;
+                    upNextOverlayText.textContent = (cfg.upNextLabel || "Up Next") + " in " + secs + "s...";
+                    upNextOverlay.hidden = false;
+                    stopCountdown();
+                    upNextOverlay.hidden = false;
+                    countdownTimer = setInterval(function () {
+                        secs -= 1;
+                        if (secs <= 0) { stopCountdown(); window.location.href = nextUrl; }
+                        else upNextOverlayText.textContent = (cfg.upNextLabel || "Up Next") + " in " + secs + "s...";
+                    }, 1000);
+                }
             });
-            window.addEventListener("pagehide", function () {
-                maybeSaveResumePosition(true);
-            });
+            window.addEventListener("pagehide", function () { maybeSaveResumePosition(true); });
             video.addEventListener("error", function () {
-                if (hasSpecific503Error || errorProbed || !cfg.infoUrl) return;
+                if (hasSpecific503Error) return;
+                if (!isUsingHls) {
+                    setStatus("Direct playback failed", "Error");
+                    showError("This browser could not play the direct stream (unsupported codec or network error). Try switching to HLS or opening in Stremio / VLC.", false);
+                }
+                if (errorProbed || !cfg.infoUrl) return;
                 errorProbed = true;
                 fetch(cfg.infoUrl, { credentials: "same-origin" })
-                    .then(function (r) {
-                        if (r.status === 503) return handle503Response(r);
-                        return null;
-                    })
+                    .then(function (r) { if (r.status === 503) return handle503Response(r); return null; })
                     .catch(function () {});
+            });
+
+            function updateStats() {
+                if (!statsBar || statsBar.hidden) return;
+                var q = (typeof video.getVideoPlaybackQuality === "function") ? video.getVideoPlaybackQuality() : null;
+                var dropped = q ? q.droppedVideoFrames : "?";
+                var bufEnd = 0;
+                for (var i = 0; i < video.buffered.length; i++) {
+                    if (video.buffered.start(i) <= video.currentTime && video.buffered.end(i) >= video.currentTime) {
+                        bufEnd = Math.max(0, video.buffered.end(i) - video.currentTime);
+                    }
+                }
+                var bw = (hlsInstance && hlsInstance.bandwidthEstimate) ? Math.round(hlsInstance.bandwidthEstimate / 1000) + " kbps" : "n/a";
+                statsBar.textContent = "Mode: " + (isUsingHls ? "HLS" : "Direct") + " | Buffer ahead: " + bufEnd.toFixed(1) + "s | Est. BW: " + bw + " | Dropped frames: " + dropped + " | Res: " + video.videoWidth + "x" + video.videoHeight;
+            }
+            statsToggleBtn?.addEventListener("click", function () {
+                var show = statsBar.hidden;
+                statsBar.hidden = !show;
+                statsToggleBtn.setAttribute("aria-pressed", String(show));
+                if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+                if (show) { updateStats(); statsTimer = setInterval(updateStats, 1000); }
             });
 
             function toggleFullscreen() {
@@ -580,9 +574,12 @@
                     if (exitFn) exitFn.call(document);
                     return;
                 }
-                var reqFn = target.requestFullscreen || target.webkitRequestFullscreen || video.webkitEnterFullscreen;
-                if (reqFn) {
-                    try { reqFn.call(target); } catch (e) {}
+                if (target.requestFullscreen) {
+                    try { target.requestFullscreen(); } catch (e) {}
+                } else if (target.webkitRequestFullscreen) {
+                    try { target.webkitRequestFullscreen(); } catch (e) {}
+                } else if (video.webkitEnterFullscreen) {
+                    try { video.webkitEnterFullscreen(); } catch (e) {}
                 }
             }
 
@@ -591,38 +588,38 @@
                 var el = e.target;
                 if (el && el.tagName) {
                     var tag = el.tagName.toUpperCase();
-                    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || el.isContentEditable) {
-                        return;
-                    }
-                    if ((e.code === "Space" || e.key === " ") && (tag === "BUTTON" || tag === "A")) {
-                        return;
-                    }
+                    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || el.isContentEditable) return;
+                    if ((e.code === "Space" || e.key === " ") && (tag === "BUTTON" || tag === "A" || tag === "VIDEO")) return;
                 }
                 var key = (e.key || "").toLowerCase();
-                if (e.code === "Space" || e.key === " ") {
+                if (e.code === "Space" || e.key === " " || key === "k") {
                     e.preventDefault();
-                    if (video.paused) {
-                        video.play().catch(function () {});
-                    } else {
-                        video.pause();
-                    }
-                } else if (e.key === "ArrowLeft") {
+                    if (video.paused) video.play().catch(function () {}); else video.pause();
+                } else if (e.key === "ArrowLeft" || key === "j") {
                     e.preventDefault();
                     try { video.currentTime = Math.max(0, (Number(video.currentTime) || 0) - 10); } catch (err) {}
-                } else if (e.key === "ArrowRight") {
+                } else if (e.key === "ArrowRight" || key === "l") {
                     e.preventDefault();
-                    var dur = Number(video.duration);
-                    var nextT = (Number(video.currentTime) || 0) + 10;
-                    try { video.currentTime = (isFinite(dur) && dur > 0) ? Math.min(dur, nextT) : nextT; } catch (err) {}
+                    var dur = Number(video.duration), nt = (Number(video.currentTime) || 0) + 10;
+                    try { video.currentTime = (isFinite(dur) && dur > 0) ? Math.min(dur, nt) : nt; } catch (err) {}
+                } else if (e.key === "ArrowUp") {
+                    e.preventDefault(); video.volume = Math.min(1, (video.volume || 0) + 0.1);
+                } else if (e.key === "ArrowDown") {
+                    e.preventDefault(); video.volume = Math.max(0, (video.volume || 0) - 0.1);
                 } else if (key === "f") {
-                    e.preventDefault();
-                    toggleFullscreen();
+                    e.preventDefault(); toggleFullscreen();
                 } else if (key === "m") {
-                    e.preventDefault();
-                    video.muted = !video.muted;
+                    e.preventDefault(); video.muted = !video.muted;
+                } else if (key === "c") {
+                    if (subSection && !subSection.hidden) {
+                        var firstSub = subRow.querySelectorAll("button")[1];
+                        if (activeSubKey !== "off") applySubSelection("off");
+                        else if (firstSub) firstSub.click();
+                    }
+                } else if (key >= "0" && key <= "9" && isFinite(video.duration) && video.duration > 0) {
+                    e.preventDefault(); video.currentTime = (Number(key) / 10) * video.duration;
                 } else if (key === "n" && nextUrl) {
-                    e.preventDefault();
-                    window.location.href = nextUrl;
+                    e.preventDefault(); window.location.href = nextUrl;
                 }
             });
 
@@ -631,7 +628,7 @@
                 try {
                     var u = new URL(url, window.location.origin);
                     u.searchParams.set(key, String(val));
-                    return u.pathname + u.search;
+                    return u.origin === window.location.origin ? (u.pathname + u.search) : u.href;
                 } catch (e) {
                     return url + (url.indexOf("?") >= 0 ? "&" : "?") + encodeURIComponent(key) + "=" + encodeURIComponent(val);
                 }
@@ -651,17 +648,12 @@
                 badgesRow.innerHTML = "";
                 items.forEach(function (it) {
                     var span = document.createElement("span");
-                    span.className = it.cls;
-                    span.textContent = it.text;
-                    badgesRow.appendChild(span);
+                    span.className = it.cls; span.textContent = it.text; badgesRow.appendChild(span);
                 });
             }
 
             function renderAudioTracks(tracks) {
-                if (!Array.isArray(tracks) || tracks.length <= 1) {
-                    audioSection.hidden = true;
-                    return;
-                }
+                if (!Array.isArray(tracks) || tracks.length <= 1) { audioSection.hidden = true; return; }
                 audioRow.innerHTML = "";
                 tracks.forEach(function (tr, i) {
                     var idx = (tr && typeof tr.index === "number") ? tr.index : i;
@@ -671,14 +663,20 @@
                     var label = title ? title : ("Track " + (idx + 1) + " · " + lang + (codec ? " (" + codec + ")" : ""));
                     var btn = document.createElement("button");
                     btn.type = "button";
-                    btn.className = "btn" + (idx === currentAudioIdx ? " active" : "");
+                    btn.className = "btn sm" + (idx === currentAudioIdx ? " active" : "");
+                    btn.setAttribute("aria-pressed", String(idx === currentAudioIdx));
                     btn.textContent = label;
                     btn.addEventListener("click", function () {
                         if (idx === currentAudioIdx) return;
                         currentAudioIdx = idx;
-                        var resumeAt = video.currentTime || 0;
-                        var wasPlaying = !video.paused;
                         renderAudioTracks(tracks);
+                        // Prefer seamless in-place audioTrack switching on master.m3u8 so subtitles survive
+                        if (hlsInstance && Array.isArray(hlsInstance.audioTracks) && hlsInstance.audioTracks.length > idx) {
+                            hlsInstance.audioTrack = idx;
+                            setStatus("Switched audio: " + label, "HLS.js");
+                            return;
+                        }
+                        var resumeAt = video.currentTime || 0, wasPlaying = !video.paused;
                         var target = appendQueryParam(cfg.hlsPlaylistUrl, "a", idx);
                         loadHlsSource(target, resumeAt, wasPlaying);
                     });
@@ -688,34 +686,44 @@
             }
 
             function renderChapters(chapters) {
-                if (!Array.isArray(chapters) || chapters.length === 0) {
-                    chaptersSection.hidden = true;
-                    return;
-                }
+                if (!Array.isArray(chapters) || chapters.length === 0) { chaptersSection.hidden = true; return; }
                 chaptersRow.innerHTML = "";
                 chapters.forEach(function (ch, idx) {
                     var start = Number(ch && (ch.start !== undefined ? ch.start : ch.start_time)) || 0;
                     var label = (ch && ch.title) ? String(ch.title) : ("Chapter " + (idx + 1));
-                    var btn = document.createElement("button");
-                    btn.type = "button";
-                    btn.className = "btn";
-                    var tSpan = document.createElement("span");
-                    tSpan.className = "chapter-time";
-                    tSpan.textContent = formatTime(start);
-                    var lSpan = document.createElement("span");
-                    lSpan.textContent = label;
-                    btn.appendChild(tSpan);
-                    btn.appendChild(lSpan);
-                    btn.addEventListener("click", function () {
-                        try {
-                            video.currentTime = start;
-                            video.play().catch(function () {});
-                        } catch (e) {}
-                    });
+                    var btn = document.createElement("button"); btn.type = "button"; btn.className = "btn sm";
+                    var tSpan = document.createElement("span"); tSpan.className = "chapter-time"; tSpan.textContent = formatTime(start);
+                    var lSpan = document.createElement("span"); lSpan.textContent = label;
+                    btn.appendChild(tSpan); btn.appendChild(lSpan);
+                    btn.addEventListener("click", function () { try { video.currentTime = start; video.play().catch(function () {}); } catch (e) {} });
                     chaptersRow.appendChild(btn);
                 });
                 chaptersSection.hidden = false;
             }
+
+            function updateModeToggle() {
+                if (!toggleModeBtn) return;
+                var hasHls = Boolean(cfg.hlsAvailable && (cfg.hlsMasterUrl || cfg.hlsPlaylistUrl));
+                var hasDirect = Boolean(cfg.directUrls && cfg.directUrls.length > 0);
+                if (hasHls && hasDirect) {
+                    toggleModeBtn.hidden = false;
+                    toggleModeBtn.textContent = isUsingHls ? "Switch to Direct" : "Switch to HLS";
+                } else {
+                    toggleModeBtn.hidden = true;
+                }
+            }
+            toggleModeBtn?.addEventListener("click", function () {
+                var pos = video.currentTime || 0, playing = !video.paused;
+                hasSpecific503Error = false; errorProbed = false; errEl.hidden = true;
+                if (isUsingHls) {
+                    loadDirectFallback("");
+                    if (pos > 0) { try { video.currentTime = pos; } catch (e) {} }
+                    if (playing) video.play().catch(function () {});
+                } else {
+                    var startUrl = cfg.hlsMasterUrl || cfg.hlsPlaylistUrl;
+                    loadHlsSource(startUrl, pos, playing);
+                }
+            });
 
             function loadDirectFallback(reason) {
                 var firstDirect = (cfg.directUrls && cfg.directUrls.length > 0) ? cfg.directUrls[0].url : "";
@@ -724,99 +732,127 @@
                     if (reason) showError(reason, false);
                     return;
                 }
-                if (hlsInstance) {
-                    try { hlsInstance.destroy(); } catch (e) {}
-                    hlsInstance = null;
-                }
+                if (hlsInstance) { try { hlsInstance.destroy(); } catch (e) {} hlsInstance = null; }
+                isUsingHls = false;
+                audioSection.hidden = true;
+                errEl.hidden = true;
                 currentStreamUrl = new URL(firstDirect, window.location.origin).href;
                 video.src = firstDirect;
+                try { video.load(); } catch (e) {}
                 setStatus("Playing direct stream (browser codec support varies)", "Direct");
                 if (reason) showWarning(reason);
+                updateModeToggle();
+                renderSubtitleControls();
             }
 
             function attachHlsJs(url, resumeAt, autoplay) {
-                if (hlsInstance) {
-                    try { hlsInstance.destroy(); } catch (e) {}
-                    hlsInstance = null;
-                }
+                if (hlsInstance) { try { hlsInstance.destroy(); } catch (e) {} hlsInstance = null; }
                 if (!window.Hls || !window.Hls.isSupported()) {
-                    loadDirectFallback("HLS playback helper could not load. Falling back to direct stream link (or open in Stremio / VLC).");
+                    loadDirectFallback("HLS playback helper could not load. Falling back to direct stream.");
                     return;
                 }
-                var hls = new window.Hls({ enableWorker: true });
-                hlsInstance = hls;
+                networkRetries = 0; mediaRetries = 0;
+                hasSpecific503Error = false; errEl.hidden = true;
+                var hlsOpts = { enableWorker: true };
+                if (resumeAt && resumeAt > 0) hlsOpts.startPosition = resumeAt;
+                var hls = new window.Hls(hlsOpts);
+                hlsInstance = hls; isUsingHls = true;
                 currentStreamUrl = new URL(url, window.location.origin).href;
                 hls.loadSource(url);
                 hls.attachMedia(video);
                 hls.on(window.Hls.Events.MANIFEST_PARSED, function () {
                     setStatus("HLS ready", "HLS.js");
                     applyPlaybackSpeed(currentSpeed);
-                    tryApplyResume(resumeAt);
                     if (autoplay) video.play().catch(function () {});
+                    updateModeToggle();
+                    renderSubtitleControls();
                 });
+                hls.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED, renderSubtitleControls);
                 hls.on(window.Hls.Events.ERROR, function (_evt, data) {
-                    if (data && data.response && data.response.code === 503) {
+                    var code = (data && data.response) ? data.response.code : 0;
+                    if (code === 503 || code === 429 || code === 403 || code === 404 || code === 501) {
+                        try { hls.stopLoad(); } catch (e) {}
+                        if (code === 501) {
+                            loadDirectFallback("ffmpeg HLS stitching is unavailable; falling back to direct stream.");
+                            return;
+                        }
+                        var ra = "";
+                        try { ra = data.networkDetails ? (data.networkDetails.getResponseHeader("Retry-After") || "") : ""; } catch (e) {}
                         var parsed = null;
                         if (data.response.data) {
-                            try {
-                                parsed = (typeof data.response.data === "string")
-                                    ? JSON.parse(data.response.data)
-                                    : data.response.data;
-                            } catch (e) {}
+                            try { parsed = (typeof data.response.data === "string") ? JSON.parse(data.response.data) : data.response.data; } catch (e) {}
                         }
-                        var msg503 = format503FromPayload(parsed, "");
-                        setStatus("Temporarily unavailable", "503");
-                        showError(msg503, true);
+                        setStatus("HTTP " + code, String(code));
+                        showError(code === 503 ? format503FromPayload(parsed, ra) : ("Stream returned HTTP " + code + (ra ? (" (retry after " + ra + "s)") : "") + "."), code === 503);
                         return;
                     }
-                    if (data && data.fatal) {
-                        setStatus("HLS playback error", "Error");
-                        if (!hasSpecific503Error) {
-                            showError("HLS stream failed to play in this browser. Try a direct play/download link below or open in Stremio.", false);
-                        }
+                    if (!data || !data.fatal) return;
+                    if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 3) {
+                        networkRetries += 1;
+                        setStatus("Recovering network (" + networkRetries + "/3)...", "Retrying");
+                        setTimeout(function () { if (hlsInstance === hls) hls.startLoad(); }, 800 * networkRetries);
+                        return;
+                    }
+                    if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+                        mediaRetries += 1;
+                        setStatus("Recovering media (" + mediaRetries + "/2)...", "Recovering");
+                        if (mediaRetries === 2) hls.swapAudioCodec();
+                        hls.recoverMediaError();
+                        return;
+                    }
+                    setStatus("HLS playback error", "Error");
+                    if (!hasSpecific503Error) {
+                        showError("HLS stream failed to play in this browser. Try Switch to Direct or open in Stremio / VLC.", false);
                     }
                 });
             }
 
             function loadHlsSource(url, resumeAt, autoplay) {
-                if (!url) {
-                    loadDirectFallback("No HLS playlist configured.");
-                    return;
-                }
-                if (!hasSpecific503Error) errEl.hidden = true;
+                if (!url) { loadDirectFallback("No HLS playlist configured."); return; }
+                hasSpecific503Error = false; errEl.hidden = true;
                 if (video.canPlayType("application/vnd.apple.mpegurl")) {
+                    isUsingHls = true;
                     currentStreamUrl = new URL(url, window.location.origin).href;
+                    if (safariMetaHandler) { video.removeEventListener("loadedmetadata", safariMetaHandler); safariMetaHandler = null; }
                     video.src = url;
-                    video.addEventListener("loadedmetadata", function onMeta() {
-                        video.removeEventListener("loadedmetadata", onMeta);
+                    safariMetaHandler = function () {
+                        video.removeEventListener("loadedmetadata", safariMetaHandler); safariMetaHandler = null;
                         applyPlaybackSpeed(currentSpeed);
                         tryApplyResume(resumeAt);
                         if (autoplay) video.play().catch(function () {});
-                    });
+                    };
+                    video.addEventListener("loadedmetadata", safariMetaHandler);
                     setStatus("Native HLS ready", "Native HLS");
+                    updateModeToggle();
+                    renderSubtitleControls();
                     return;
                 }
-                if (window.Hls) {
-                    attachHlsJs(url, resumeAt, autoplay);
-                    return;
-                }
+                if (window.Hls) { attachHlsJs(url, resumeAt, autoplay); return; }
                 setStatus("Loading HLS playback library...", "HLS");
                 var s = document.createElement("script");
                 s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js";
                 s.crossOrigin = "anonymous";
                 s.onload = function () { attachHlsJs(url, resumeAt, autoplay); };
-                s.onerror = function () {
-                    loadDirectFallback("HLS.js could not be loaded (offline or blocked). Use the direct stream link below or open in Stremio / VLC.");
-                };
+                s.onerror = function () { loadDirectFallback("HLS.js could not be loaded (offline or blocked). Playing direct stream."); };
                 document.head.appendChild(s);
             }
 
+            function initAudioDefault(tracks) {
+                if (!Array.isArray(tracks)) return;
+                for (var i = 0; i < tracks.length; i++) {
+                    if (tracks[i] && tracks[i].default) {
+                        currentAudioIdx = (typeof tracks[i].index === "number") ? tracks[i].index : i;
+                        return;
+                    }
+                }
+                currentAudioIdx = 0;
+            }
+
             function startPlayback() {
+                initAudioDefault(cfg.audioTracks || []);
                 if (cfg.hlsAvailable && cfg.hlsSupported && (cfg.hlsMasterUrl || cfg.hlsPlaylistUrl)) {
-                    var startUrl = (cfg.audioTracks && cfg.audioTracks.length > 1 && cfg.hlsMasterUrl)
-                        ? cfg.hlsMasterUrl
-                        : (cfg.hlsPlaylistUrl || cfg.hlsMasterUrl);
-                    loadHlsSource(startUrl, 0, false);
+                    // Always prefer master.m3u8 so embedded subtitles load even on single-audio videos
+                    loadHlsSource(cfg.hlsMasterUrl || cfg.hlsPlaylistUrl, 0, false);
                 } else {
                     var why = cfg.warning || (!cfg.hlsAvailable
                         ? "ffmpeg HLS stitching is disabled; playing direct stream."
@@ -827,52 +863,38 @@
 
             renderBadges(cfg);
             renderAudioTracks(cfg.audioTracks || []);
+            renderSubtitleControls();
             renderChapters(cfg.chapters || []);
             startPlayback();
 
             if (cfg.infoUrl) {
                 fetch(cfg.infoUrl, { credentials: "same-origin" })
-                    .then(function (r) {
-                        if (r.status === 503) return handle503Response(r);
-                        return r.ok ? r.json() : null;
-                    })
+                    .then(function (r) { if (r.status === 503) return handle503Response(r); return r.ok ? r.json() : null; })
                     .then(function (info) {
                         if (!info || typeof info !== "object") return;
                         var first = (Array.isArray(info.parts) && info.parts[0]) ? info.parts[0] : {};
-                        var merged = {
+                        renderBadges({
                             vcodec: info.vcodec || first.vcodec || cfg.vcodec,
                             acodec: info.acodec || first.acodec || cfg.acodec,
                             hdr: info.hdr || first.hdr || cfg.hdr,
-                            resolution: cfg.resolution,
-                            sizeLabel: cfg.sizeLabel,
-                            durationLabel: cfg.durationLabel,
-                            partCount: cfg.partCount,
+                            resolution: cfg.resolution, sizeLabel: cfg.sizeLabel,
+                            durationLabel: cfg.durationLabel, partCount: cfg.partCount,
                             hlsSupported: (info.hls_supported !== undefined) ? Boolean(info.hls_supported) : cfg.hlsSupported
-                        };
-                        renderBadges(merged);
+                        });
                         if (info.warning) showWarning(String(info.warning));
                         if (Array.isArray(info.audio_tracks) && info.audio_tracks.length > 1) {
                             cfg.audioTracks = info.audio_tracks;
+                            initAudioDefault(info.audio_tracks);
                             renderAudioTracks(info.audio_tracks);
                         }
-                        if (Array.isArray(info.chapters) && info.chapters.length > 0) {
-                            renderChapters(info.chapters);
-                        }
+                        if (Array.isArray(info.chapters) && info.chapters.length > 0) renderChapters(info.chapters);
                     })
                     .catch(function () {});
             }
-
             if (cfg.chaptersUrl && (!cfg.chapters || !cfg.chapters.length)) {
                 fetch(cfg.chaptersUrl, { credentials: "same-origin" })
-                    .then(function (r) {
-                        if (r.status === 503 && !hasSpecific503Error) return handle503Response(r);
-                        return r.ok ? r.json() : null;
-                    })
-                    .then(function (data) {
-                        if (data && Array.isArray(data.chapters) && data.chapters.length > 0) {
-                            renderChapters(data.chapters);
-                        }
-                    })
+                    .then(function (r) { if (r.status === 503 && !hasSpecific503Error) return handle503Response(r); return r.ok ? r.json() : null; })
+                    .then(function (data) { if (data && Array.isArray(data.chapters) && data.chapters.length > 0) renderChapters(data.chapters); })
                     .catch(function () {});
             }
         })();

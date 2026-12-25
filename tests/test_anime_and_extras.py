@@ -1079,6 +1079,7 @@ def test_bandwidth_tracker_buffering_flush_and_http_503_caps(isolated_env, monke
         }
 
     monkeypatch.setattr(hls, "get_hls_plan", _fake_plan)
+    monkeypatch.setattr(hls, "is_available", lambda: True)
 
     async def _run():
         transport = httpx.ASGITransport(app=app)

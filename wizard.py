@@ -63,13 +63,16 @@ _ENV_SECRET_KEYS = frozenset({
     "TVDB_API_KEY",
     "TVDB_PIN",
     "CF_STREAM_SECRET",
+    "GDRIVE_RCLONE_PASS",
     "CONFIG_PASSWORD",
 })
 _BLANK_PRESERVE_KEYS = frozenset({
     "TVDB_API_KEY",
     "TVDB_PIN",
     "CF_STREAM_SECRET",
+    "GDRIVE_RCLONE_PASS",
 })
+_AUTH_SEM = asyncio.Semaphore(4)
 _TG_RECONFIGURE_KEYS = (
     "API_ID",
     "API_HASH",
@@ -147,6 +150,10 @@ def _apply_security_headers(resp):
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("Cache-Control", "no-store")
+    resp.headers.setdefault(
+        "Content-Security-Policy",
+        "base-uri 'self'; object-src 'none'; frame-ancestors 'self' https://huggingface.co https://*.hf.space",
+    )
     return resp
 
 
@@ -408,7 +415,7 @@ def _check_csrf(request: Request) -> Optional[JSONResponse]:
                 JSONResponse({"detail": "Cross-site request blocked"}, status_code=403)
             )
         origin_host = urlparse(origin).netloc.lower()
-        if host and origin_host and origin_host != host:
+        if not origin_host or not host or origin_host != host:
             return _apply_security_headers(
                 JSONResponse({"detail": "Cross-site request blocked"}, status_code=403)
             )
@@ -416,7 +423,7 @@ def _check_csrf(request: Request) -> Optional[JSONResponse]:
         referer = request.headers.get("referer", "").strip()
         if referer:
             ref_host = urlparse(referer).netloc.lower()
-            if host and ref_host and ref_host != host:
+            if not ref_host or not host or ref_host != host:
                 return _apply_security_headers(
                     JSONResponse({"detail": "Cross-site request blocked"}, status_code=403)
                 )
@@ -493,7 +500,8 @@ def _safe_stats() -> dict:
 
 
 def _build_base_url(request: Optional[Request] = None) -> str:
-    base = str(getattr(Config, "ADDON_URL", "") or "").strip().rstrip("/")
+    from config import get_effective_addon_url
+    base = get_effective_addon_url()
     if not base and request is not None:
         scheme = "https" if _is_https(request) else request.url.scheme
         host = (request.headers.get("host") or request.url.netloc or "").strip()
@@ -952,7 +960,10 @@ def _build_config_warnings(cfg=None, request: Optional[Request] = None) -> list[
         })
 
     addon_url = str(_get("ADDON_URL", "") or "").strip()
-    if addon_url:
+    dep_mode_early = str(_get("DEPLOYMENT_MODE", "auto") or "auto").strip().lower()
+    tunnel_url_early = str(_get("CF_TUNNEL_URL", "") or "").strip()
+    tunnel_covers_local = dep_mode_early in ("local_tunnel", "cloud_vps") and tunnel_url_early.startswith("https://")
+    if addon_url and not tunnel_covers_local:
         parsed_addon = urlparse(addon_url)
         addon_is_local = (
             parsed_addon.scheme.lower() == "http"
@@ -996,6 +1007,39 @@ def _build_config_warnings(cfg=None, request: Optional[Request] = None) -> list[
             "message": (
                 "Cloudflare proxy mode is enabled, but Cloudflare stream links stay disabled "
                 "until CF_STREAM_URL is set and CF_STREAM_SECRET is at least 16 characters in Section 6."
+            ),
+        })
+
+    gd_enabled = _parse_bool_loose(_get("GDRIVE_RCLONE_ENABLED", False))
+    gd_url = str(_get("GDRIVE_RCLONE_URL", "") or "").strip()
+    if gd_enabled and not gd_url:
+        warnings.append({
+            "level": "warn",
+            "title": "Google Drive (rclone) URL is missing",
+            "message": (
+                "GDRIVE_RCLONE_ENABLED is turned on, but GDRIVE_RCLONE_URL is empty. "
+                "Set your own rclone serve http URL in Section 6 to enable Google Drive catalogs and streams."
+            ),
+        })
+
+    dep_mode = str(_get("DEPLOYMENT_MODE", "auto") or "auto").strip().lower()
+    trust_proxy = _parse_bool_loose(_get("TRUST_PROXY_HEADERS", False))
+    if dep_mode in ("local_tunnel", "cloud_vps") and not trust_proxy:
+        warnings.append({
+            "level": "warn",
+            "title": "Enable TRUST_PROXY_HEADERS for Cloudflare Tunnel",
+            "message": (
+                "You selected a Cloudflare Tunnel mode (Local PC or 24/7 Cloud VPS). "
+                "Enable TRUST_PROXY_HEADERS so HTTPS URLs and per-IP rate limits work cleanly behind cloudflared."
+            ),
+        })
+    if dep_mode == "cloud_worker_mtproto" and cf_mode == "off":
+        warnings.append({
+            "level": "warn",
+            "title": "Direct MTProto Worker guide mode selected",
+            "message": (
+                "deployment/cloudflare-mtproto/ is an architecture & wrangler.toml template for Workers Paid ($5/mo); "
+                "once you deploy your own Worker, set CF_STREAM_MODE to 'cloudflare' or 'both' with CF_STREAM_URL and a 16+ char CF_STREAM_SECRET."
             ),
         })
 
@@ -1267,10 +1311,19 @@ _TUNING_DEFAULTS = {
     "ENABLE_TVDB": "false",
     "TVDB_API_KEY": "",
     "TVDB_PIN": "",
+    "DEPLOYMENT_MODE": "auto",
+    "CF_TUNNEL_URL": "",
     "CF_STREAM_MODE": "off",
     "CF_STREAM_URL": "",
     "CF_STREAM_SECRET": "",
     "CF_STREAM_TTL_HOURS": "24",
+    "HLS_SEGMENT_TYPE": "ts",
+    "GDRIVE_RCLONE_ENABLED": "false",
+    "GDRIVE_RCLONE_URL": "",
+    "GDRIVE_RCLONE_USER": "",
+    "GDRIVE_RCLONE_PASS": "",
+    "GDRIVE_RCLONE_ROOT": "/",
+    "GDRIVE_RCLONE_TTL": "300",
 }
 
 
@@ -1330,8 +1383,8 @@ def _field(
     if step is not None:
         extra_attrs += f' step="{markupsafe.escape(step)}"'
     return f"""
-    <div class="field" data-key="{esc_key}">
-        <label for="f_{fid}">{esc_label}</label>
+    <div class="field">
+        <label for="f_{fid}">{esc_label} <code class="env-key" style="font-weight:400;font-size:.66rem;opacity:.7;text-transform:none;">{esc_key}</code></label>
         <input id="f_{fid}" data-key="{esc_key}" data-had-value="{had_value}" type="{esc_type}" value="{shown}" placeholder="{markupsafe.escape(eff_placeholder)}" autocomplete="off" spellcheck="false"{extra_attrs}>
         {hint_html}
     </div>"""
@@ -1475,6 +1528,28 @@ def _render_wizard(
     cf_mode_options = "".join(
         f'<option value="{code}" {"selected" if cur_cf_mode == code else ""}>{markupsafe.escape(label)}</option>'
         for code, label in cf_mode_choices
+    )
+    dep_mode_choices = (
+        ("auto", "Auto (detect from ADDON_URL)"),
+        ("local_tunnel", "Local PC + Free Cloudflare Tunnel (cloudflared)"),
+        ("cloud_vps", "24/7 Cloud VPS + Free Cloudflare Tunnel (Oracle Free / VPS)"),
+        ("cloud_worker", "Cloud Host + Self-Hosted Cloudflare Worker (HTTP Proxy)"),
+        ("cloud_worker_mtproto", "24/7 Cloudflare Workers Paid ($5/mo) — Direct MTProto Edge (0 Render BW)"),
+    )
+    cur_dep_mode = str(values.get("DEPLOYMENT_MODE") or "auto").strip().lower()
+    if cur_dep_mode not in {code for code, _ in dep_mode_choices}:
+        cur_dep_mode = "auto"
+    dep_mode_options = "".join(
+        f'<option value="{code}" {"selected" if cur_dep_mode == code else ""}>{markupsafe.escape(label)}</option>'
+        for code, label in dep_mode_choices
+    )
+    gdrive_enabled = str(values.get("GDRIVE_RCLONE_ENABLED") or "false").strip().lower() in ("1", "true", "yes", "on")
+    cur_hls_seg = str(values.get("HLS_SEGMENT_TYPE") or "ts").strip().lower()
+    if cur_hls_seg not in ("ts", "fmp4"):
+        cur_hls_seg = "ts"
+    hls_seg_options = (
+        f'<option value="ts" {"selected" if cur_hls_seg == "ts" else ""}>MPEG-TS (default, widest compatibility)</option>'
+        f'<option value="fmp4" {"selected" if cur_hls_seg == "fmp4" else ""}>fMP4 (experimental — enables AV1/VP9 HLS)</option>'
     )
 
     h = health if isinstance(health, dict) else _collect_health_snapshot()
@@ -1822,6 +1897,27 @@ def _render_wizard(
                     hint="Optional subscriber PIN (secret — never shown again after saving. Leave blank to keep current).")}
         </div>
 
+        <h3 class="us-subhead">Deployment &amp; Streaming Mode (Cloud or Local)</h3>
+        <div class="alert info" style="margin-top:8px;">
+            Choose how you host this addon: <strong>Local PC + Free Cloudflare Tunnel</strong> (<code>deployment/cloudflare-tunnel/</code>), <strong>24/7 Cloud VPS + Free Cloudflare Tunnel</strong> (<code>deployment/oracle-vps/</code>, PC stays off), or <strong>Cloud Host + Self-Hosted Cloudflare Worker</strong> (<code>deployment/cloudflare/</code>). Note: <code>deployment/cloudflare-mtproto/</code> is a config/architecture template only (no bundled Worker JS).
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="f_DEPLOYMENT_MODE">Deployment mode <code class="env-key" style="font-weight:400;font-size:.66rem;opacity:.7;text-transform:none;">DEPLOYMENT_MODE</code></label>
+                <select id="f_DEPLOYMENT_MODE" data-key="DEPLOYMENT_MODE">{dep_mode_options}</select>
+                <div class="hint">Pick Local Tunnel, 24/7 Cloud VPS Tunnel, or Cloud Worker — switch anytime.</div>
+            </div>
+            {_field("CF_TUNNEL_URL", "Cloudflare Tunnel HTTPS URL (optional)", values, "Your cloudflared HTTPS URL", input_type="url",
+                    hint="Optional HTTPS hostname from your Cloudflare Tunnel (used automatically when ADDON_URL is localhost).")}
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="f_HLS_SEGMENT_TYPE">HLS segment format <code class="env-key" style="font-weight:400;font-size:.66rem;opacity:.7;text-transform:none;">HLS_SEGMENT_TYPE</code></label>
+                <select id="f_HLS_SEGMENT_TYPE" data-key="HLS_SEGMENT_TYPE">{hls_seg_options}</select>
+                <div class="hint">MPEG-TS works everywhere; switch to fMP4 to allow AV1/VP9 videos inside HLS.</div>
+            </div>
+        </div>
+
         <h3 class="us-subhead">Self-Hosted Cloudflare Streaming Proxy (Optional)</h3>
         <div class="alert info" style="margin-top:8px;">
             Deploy our own <code>deployment/cloudflare/worker.js</code> to your Cloudflare account for faster edge routing and HMAC-signed expiring links. Never send your Telegram session string or bot token to any third-party Worker.
@@ -1840,6 +1936,35 @@ def _render_wizard(
                     hint="Shared HMAC secret (min 16 chars when enabled; never shown again after saving. Leave blank to keep current).")}
             {_field("CF_STREAM_TTL_HOURS", "Signed link TTL (hours)", values, "24", input_type="number", min_val="1", max_val="168", step="1",
                     hint="How long signed Cloudflare proxy links stay valid (1–168 hours, default 24).")}
+        </div>
+
+        <h3 class="us-subhead">Own Google Drive via rclone (Optional)</h3>
+        <div class="alert info" style="margin-top:8px;">
+            Connect your own <code>rclone serve http gdrive:</code> server to browse and stream your personal Google Drive videos in Stremio &amp; Nuvio with HTTP 206 seeking. Credentials stay strictly on this server.
+        </div>
+        <label class="toggle">
+            <input type="checkbox" id="f_GDRIVE_RCLONE_ENABLED" data-key="GDRIVE_RCLONE_ENABLED" {"checked" if gdrive_enabled else ""}>
+            <span>Enable own Google Drive catalogs and streams via rclone</span>
+        </label>
+        <div class="grid">
+            {_field("GDRIVE_RCLONE_URL", "rclone HTTP server URL", values, "Your rclone serve http URL", input_type="url",
+                    hint="Base HTTP or HTTPS address of your own rclone serve http instance.")}
+            {_field("GDRIVE_RCLONE_ROOT", "Root folder path", values, "/", input_type="text",
+                    hint="Optional subfolder inside your rclone remote (default /).")}
+        </div>
+        <div class="grid">
+            {_field("GDRIVE_RCLONE_USER", "rclone Basic Auth username (optional)", values, "rclone user", input_type="text",
+                    hint="Optional username if your rclone server uses --user/--pass.")}
+            {_field("GDRIVE_RCLONE_PASS", "rclone Basic Auth password (optional)", values, "rclone password", secret=True, input_type="password", no_echo=True,
+                    hint="Secret — never shown again after saving. Leave blank to keep current.")}
+        </div>
+        <div class="grid">
+            {_field("GDRIVE_RCLONE_TTL", "Index cache TTL (seconds)", values, "300", input_type="number", min_val="30", max_val="86400", step="30",
+                    hint="How long to cache the rclone directory index before refreshing (30–86400s, default 300).")}
+            <div class="field" style="display:flex;align-items:flex-end;gap:10px;padding-bottom:18px;">
+                <button type="button" class="btn secondary btn-sm" id="btnTestRclone">Test rclone connection</button>
+                <span id="rcloneTestResult" class="test-result"></span>
+            </div>
         </div>
     </details>
 
@@ -2342,13 +2467,13 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         let profile = '';
         if (nameEl) {
             profile = sanitizeProfileName(nameEl.value);
-            if (nameEl.value !== profile) nameEl.value = profile;
         }
         const key = (keyEl?.value || '').trim();
         const base = getSafeBaseUrl();
         const prefix = key ? ('/' + encodeURIComponent(key)) : '';
-        manEl.value = base + prefix + (profile ? ('/p/' + profile + '/manifest.json') : '/manifest.json');
-        m3uEl.value = base + prefix + '/playlist.m3u';
+        const profPrefix = profile ? ('/p/' + profile) : '';
+        manEl.value = base + prefix + profPrefix + '/manifest.json';
+        m3uEl.value = base + prefix + profPrefix + '/playlist.m3u';
     }
     function populateChannelSelects(channels) {
         if (!Array.isArray(channels)) return;
@@ -3031,7 +3156,8 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
     function applyImportedValues(values) {
         if (!values || typeof values !== 'object') return;
         Object.keys(values).forEach(k => {
-            const el = document.querySelector('[data-key="' + k + '"]');
+            const escK = (window.CSS && CSS.escape) ? CSS.escape(k) : k.replace(/["\\]/g, '\\$&');
+            const el = document.querySelector('input[data-key="' + escK + '"], select[data-key="' + escK + '"]');
             if (!el) return;
             const v = values[k];
             if (el.type === 'checkbox') {
@@ -3061,7 +3187,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         a.click();
         setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
     }
-    const BLANK_KEEP_SECRETS = new Set(['CONFIG_PASSWORD', 'TVDB_API_KEY', 'TVDB_PIN', 'CF_STREAM_SECRET']);
+    const BLANK_KEEP_SECRETS = new Set(['CONFIG_PASSWORD', 'TVDB_API_KEY', 'TVDB_PIN', 'CF_STREAM_SECRET', 'GDRIVE_RCLONE_PASS']);
     function collect() {
         const data = {};
         document.querySelectorAll('[data-key]').forEach(el => {
@@ -3113,6 +3239,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         if (!newWrap || !curWrap) return false;
         curWrap.innerHTML = newWrap.innerHTML;
         document.title = doc.title;
+        if (document.body) document.body.dataset.mode = 'wizard';
         bindWizardHandlers();
         return true;
     }
@@ -3139,7 +3266,14 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 if (res.ok && j.ok) {
                     if (j.token) setTok(j.token);
                     updateHadValueFlags();
-                    if (j.manifest_url) showManifestUrl(j.manifest_url);
+                    if (j.manifest_url) {
+                        showManifestUrl(j.manifest_url);
+                        const pfBox = document.getElementById('profileLinksBox');
+                        if (pfBox) {
+                            pfBox.dataset.baseUrl = j.manifest_url.replace(/\/[^/]*\/manifest\.json$/, '').replace(/\/manifest\.json$/, '');
+                        }
+                        updateProfileLinks();
+                    }
                     alertBox('Saved & applied! ' + (j.note || ''), true);
                     refreshHealth();
                     loadUploadSession();
@@ -3158,6 +3292,18 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 const res = await fetch('/configure/test', {method:'POST', headers: authHeaders(), body: JSON.stringify(collect())});
                 const j = await res.json().catch(() => ({}));
                 if (el) el.textContent = j.ok ? ' ✓ Connected as ' + j.user : ' ✗ ' + (j.detail || 'Connection failed');
+            } catch (err) { if (el) el.textContent = ' ✗ ' + err; }
+            if (btn) btn.disabled = false;
+        });
+        document.getElementById('btnTestRclone')?.addEventListener('click', async () => {
+            const el = document.getElementById('rcloneTestResult');
+            const btn = document.getElementById('btnTestRclone');
+            if (btn) btn.disabled = true;
+            if (el) el.textContent = ' Testing...';
+            try {
+                const res = await fetch('/configure/test-rclone', {method:'POST', headers: authHeaders(), body: JSON.stringify({})});
+                const j = await res.json().catch(() => ({}));
+                if (el) el.textContent = j.ok ? (' ✓ Connected (' + (j.entries ?? 0) + ' item(s) at root)') : (' ✗ ' + (j.detail || 'Connection failed'));
             } catch (err) { if (el) el.textContent = ' ✗ ' + err; }
             if (btn) btn.disabled = false;
         });
@@ -3187,7 +3333,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             const res = await fetch('/configure/clear-cache', {method:'POST', headers: authHeaders(), body: '{}'});
             const j = await res.json().catch(() => ({}));
             alertBox(res.ok ? 'Persistent cache cleared.' : (j.detail || 'Failed to clear cache.'), res.ok);
-            if (res.ok) refreshHealth();
+            if (res.ok) { refreshHealth(); if (typeof loadUploadSession === 'function') loadUploadSession(); }
         });
         document.getElementById('btnAddOverride')?.addEventListener('click', async () => {
             const epRaw = (document.getElementById('ov_episode_map')?.value || '').trim();
@@ -3242,6 +3388,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         document.getElementById('importFileInput')?.addEventListener('change', async (e) => {
             const file = e.target?.files?.[0];
             if (!file) return;
+            if (file.size > 65536) { alertBox('Tuning JSON file is too large (max 64 KB).', false); e.target.value = ''; return; }
             try {
                 const text = await file.text();
                 const ta = document.getElementById('importJsonText');
@@ -3637,7 +3784,8 @@ h1 {{ font-family:'Plus Jakarta Sans',sans-serif; font-size:1.7rem; letter-spaci
   padding:11px 14px; border-radius:8px; font-size:.88rem; font-family:'Inter',sans-serif; outline:none; transition:border-color .2s;
 }}
 .field textarea {{ font-family:monospace; font-size:.82rem; resize:vertical; }}
-.field input:focus, .field select:focus, .field textarea:focus, .login-box input:focus {{ border-color:var(--primary); }}
+.sec summary:focus-visible, .btn:focus-visible, .toggle input:focus-visible {{ outline:2px solid var(--primary); outline-offset:2px; }}
+.field input:focus, .field select:focus, .field textarea:focus, .login-box input:focus {{ border-color:var(--primary); box-shadow:0 0 0 2px rgba(124,58,237,.25); }}
 .hint {{ font-size:.72rem; color:var(--text2); margin-top:5px; line-height:1.45; }}
 .toggle {{ display:flex; align-items:center; gap:10px; margin-top:14px; font-size:.86rem; color:var(--text); cursor:pointer; }}
 .toggle input {{ width:16px; height:16px; accent-color:var(--primary); }}
@@ -4119,7 +4267,8 @@ async def configure_login(request: Request):
     if not isinstance(raw_pw, str) or len(raw_pw) > config_store.MAX_PASSWORD_LEN:
         _record_failed_login(client_ip, scope="login")
         return _apply_security_headers(JSONResponse({"detail": "Wrong password"}, status_code=403))
-    verified = await asyncio.to_thread(config_store.verify_wizard_password, raw_pw)
+    async with _AUTH_SEM:
+        verified = await asyncio.to_thread(config_store.verify_wizard_password, raw_pw)
     if not verified:
         _record_failed_login(client_ip, scope="login")
         logger.warning(f"Failed wizard login attempt from {client_ip}")
@@ -4158,7 +4307,8 @@ async def configure_claim(request: Request):
     if not isinstance(password, str):
         password = ""
 
-    ok, reason = await asyncio.to_thread(config_store.claim_wizard, password, raw_setup_token)
+    async with _AUTH_SEM:
+        ok, reason = await asyncio.to_thread(config_store.claim_wizard, password, raw_setup_token)
     if not ok:
         if reason == "already_claimed":
             _record_failed_login(client_ip, scope="claim")
@@ -4299,6 +4449,16 @@ async def configure_save(request: Request):
             )
 
         Config.apply_file_overrides()
+        try:
+            import gdrive as _gdrive_mod
+            _gdrive_mod.gdrive_client.clear_cache()
+        except Exception:
+            pass
+        try:
+            import metadata as _metadata_mod
+            _metadata_mod.clear_l1_cache()
+        except Exception:
+            pass
         new_tg_state = _tg_reconfigure_snapshot()
         needs_restart = new_tg_state != old_tg_state
 
@@ -4623,6 +4783,16 @@ async def configure_clear_cache(request: Request):
                 cache.conn.commit()
 
         from tg_client import tg_client_manager
+        try:
+            import gdrive as _gdrive_mod
+            _gdrive_mod.gdrive_client.clear_cache()
+        except Exception:
+            pass
+        try:
+            import metadata as _meta_mod
+            _meta_mod.clear_l1_cache()
+        except Exception:
+            pass
         reset_fn = getattr(tg_client_manager, "reset_index_state", None)
         if callable(reset_fn):
             reset_fn()
@@ -5619,6 +5789,16 @@ async def configure_import(request: Request):
                 JSONResponse({"ok": False, "detail": "Failed to write config file"}, status_code=500)
             )
         Config.apply_file_overrides()
+        try:
+            import gdrive as _gdrive_mod
+            _gdrive_mod.gdrive_client.clear_cache()
+        except Exception:
+            pass
+        try:
+            import metadata as _meta_mod
+            _meta_mod.clear_l1_cache()
+        except Exception:
+            pass
 
     return _apply_security_headers(
         JSONResponse({
@@ -5629,6 +5809,26 @@ async def configure_import(request: Request):
             "ignored_count": ignored_count,
         })
     )
+
+
+@router.post("/configure/test-rclone")
+async def configure_test_rclone(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+    try:
+        import gdrive as _gdrive_mod
+        res = await _gdrive_mod.gdrive_client.test_connection()
+        return _apply_security_headers(JSONResponse(res, status_code=200 if res.get("ok") else 502))
+    except Exception as e:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": _sanitize_error(e)}, status_code=500)
+        )
 
 
 def _get_channel_display_items() -> list[dict]:
@@ -5733,6 +5933,7 @@ def _mask_upload_session(session: Optional[dict]) -> Optional[dict]:
     raw_cf = out.pop("channel_filter", "")
     out.pop("chat_id", None)
     out.pop("last_split_key", None)
+    out.pop("undo_stack", None)
     raw_cidx = out.get("channel_index")
     cidx = _safe_int(raw_cidx, 0) if raw_cidx not in (None, "") else 0
     if cidx > 0:

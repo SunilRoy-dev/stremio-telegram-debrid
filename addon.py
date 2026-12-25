@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -19,14 +20,16 @@ with warnings.catch_warnings():
     except RuntimeError:
         asyncio.set_event_loop(asyncio.new_event_loop())
 
+import httpx
 import markupsafe
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import cache
 import config_store
+import gdrive
 import hls
 import metadata as meta_enricher
 import streaming
@@ -112,7 +115,7 @@ PAGE_SIZE = 100
 ADDON_VERSION = "1.0.0"
 
 _YEAR_ANY_RE = re.compile(r"(19\d{2}|20\d{2})")
-_VALID_CATALOG_IDS = {"tg-movies", "tg-series", "tg-recent", "tg-continue-movie", "tg-continue-series"}
+_VALID_CATALOG_IDS = {"tg-movies", "tg-series", "tg-recent", "tg-continue-movie", "tg-continue-series", "gdrive-movies", "gdrive-series"}
 _CHANNEL_CATALOG_ID_RE = re.compile(r"^tg-ch-(\d+)$")
 _RAW_CHAT_ID_IN_LABEL_RE = re.compile(r"-?\d{6,}")
 _MSG_IDS_PARAM_RE = re.compile(r"^\d+(?:,\d+)*$")
@@ -123,7 +126,7 @@ _PROFILE_PATH_RE = re.compile(
     r"^(?P<prefix>/[^/]+)?"
     r"/p/(?P<profile>[^/]+)"
     r"(?P<rest>/(?:manifest\.json|playlist\.m3u|(?:catalog|meta|subtitles|preview)/.+|"
-    r"stream/(?!file(?:/|$)|hls(?:/|$)|split(?:/|$)|zip(?:/|$)|subtitle(?:/|$))[^/]+/.+))$"
+    r"stream/(?!file(?:/|$)|hls(?:/|$)|split(?:/|$)|zip(?:/|$)|subtitle(?:/|$)|gdrive(?:/|$)|gdrive-sub(?:/|$))[^/]+/.+))$"
 )
 _RESERVED_PATH_PREFIXES = frozenset({
     "/p", "/configure", "/health", "/status", "/stream", "/catalog", "/meta", "/subtitles", "/preview",
@@ -179,7 +182,8 @@ class _ProfilePathMiddleware:
 
 
 def _addon_url() -> str:
-    return (getattr(Config, "ADDON_URL", "") or "").strip().rstrip("/")
+    from config import get_effective_addon_url
+    return get_effective_addon_url()
 
 
 def _load_template(path: str):
@@ -222,12 +226,20 @@ _CF_PROXY_STREAM_PREFIXES = (
     "/stream/zip/",
     "/stream/subtitle/",
     "/stream/hls/",
+    "/stream/gdrive/",
+    "/stream/gdrive-sub/",
 )
 
 
 def _is_cf_proxy_stream_path(path: str) -> bool:
-    if not isinstance(path, str) or ".." in path or "\\" in path or "\x00" in path:
+    if not isinstance(path, str) or "\\" in path or "\x00" in path:
         return False
+    for seg in path.split("/"):
+        if seg in (".", ".."):
+            return False
+        dec = urllib.parse.unquote(seg)
+        if dec in (".", "..") or "\\" in dec or "\x00" in dec:
+            return False
     return path.startswith(_CF_PROXY_STREAM_PREFIXES)
 
 
@@ -1273,15 +1285,24 @@ async def lifespan(app: FastAPI):
         if _finalizer_task and not _finalizer_task.done():
             _finalizer_task.cancel()
             _finalizer_task = None
-        for task in list(_background_tasks):
-            if not task.done():
-                task.cancel()
+        pending_bg = [t for t in list(_background_tasks) if not t.done()]
+        for task in pending_bg:
+            task.cancel()
+        if pending_bg:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending_bg, return_exceptions=True), timeout=3.0)
+            except Exception:
+                pass
         close_sessions = getattr(hls, "close_all_sessions", None)
         if callable(close_sessions):
             try:
                 await close_sessions()
             except Exception as e:
                 logger.debug(f"HLS shutdown error: {e}")
+        try:
+            await gdrive.gdrive_client.close()
+        except Exception as e:
+            logger.debug(f"GDrive shutdown error: {e}")
         await meta_enricher.close_client()
         await tg_client_manager.stop()
         cache.close()
@@ -1353,17 +1374,29 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 @app.middleware("http")
 async def addon_middleware(request: Request, call_next):
-    # Only honor ?internal=1 for genuine direct loopback requests (no reverse-proxy headers)
-    is_internal = (
-        request.query_params.get("internal") == "1"
-        and request.client is not None
-        and request.client.host in ("127.0.0.1", "::1")
-        and not request.headers.get("x-forwarded-for")
-        and not request.headers.get("x-real-ip")
-    )
     path = request.url.path
     if _is_cf_proxy_stream_path(path) and _has_valid_cf_proxy_secret(request):
         request.state.cf_proxy_authed = True
+    # Only honor internal requests via per-process token or direct proxy-free loopback
+    is_loopback = request.client is not None and request.client.host in ("127.0.0.1", "::1")
+    tok = request.query_params.get("internal_token", "")
+    if tok and is_loopback and not getattr(request.state, "cf_proxy_authed", False):
+        from config import get_internal_request_token
+        is_internal = hmac.compare_digest(tok.encode("utf-8"), get_internal_request_token().encode("utf-8"))
+    else:
+        is_internal = (
+            request.query_params.get("internal") == "1"
+            and is_loopback
+            and not getattr(request.state, "cf_proxy_authed", False)
+            and not any(
+                request.headers.get(h)
+                for h in (
+                    "x-forwarded-for", "x-real-ip", "cf-connecting-ip", "cf-ray",
+                    "true-client-ip", "forwarded", "x-forwarded-proto", "x-forwarded-host",
+                )
+            )
+        )
+    request.state.is_internal = is_internal
     if Config.RATE_LIMIT_ENABLED and not is_internal:
         bucket = None
         if (
@@ -1372,11 +1405,14 @@ async def addon_middleware(request: Request, call_next):
             or "/stream/zip/" in path
             or "/stream/subtitle/" in path
             or "/stream/hls/" in path
+            or "/stream/gdrive/" in path
+            or "/stream/gdrive-sub/" in path
         ):
             bucket = "stream"
         elif (
             path == "/playlist.m3u"
             or path.endswith("/playlist.m3u")
+            or "/preview/" in path
             or (
                 path.endswith(".json")
                 and (
@@ -1411,6 +1447,8 @@ async def addon_middleware(request: Request, call_next):
         if path.endswith((".m3u8", ".vtt")) or path.endswith(("/chapters.json", "/info.json")):
             response.headers.setdefault("Cache-Control", "no-cache")
             response.headers.setdefault("Access-Control-Allow-Origin", "*")
+    if path.startswith("/configure") and "access-control-allow-origin" in response.headers:
+        del response.headers["access-control-allow-origin"]
     if path.endswith(".json") and (
         path.endswith("/manifest.json")
         or "/catalog/" in path
@@ -1483,8 +1521,27 @@ def get_manifest(profile: str = ""):
                     "extra": [{"name": "genre", "options": CATALOG_GENRE_OPTIONS}, {"name": "search"}, {"name": "skip"}],
                 })
 
+    meta_prefixes = ["tgfile_", "tgshow_"]
     stream_prefixes = ["tgfile_", "tt"]
     sub_prefixes = ["tgfile_", "tt"]
+    if gdrive.is_gdrive_enabled():
+        catalogs.extend([
+            {
+                "id": "gdrive-movies",
+                "type": "movie",
+                "name": "Google Drive Movies (rclone)",
+                "extra": [{"name": "search"}, {"name": "skip"}],
+            },
+            {
+                "id": "gdrive-series",
+                "type": "series",
+                "name": "Google Drive Series (rclone)",
+                "extra": [{"name": "search"}, {"name": "skip"}],
+            },
+        ])
+        meta_prefixes.append("gdrive_")
+        stream_prefixes.append("gdrive_")
+        sub_prefixes.append("gdrive_")
     if bool(getattr(Config, "ENABLE_ANIME_KITSU", False)):
         anime_prefixes = ["kitsu:", "anilist:", "mal:"]
         stream_prefixes.extend(anime_prefixes)
@@ -1508,13 +1565,13 @@ def get_manifest(profile: str = ""):
         "version": ADDON_VERSION,
         "name": manifest_name,
         "description": (
-            "Personal Telegram streaming proxy with catalogs, TMDB posters, genre rows, "
-            "Continue Watching and split-file stitching. For educational & personal testing only."
+            "Personal Telegram & self-hosted rclone Google Drive streaming proxy with catalogs, TMDB posters, "
+            "genre rows, Continue Watching and split-file stitching. For educational & personal testing only."
         ),
         "logo": "https://upload.wikimedia.org/wikipedia/commons/8/82/Telegram_logo.svg",
         "resources": [
             {"name": "catalog", "types": ["movie", "series"]},
-            {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["tgfile_", "tgshow_"]},
+            {"name": "meta", "types": ["movie", "series"], "idPrefixes": meta_prefixes},
             {"name": "stream", "types": ["movie", "series"], "idPrefixes": stream_prefixes},
             {"name": "subtitles", "types": ["movie", "series"], "idPrefixes": sub_prefixes},
         ],
@@ -1549,6 +1606,7 @@ async def health_check():
         "telegram_flood_wait_seconds": wait_s,
         "telegram_alert": _safe_user_friendly_alert(),
         "bandwidth": _safe_monthly_bandwidth(),
+        "gdrive": gdrive.gdrive_client.get_status(),
         "hls_available": hls.is_available(),
         "ffmpeg_available": ffmpeg_avail,
         "effective_rpc_gap": backoff["effective_rpc_gap"],
@@ -1604,6 +1662,7 @@ async def status_endpoint(api_key: str = ""):
         "status": "degraded" if degraded else "ok",
         "version": ADDON_VERSION,
         "configured": configured,
+        "gdrive": gdrive.gdrive_client.get_status(),
         "hls_available": hls.is_available(),
         "ffmpeg_available": bool(hls_stats.get("ffmpeg_available", hls.is_available())),
         "rate_limit_enabled": bool(Config.RATE_LIMIT_ENABLED),
@@ -1626,7 +1685,7 @@ async def status_endpoint(api_key: str = ""):
 
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def landing(request: Request):
-    api_key = request.query_params.get("api_key", "")
+    api_key = request.query_params.get("api_key", "") if Config.API_KEY else ""
     base_url = _addon_url()
     if api_key:
         manifest_url = f"{base_url}/{urllib.parse.quote(api_key, safe='')}/manifest.json"
@@ -1640,12 +1699,19 @@ async def landing(request: Request):
         escaped_api_key = markupsafe.escape(api_key)
         api_key_section = f"""
         <div class="url-section" style="margin-bottom: 16px;">
-            <div class="section-title">Enter API Key</div>
+            <label class="section-title" for="apiKeyInput">Enter API Key</label>
             <div class="input-group">
-                <input class="url-box" id="apiKeyInput" type="text" placeholder="Enter your API Key..." value="{escaped_api_key}" oninput="updateManifestUrl()">
+                <input class="url-box" id="apiKeyInput" type="password" autocomplete="off" spellcheck="false" aria-label="Addon API key" placeholder="Enter your API Key..." value="{escaped_api_key}">
+                <button class="copy-btn" type="button" id="toggleApiKeyBtn" aria-label="Show or hide API key">Show</button>
             </div>
         </div>
         """
+
+    wizard_nav_html = (
+        '<a href="/configure" class="btn-config">⚙️ Configure</a>'
+        if not getattr(Config, "DISABLE_WIZARD", False)
+        else ""
+    )
 
     tpl = _load_template(LANDING_TEMPLATE_PATH)
     if tpl is None:
@@ -1654,12 +1720,20 @@ async def landing(request: Request):
     addon_url_js = _js_safe_json(base_url)
     html = tpl.safe_substitute(
         api_key_section=api_key_section,
+        wizard_nav_html=wizard_nav_html,
         escaped_manifest_url=markupsafe.escape(manifest_url),
         escaped_stremio_url=markupsafe.escape(manifest_url.replace("http://", "").replace("https://", "")),
         escaped_web_stremio_url=markupsafe.escape(web_stremio_url),
         addon_url_js=addon_url_js,
     )
-    return HTMLResponse(content=html)
+    return HTMLResponse(
+        content=html,
+        headers={
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.api_route("/manifest.json", methods=["GET", "HEAD"])
@@ -1742,7 +1816,9 @@ async def playlist_m3u(request: Request, api_key: str = ""):
             sort_date = max(msg_date_epoch(p) for p in parts)
             sort_id = max(int(getattr(p, "id", 0) or 0) for p in parts)
             ids = ",".join(str(p.id) for p in parts)
-            safe_chat = urllib.parse.quote(str(first_msg.chat.id), safe="")
+            raw_chat_id = str(first_msg.chat.id)
+            part2_id = parts[1].id if len(parts) >= 2 else None
+            safe_chat = urllib.parse.quote(raw_chat_id, safe="")
             safe_ids = urllib.parse.quote(ids, safe=",")
             is_split = True
         else:
@@ -1754,7 +1830,9 @@ async def playlist_m3u(request: Request, api_key: str = ""):
             tag = lookup_tag_in_map(tags_map, msg.chat.id, msg.id) or {}
             sort_date = msg_date_epoch(msg)
             sort_id = int(getattr(msg, "id", 0) or 0)
-            safe_chat = urllib.parse.quote(str(msg.chat.id), safe="")
+            raw_chat_id = str(msg.chat.id)
+            part2_id = None
+            safe_chat = urllib.parse.quote(raw_chat_id, safe="")
             safe_ids = str(msg.id)
             is_split = False
 
@@ -1791,17 +1869,53 @@ async def playlist_m3u(request: Request, api_key: str = ""):
 
         qs = stream_qs(actual_key, media_type, profile=profile)
         if is_split:
-            if hls_ready:
+            is_raw_bin = bool(re.search(r"\.\d{3,4}$", raw_name))
+            cached_probe = (
+                cache.cache_get("split_probe", f"{raw_chat_id}:{part2_id}")
+                if (not is_raw_bin and part2_id is not None)
+                else None
+            )
+            can_hls = (
+                hls_ready
+                and not is_raw_bin
+                and isinstance(cached_probe, dict)
+                and bool(cached_probe.get("is_container"))
+            )
+            if can_hls:
                 stream_url = f"{base_url}/stream/hls/{safe_chat}/{safe_ids}/playlist.m3u8{qs}"
             else:
                 stream_url = f"{base_url}/stream/split/{safe_chat}/{safe_ids}/{urllib.parse.quote(raw_name, safe='')}{qs}"
         else:
             stream_url = f"{base_url}/stream/file/{safe_chat}/{safe_ids}/{urllib.parse.quote(raw_name, safe='')}{qs}"
 
+        if str(getattr(Config, "CF_STREAM_MODE", "off") or "off").strip().lower() == "cloudflare":
+            from catalog import sign_cf_stream_url
+            signed_m3u_url = sign_cf_stream_url(stream_url)
+            if signed_m3u_url:
+                stream_url = signed_m3u_url
+
         safe_title = _sanitize_m3u_field(disp_title) or f"Video {safe_ids}"
         safe_group = _sanitize_m3u_field(group_title, max_len=64) or "Movies"
         safe_url = re.sub(r"[\r\n\x00]+", "", stream_url)
         entries.append((sort_date, sort_id, safe_title, safe_group, safe_url))
+
+    if gdrive.is_gdrive_enabled():
+        try:
+            gd_videos = await gdrive.gdrive_client.get_videos()
+            gd_qs = f"?api_key={urllib.parse.quote(actual_key, safe='')}" if actual_key else ""
+            cf_only = str(getattr(Config, "CF_STREAM_MODE", "off") or "off").strip().lower() == "cloudflare"
+            from catalog import sign_cf_stream_url
+            for v in gd_videos[:200]:
+                v_url = f"{base_url}/stream/gdrive/rclone/{v['id']}/{urllib.parse.quote(v['name'], safe='')}{gd_qs}"
+                if cf_only:
+                    signed_v = sign_cf_stream_url(v_url)
+                    if signed_v:
+                        v_url = signed_v
+                v_title = _sanitize_m3u_field(v.get("title") or v["name"]) or v["id"]
+                v_group = "GDrive Series" if v.get("media_type") == "series" else "GDrive Movies"
+                entries.append((0, 0, v_title, v_group, re.sub(r"[\r\n\x00]+", "", v_url)))
+        except Exception:
+            pass
 
     entries.sort(key=lambda e: (e[0], e[1]), reverse=True)
     lines = ["#EXTM3U"]
@@ -1830,6 +1944,81 @@ async def get_logo():
 async def get_banner():
     path = os.path.join(BASE_DIR, "stremio_telegram_banner.png")
     return FileResponse(path, headers={"Cache-Control": "public, max-age=86400"}) if os.path.exists(path) else Response(status_code=404)
+
+
+@app.get("/preview/gdrive/{file_id}", response_class=HTMLResponse)
+@app.get("/{api_key}/preview/gdrive/{file_id}", response_class=HTMLResponse)
+async def preview_gdrive_player(file_id: str, request: Request, api_key: str = ""):
+    actual_key = api_key or request.query_params.get("api_key", "")
+    if Config.API_KEY and not _keys_equal(actual_key, Config.API_KEY):
+        raise HTTPException(status_code=403, detail="Unauthorized: Invalid API Key")
+    if not gdrive.is_gdrive_enabled():
+        raise HTTPException(status_code=404, detail="Google Drive rclone is not enabled")
+    entry = await gdrive.gdrive_client.get_file_by_id(file_id)
+    if not entry or entry.get("kind") != "video":
+        raise HTTPException(status_code=404, detail="Google Drive file not found")
+    tpl = _load_template(PLAYER_TEMPLATE_PATH)
+    if tpl is None:
+        raise HTTPException(status_code=500, detail="Player template unavailable")
+    profile = _request_profile(request)
+    qs_api = stream_qs(actual_key, profile=profile)
+    safe_fn = urllib.parse.quote(entry["name"], safe="")
+    direct_url = f"/stream/gdrive/rclone/{entry['id']}/{safe_fn}{qs_api}"
+    subs = await gdrive.gdrive_client.find_subtitles_for_video(entry)
+    sub_items = [
+        {
+            "label": f"{(s.get('lang') or 'und').upper()} ({s['name']})",
+            "lang": s.get("lang") or "und",
+            "url": f"/stream/gdrive-sub/rclone/{s['id']}/{urllib.parse.quote(s['name'], safe='')}{qs_api}",
+        }
+        for s in subs
+    ]
+    base_url = _addon_url()
+    copy_url = f"{base_url}{direct_url}" if base_url else direct_url
+    badges_list = [("badge", "GDrive")]
+    if entry.get("resolution") and entry["resolution"] != "Unknown":
+        badges_list.append(("badge", entry["resolution"]))
+    if entry.get("ext"):
+        badges_list.append(("badge", entry["ext"]))
+    if entry.get("size_str"):
+        badges_list.append(("badge", entry["size_str"]))
+    badges_html = "".join(
+        f'<span class="{cls}">{markupsafe.escape(lbl)}</span>' for cls, lbl in badges_list
+    )
+    player_cfg = {
+        "title": entry.get("title") or entry["name"],
+        "hlsAvailable": False,
+        "hlsSupported": False,
+        "hlsMasterUrl": "",
+        "hlsPlaylistUrl": "",
+        "infoUrl": "",
+        "chaptersUrl": "",
+        "streamCopyUrl": copy_url,
+        "stremioUrl": f"stremio:///detail/{entry.get('media_type', 'movie')}/{entry['id']}",
+        "directUrls": [{"label": "Google Drive Stream", "url": direct_url}],
+        "companionSubtitles": sub_items,
+        "audioTracks": [],
+        "chapters": [],
+        "resolution": entry.get("resolution") or "",
+        "sizeLabel": entry.get("size_str") or "",
+        "resumeKey": f"preview:gdrive:{entry['id']}",
+        "upNextUrl": "",
+        "upNextLabel": "",
+    }
+    direct_links_html = f'<a class="btn" href="{markupsafe.escape(direct_url)}">Direct Stream ({markupsafe.escape(entry.get("size_str") or "GDrive")})</a>'
+    html = tpl.safe_substitute(
+        escaped_title=markupsafe.escape(entry.get("title") or entry["name"]),
+        escaped_subtitle=markupsafe.escape(entry["name"]),
+        badges_html=badges_html,
+        warning_hidden="hidden",
+        warning_html="",
+        escaped_up_next_url="#",
+        up_next_hidden="hidden",
+        escaped_up_next_label="Up Next",
+        direct_links_html=direct_links_html,
+        config_json=_js_safe_json(player_cfg),
+    )
+    return HTMLResponse(content=html, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
 @app.get("/preview/{chat_id}/{message_ids}", response_class=HTMLResponse)
@@ -1901,8 +2090,16 @@ async def preview_player(chat_id: str, message_ids: str, request: Request, api_k
 
     base_url = _addon_url()
     stremio_meta_id = f"tgfile_split_{chat_id}_{message_ids}" if len(ordered) > 1 else f"tgfile_{chat_id}_{message_ids}"
-    stremio_url = f"stremio:///detail/movie/{urllib.parse.quote(stremio_meta_id, safe='')}"
-    copy_url = f"{base_url}{hls_master_url or hls_playlist_url or (direct_urls[0]['url'] if direct_urls else '')}" if base_url else ""
+    ps_p, pe_p = parse_season_episode(display_title)
+    stremio_kind = "series" if (ps_p is not None and pe_p is not None) else "movie"
+    stremio_url = f"stremio:///detail/{stremio_kind}/{urllib.parse.quote(stremio_meta_id, safe='')}"
+    raw_copy_url = f"{base_url}{hls_master_url or hls_playlist_url or (direct_urls[0]['url'] if direct_urls else '')}" if base_url else ""
+    if raw_copy_url and str(getattr(Config, "CF_STREAM_MODE", "off") or "off").strip().lower() == "cloudflare":
+        from catalog import sign_cf_stream_url
+        signed_copy = sign_cf_stream_url(raw_copy_url)
+        copy_url = signed_copy or raw_copy_url
+    else:
+        copy_url = raw_copy_url
 
     badges_list = []
     if diag["vcodec"]:
@@ -2411,6 +2608,67 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
         metas = build_continue_metas(kind, logo_url, profile=profile)
         return {"metas": metas[skip:skip + PAGE_SIZE], "cacheMaxAge": 0}
 
+    if catalog_id in ("gdrive-movies", "gdrive-series"):
+        if not gdrive.is_gdrive_enabled():
+            return {"metas": [], "cacheMaxAge": 0}
+        want_type = "series" if catalog_id == "gdrive-series" else "movie"
+        if type != want_type:
+            return {"metas": [], "cacheMaxAge": 0}
+        videos = await gdrive.gdrive_client.get_videos(media_type=want_type, query=query)
+        metas = []
+        if want_type == "series":
+            grouped = {}
+            for v in videos:
+                skey = ((v.get("show_dir") or v.get("dir_path") or "").lower(), (v.get("title") or "").strip().lower())
+                if not skey[1]:
+                    skey = (skey[0], v["id"])
+                grouped.setdefault(skey, []).append(v)
+            group_list = []
+            for (_, _), eps in grouped.items():
+                rep = eps[0]
+                show_name = rep.get("title") or rep["name"]
+                cached_m = _lookup_cached_gdrive_meta(show_name, "series", rep.get("year"))
+                desc = (cached_m.get("description") or "").strip() or f"Google Drive (rclone) · {len(eps)} episode(s)"
+                meta_obj = {
+                    "id": rep["id"],
+                    "type": "series",
+                    "name": cached_m.get("name") or show_name,
+                    "description": desc,
+                }
+                yr = cached_m.get("year") or rep.get("year")
+                if yr:
+                    meta_obj["releaseInfo"] = str(yr)
+                poster = cached_m.get("poster") or logo_url
+                if poster:
+                    meta_obj["poster"] = poster
+                if cached_m.get("genres"):
+                    meta_obj["genres"] = cached_m["genres"]
+                group_list.append(meta_obj)
+            group_list.sort(key=lambda m: (m.get("name") or "").lower())
+            return {"metas": group_list[skip:skip + PAGE_SIZE], "cacheMaxAge": 0}
+
+        for v in videos[skip:skip + PAGE_SIZE]:
+            v_title = v.get("title") or v["name"]
+            cached_m = _lookup_cached_gdrive_meta(v_title, "movie", v.get("year"))
+            desc_bits = [x for x in (v.get("resolution"), v.get("ext"), v.get("size_str")) if x and x != "Unknown"]
+            base_desc = " · ".join(["Google Drive (rclone)"] + desc_bits)
+            meta_obj = {
+                "id": v["id"],
+                "type": want_type,
+                "name": cached_m.get("name") or v_title,
+                "description": (cached_m.get("description") or "").strip() or base_desc,
+            }
+            yr = cached_m.get("year") or v.get("year")
+            if yr:
+                meta_obj["releaseInfo"] = str(yr)
+            poster = cached_m.get("poster") or logo_url
+            if poster:
+                meta_obj["poster"] = poster
+            if cached_m.get("genres"):
+                meta_obj["genres"] = cached_m["genres"]
+            metas.append(meta_obj)
+        return {"metas": metas, "cacheMaxAge": 0}
+
     is_recent = catalog_id == "tg-recent"
     if is_recent and type != "movie":
         return {"metas": [], "cacheMaxAge": 0}
@@ -2608,7 +2866,54 @@ async def catalog_handler(request: Request, type: str, catalog_id: str, extra: s
 @app.get("/{api_key}/meta/{type}/{meta_id:path}.json", dependencies=[Depends(verify_api_key)])
 async def meta_handler(type: str, meta_id: str, request: Request = None, api_key: str = ""):
     _ = _request_profile(request)
-    if type not in ("movie", "series") or not (meta_id.startswith("tgfile_") or meta_id.startswith("tgshow_")):
+    if type not in ("movie", "series"):
+        return {"meta": {}}
+    if meta_id.startswith("gdrive_"):
+        if not gdrive.is_gdrive_enabled():
+            return {"meta": {}}
+        entry = await gdrive.gdrive_client.get_file_by_id(meta_id)
+        if not entry or entry.get("kind") != "video":
+            return {"meta": {}}
+        base_url = _addon_url()
+        logo_url = f"{base_url}/stremio_telegram_logo.png" if base_url else None
+        desc_bits = [x for x in (entry.get("resolution"), entry.get("ext"), entry.get("size_str")) if x and x != "Unknown"]
+        meta_obj = {
+            "id": entry["id"],
+            "type": type,
+            "name": entry.get("title") or entry["name"],
+            "description": " · ".join(["Google Drive (rclone)", entry["name"]] + desc_bits),
+        }
+        if entry.get("year"):
+            meta_obj["releaseInfo"] = str(entry["year"])
+        if logo_url:
+            meta_obj["poster"] = logo_url
+        if type == "series":
+            all_series = await gdrive.gdrive_client.get_videos(media_type="series")
+            show_title_key = (entry.get("title") or "").strip().lower()
+            entry_show_dir = entry.get("show_dir") or entry.get("dir_path") or ""
+            siblings = [
+                v for v in all_series
+                if (v.get("show_dir") or v.get("dir_path") or "") == entry_show_dir
+                and ((v.get("title") or "").strip().lower() == show_title_key or not show_title_key)
+            ]
+            if not siblings:
+                siblings = [entry]
+            siblings.sort(key=lambda v: (
+                v.get("season") if v.get("season") is not None else 1,
+                v.get("episode") if v.get("episode") is not None else 1,
+                v.get("name") or "",
+            ))
+            meta_obj["videos"] = [
+                {
+                    "id": v["id"],
+                    "title": v["name"],
+                    "season": v.get("season") if v.get("season") is not None else 1,
+                    "episode": v.get("episode") if v.get("episode") is not None else 1,
+                }
+                for v in siblings
+            ]
+        return {"meta": meta_obj, "cacheMaxAge": 0}
+    if not (meta_id.startswith("tgfile_") or meta_id.startswith("tgshow_")):
         return {"meta": {}}
 
     try:
@@ -3494,6 +3799,15 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
         return {"streams": []}
     profile = _request_profile(request)
 
+    if stream_id.startswith("gdrive_"):
+        if not gdrive.is_gdrive_enabled():
+            return {"streams": [], "cacheMaxAge": 0}
+        entry = await gdrive.gdrive_client.get_file_by_id(stream_id)
+        if not entry or entry.get("kind") != "video":
+            return {"streams": [], "cacheMaxAge": 0}
+        streams = _build_gdrive_stream_entries([entry], actual_key)
+        return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
+
     if stream_id.startswith("tgfile_"):
         try:
             streams = await _handle_direct_tgfile_stream(stream_id, type, actual_key, profile=profile)
@@ -3538,7 +3852,18 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     skip_match_check=True,
                 )
                 if tag_streams:
-                    return {"streams": apply_cf_stream_mode(tag_streams), "cacheMaxAge": 0}
+                    out_streams = list(tag_streams)
+                    if gdrive.is_gdrive_enabled():
+                        try:
+                            gd_extra = await gdrive.gdrive_client.match_title(
+                                tag_title or tag_local_msgs[0].caption or "",
+                                year=tag_year, season=season, episode=episode, media_type=type,
+                            )
+                            if gd_extra:
+                                out_streams.extend(await _build_gdrive_stream_entries_with_subs(gd_extra, actual_key, profile=profile))
+                        except Exception as gd_err:
+                            logger.warning(f"rclone Google Drive match failed for {anime_key}: {type(gd_err).__name__}")
+                    return {"streams": apply_cf_stream_mode(out_streams), "cacheMaxAge": 0}
 
             ov_rows = _call_override_list_for_anime(provider, ext_id, type)
             ov_matches, ov_local_msgs = _find_local_override_messages_for_rows(ov_rows)
@@ -3562,7 +3887,17 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     abs_episode=episode,
                 )
                 if ov_streams:
-                    return {"streams": apply_cf_stream_mode(ov_streams), "cacheMaxAge": 0}
+                    out_streams = list(ov_streams)
+                    if gdrive.is_gdrive_enabled() and ov_title:
+                        try:
+                            gd_extra = await gdrive.gdrive_client.match_title(
+                                ov_title, year=ov_year, season=season, episode=episode, media_type=type,
+                            )
+                            if gd_extra:
+                                out_streams.extend(await _build_gdrive_stream_entries_with_subs(gd_extra, actual_key, profile=profile))
+                        except Exception as gd_err:
+                            logger.warning(f"rclone Google Drive match failed for {anime_key}: {type(gd_err).__name__}")
+                    return {"streams": apply_cf_stream_mode(out_streams), "cacheMaxAge": 0}
 
             meta = await _call_get_anime_meta(provider, ext_id, type)
             movie_name = str(meta.get("name") or meta.get("title") or "").strip()
@@ -3628,6 +3963,17 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                                 tg_results_flat.append(msg)
 
                 if not tg_results_flat:
+                    if gdrive.is_gdrive_enabled() and movie_name:
+                        try:
+                            gd_fb = await gdrive.gdrive_client.match_title(
+                                movie_name, year=year, season=eff_season, episode=episode,
+                                media_type=type, alt_titles=alt_titles or None, abs_episode=abs_ep,
+                            )
+                            if gd_fb:
+                                gd_streams = await _build_gdrive_stream_entries_with_subs(gd_fb, actual_key, profile=profile)
+                                return {"streams": apply_cf_stream_mode(gd_streams), "cacheMaxAge": 0}
+                        except Exception as gd_err:
+                            logger.warning(f"rclone Google Drive fallback failed for {anime_key}: {type(gd_err).__name__}")
                     if fatal_auth:
                         return _cooldown_response(300, {"streams": []}, kind="fatal")
                     if bw_cap:
@@ -3652,6 +3998,18 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     alt_titles=alt_titles,
                     abs_episode=abs_ep,
                 )
+                if gdrive.is_gdrive_enabled() and movie_name:
+                    try:
+                        gd_matches = await gdrive.gdrive_client.match_title(
+                            movie_name, year=year, season=eff_season, episode=episode,
+                            media_type=type, alt_titles=alt_titles or None, abs_episode=abs_ep,
+                        )
+                        if gd_matches:
+                            streams = list(streams) + await _build_gdrive_stream_entries_with_subs(
+                                gd_matches, actual_key, profile=profile
+                            )
+                    except Exception as gd_err:
+                        logger.warning(f"rclone Google Drive match failed for {anime_key}: {type(gd_err).__name__}")
                 return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
         except Exception as e:
             if _is_tg_cooldown_error(e):
@@ -3693,7 +4051,18 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     skip_match_check=True,
                 )
                 if tag_streams:
-                    return {"streams": apply_cf_stream_mode(tag_streams), "cacheMaxAge": 0}
+                    out_streams = list(tag_streams)
+                    if gdrive.is_gdrive_enabled():
+                        try:
+                            gd_extra = await gdrive.gdrive_client.match_title(
+                                tag_title or tag_local_msgs[0].caption or "",
+                                year=tag_year, season=season, episode=episode, media_type=type,
+                            )
+                            if gd_extra:
+                                out_streams.extend(await _build_gdrive_stream_entries_with_subs(gd_extra, actual_key, profile=profile))
+                        except Exception as gd_err:
+                            logger.warning(f"rclone Google Drive match failed for {tvdb_key}: {type(gd_err).__name__}")
+                    return {"streams": apply_cf_stream_mode(out_streams), "cacheMaxAge": 0}
 
             meta = await _call_get_tvdb_meta(tvdb_num, type)
             imdb_id = str(meta.get("imdb_id") or "").strip()
@@ -3794,6 +4163,17 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                                 tg_results_flat.append(msg)
 
                 if not tg_results_flat:
+                    if gdrive.is_gdrive_enabled() and movie_name:
+                        try:
+                            gd_fb = await gdrive.gdrive_client.match_title(
+                                movie_name, year=year, season=eff_season, episode=episode,
+                                media_type=type, alt_titles=alt_titles or None,
+                            )
+                            if gd_fb:
+                                gd_streams = await _build_gdrive_stream_entries_with_subs(gd_fb, actual_key, profile=profile)
+                                return {"streams": apply_cf_stream_mode(gd_streams), "cacheMaxAge": 0}
+                        except Exception as gd_err:
+                            logger.warning(f"rclone Google Drive fallback failed for {tvdb_key}: {type(gd_err).__name__}")
                     if fatal_auth:
                         return _cooldown_response(300, {"streams": []}, kind="fatal")
                     if bw_cap:
@@ -3817,6 +4197,18 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     profile=profile,
                     alt_titles=alt_titles,
                 )
+                if gdrive.is_gdrive_enabled() and movie_name:
+                    try:
+                        gd_matches = await gdrive.gdrive_client.match_title(
+                            movie_name, year=year, season=eff_season, episode=episode,
+                            media_type=type, alt_titles=alt_titles or None,
+                        )
+                        if gd_matches:
+                            streams = list(streams) + await _build_gdrive_stream_entries_with_subs(
+                                gd_matches, actual_key, profile=profile
+                            )
+                    except Exception as gd_err:
+                        logger.warning(f"rclone Google Drive match failed for {tvdb_key}: {type(gd_err).__name__}")
                 return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
         except Exception as e:
             if _is_tg_cooldown_error(e):
@@ -3857,7 +4249,18 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     skip_match_check=True,
                 )
                 if tag_streams:
-                    return {"streams": apply_cf_stream_mode(tag_streams), "cacheMaxAge": 0}
+                    out_streams = list(tag_streams)
+                    if gdrive.is_gdrive_enabled():
+                        try:
+                            gd_extra = await gdrive.gdrive_client.match_title(
+                                tag_title or tag_local_msgs[0].caption or "",
+                                year=tag_year, season=season, episode=episode, media_type=type,
+                            )
+                            if gd_extra:
+                                out_streams.extend(await _build_gdrive_stream_entries_with_subs(gd_extra, actual_key, profile=profile))
+                        except Exception as gd_err:
+                            logger.warning(f"rclone Google Drive match failed for {imdb_id}: {type(gd_err).__name__}")
+                    return {"streams": apply_cf_stream_mode(out_streams), "cacheMaxAge": 0}
 
             ov_matches, ov_local_msgs = _find_local_override_messages(imdb_id, type)
             if ov_local_msgs:
@@ -3878,7 +4281,17 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     profile=profile,
                 )
                 if ov_streams:
-                    return {"streams": apply_cf_stream_mode(ov_streams), "cacheMaxAge": 0}
+                    out_streams = list(ov_streams)
+                    if gdrive.is_gdrive_enabled() and ov_title:
+                        try:
+                            gd_extra = await gdrive.gdrive_client.match_title(
+                                ov_title, year=ov_year, season=season, episode=episode, media_type=type,
+                            )
+                            if gd_extra:
+                                out_streams.extend(await _build_gdrive_stream_entries_with_subs(gd_extra, actual_key, profile=profile))
+                        except Exception as gd_err:
+                            logger.warning(f"rclone Google Drive match failed for {imdb_id}: {type(gd_err).__name__}")
+                    return {"streams": apply_cf_stream_mode(out_streams), "cacheMaxAge": 0}
 
             primary_prov = _meta_primary_provider_safe()
             fallback_prov = _meta_fallback_provider_safe()
@@ -3942,6 +4355,18 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                                 tg_results_flat.append(msg)
 
                 if not tg_results_flat:
+                    # Serve Google Drive backup streams during Telegram outages/cooldowns instead of failing with 503
+                    if gdrive.is_gdrive_enabled() and movie_name:
+                        try:
+                            gd_fb = await gdrive.gdrive_client.match_title(
+                                movie_name, year=year, season=season, episode=episode,
+                                media_type=type, alt_titles=alt_titles or None,
+                            )
+                            if gd_fb:
+                                gd_streams = await _build_gdrive_stream_entries_with_subs(gd_fb, actual_key, profile=profile)
+                                return {"streams": apply_cf_stream_mode(gd_streams), "cacheMaxAge": 0}
+                        except Exception as gd_err:
+                            logger.warning(f"rclone Google Drive fallback failed for {imdb_id}: {type(gd_err).__name__}")
                     if fatal_auth:
                         return _cooldown_response(300, {"streams": []}, kind="fatal")
                     if bw_cap:
@@ -3965,6 +4390,22 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                     profile=profile,
                     alt_titles=alt_titles or None,
                 )
+                if gdrive.is_gdrive_enabled() and movie_name:
+                    try:
+                        gd_matches = await gdrive.gdrive_client.match_title(
+                            movie_name,
+                            year=year,
+                            season=season,
+                            episode=episode,
+                            media_type=type,
+                            alt_titles=alt_titles or None,
+                        )
+                        if gd_matches:
+                            streams = list(streams) + await _build_gdrive_stream_entries_with_subs(
+                                gd_matches, actual_key, profile=profile
+                            )
+                    except Exception as gd_err:
+                        logger.warning(f"rclone Google Drive match failed for {imdb_id}: {type(gd_err).__name__}")
                 return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
 
         except Exception as e:
@@ -4016,6 +4457,27 @@ async def subtitles_handler(type: str, id_and_extra: str, request: Request, api_
     effective_extra = raw_extra_undec if raw_extra_undec is not None else raw_extra
 
     subtitles = []
+    if item_id.startswith("gdrive_"):
+        if gdrive.is_gdrive_enabled():
+            entry = await gdrive.gdrive_client.get_file_by_id(item_id)
+            if entry and entry.get("kind") == "video":
+                subs = await gdrive.gdrive_client.find_subtitles_for_video(entry)
+                base_url = _addon_url()
+                qs = f"?api_key={urllib.parse.quote(actual_key, safe='')}" if actual_key else ""
+                for s in subs:
+                    safe_fn = urllib.parse.quote(s["name"], safe="")
+                    sub_url = f"{base_url}/stream/gdrive-sub/rclone/{s['id']}/{safe_fn}{qs}"
+                    if str(getattr(Config, "CF_STREAM_MODE", "off") or "off").strip().lower() == "cloudflare":
+                        from catalog import sign_cf_stream_url
+                        signed = sign_cf_stream_url(sub_url)
+                        if signed:
+                            sub_url = signed
+                    subtitles.append({
+                        "id": s["id"],
+                        "url": sub_url,
+                        "lang": s.get("lang") or "und",
+                    })
+        return {"subtitles": subtitles, "cacheMaxAge": 0}
     if item_id.startswith("tgfile_"):
         try:
             base_id, zip_entry = item_id.split("//", 1) if "//" in item_id else (item_id, "")
@@ -4290,6 +4752,256 @@ async def subtitles_handler(type: str, id_and_extra: str, request: Request, api_
             logger.error(f"Failed to resolve subtitles for IMDb ID {item_id}: {e}")
 
     return {"subtitles": subtitles, "cacheMaxAge": 0}
+
+
+def _lookup_cached_gdrive_meta(title: str, mtype: str, year=None) -> dict:
+    """Zero-RPC cached metadata lookup (TMDB/Cinemeta/TVDB) to enrich GDrive posters/descriptions."""
+    if not title:
+        return {}
+    try:
+        lang = getattr(Config, "TMDB_LANGUAGE", "en-US") or "en-US"
+        hit, val = meta_enricher._get_cached_meta(title, mtype, year, lang)
+        if hit and isinstance(val, dict):
+            return val
+    except Exception:
+        pass
+    return {}
+
+
+def _build_gdrive_stream_entries(entries: list, actual_key: str = "", profile: str = "") -> list:
+    base_url = _addon_url()
+    qs_parts = []
+    if actual_key:
+        qs_parts.append(f"api_key={urllib.parse.quote(actual_key, safe='')}")
+    norm_prof = normalize_profile_safe(profile)
+    if norm_prof:
+        qs_parts.append(f"profile={urllib.parse.quote(norm_prof, safe='')}")
+    qs = ("?" + "&".join(qs_parts)) if qs_parts else ""
+    out = []
+    for entry in entries or []:
+        fn = entry["name"]
+        safe_fn = urllib.parse.quote(fn, safe="")
+        url = f"{base_url}/stream/gdrive/rclone/{entry['id']}/{safe_fn}{qs}"
+        res = entry.get("resolution") or ""
+        ext_low = str(entry.get("ext") or "").lower()
+        web_ready = ext_low in ("mp4", "m4v", "webm")
+        badge_bits = [x for x in (res, entry.get("ext"), entry.get("size_str")) if x and x != "Unknown"]
+        name_label = f"GDrive · {res}" if res and res != "Unknown" else "GDrive"
+        title_line = " · ".join(badge_bits) if badge_bits else "Google Drive (rclone)"
+        show_key = (entry.get("show_dir") or entry.get("dir_path") or "root") + ":" + (entry.get("title") or "").lower()
+        bh = behavior_hints(
+            fn,
+            int(entry.get("size") or 0),
+            binge_group=f"gdrive-{hashlib.sha256(show_key.encode('utf-8')).hexdigest()[:10]}",
+            not_web_ready=not web_ready,
+        )
+        preview_url = f"{base_url}/preview/gdrive/{entry['id']}{qs}" if base_url else ""
+        item = {
+            "name": name_label,
+            "title": f"{fn}\n[GDrive] {title_line}",
+            "url": url,
+            "behaviorHints": bh,
+        }
+        if preview_url:
+            item["previewUrl"] = preview_url
+        out.append(item)
+    return out
+
+
+async def _build_gdrive_stream_entries_with_subs(entries: list, actual_key: str = "", profile: str = "") -> list:
+    items = _build_gdrive_stream_entries(entries, actual_key, profile=profile)
+    base_url = _addon_url()
+    qs = f"?api_key={urllib.parse.quote(actual_key, safe='')}" if actual_key else ""
+    cf_only = str(getattr(Config, "CF_STREAM_MODE", "off") or "off").strip().lower() == "cloudflare"
+    from catalog import sign_cf_stream_url
+    for entry, item in zip(entries or [], items):
+        try:
+            subs = await gdrive.gdrive_client.find_subtitles_for_video(entry)
+            if subs:
+                sub_list = []
+                for s in subs:
+                    s_url = f"{base_url}/stream/gdrive-sub/rclone/{s['id']}/{urllib.parse.quote(s['name'], safe='')}{qs}"
+                    if cf_only:
+                        signed = sign_cf_stream_url(s_url)
+                        if signed:
+                            s_url = signed
+                    sub_list.append({"id": s["id"], "url": s_url, "lang": s.get("lang") or "und"})
+                item["subtitles"] = sub_list
+        except Exception:
+            pass
+    return items
+
+
+def _verify_stream_auth(request: Request, api_key: str = "") -> None:
+    if getattr(getattr(request, "state", None), "cf_proxy_authed", False):
+        return
+    actual_key = api_key or request.query_params.get("api_key", "")
+    if Config.API_KEY and not _keys_equal(actual_key, Config.API_KEY):
+        raise HTTPException(status_code=403, detail="Unauthorized")
+
+
+@app.api_route("/stream/gdrive/rclone/{file_id}/{filename}", methods=["GET", "HEAD"])
+@app.api_route("/{api_key}/stream/gdrive/rclone/{file_id}/{filename}", methods=["GET", "HEAD"])
+async def stream_gdrive_file(file_id: str, filename: str, request: Request, api_key: str = ""):
+    _verify_stream_auth(request, api_key)
+    is_internal = streaming.is_internal_request(request)
+    if not is_internal and request.method != "HEAD":
+        allowed, bw_info = streaming.check_bandwidth_cap()
+        if not allowed:
+            return streaming._bandwidth_exceeded_response(bw_info)
+    if not gdrive.is_gdrive_enabled():
+        raise HTTPException(status_code=404, detail="Google Drive rclone is not enabled")
+    entry = await gdrive.gdrive_client.get_file_by_id(file_id)
+    if not entry or entry.get("kind") != "video":
+        raise HTTPException(status_code=404, detail="Google Drive file not found")
+
+    upstream_url = gdrive.gdrive_client.build_upstream_url(entry["rel_path"])
+    fwd_headers = {"Accept-Encoding": "identity"}
+    for hdr in ("range", "if-range"):
+        val = request.headers.get(hdr)
+        if val:
+            fwd_headers[hdr] = val
+
+    try:
+        upstream = await gdrive.gdrive_client.send_safe_stream_request(
+            request.method, upstream_url, headers=fwd_headers
+        )
+    except BaseException as e:
+        if isinstance(e, (asyncio.CancelledError, KeyboardInterrupt)):
+            raise
+        logger.warning(f"rclone Google Drive upstream error for {file_id}: {gdrive._sanitize_upstream_error(e)}")
+        raise HTTPException(status_code=502, detail=gdrive._sanitize_upstream_error(e))
+
+    resp_headers = {
+        "Accept-Ranges": upstream.headers.get("accept-ranges", "bytes"),
+        "Cache-Control": "no-store",
+        "Content-Type": upstream.headers.get("content-type") or entry.get("mime") or "application/octet-stream",
+        "Content-Disposition": streaming.content_disposition(entry["name"]),
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
+        "X-Content-Type-Options": "nosniff",
+    }
+    for hdr in ("content-length", "content-range", "etag", "last-modified"):
+        val = upstream.headers.get(hdr)
+        if val is not None:
+            resp_headers[hdr.title()] = val
+
+    status_code = upstream.status_code
+    if request.method == "HEAD":
+        try:
+            await upstream.aclose()
+        finally:
+            pass
+        return Response(status_code=status_code, headers=resp_headers)
+
+    if status_code not in (200, 206, 416):
+        await upstream.aclose()
+        raise HTTPException(status_code=502 if status_code >= 500 else status_code, detail="Upstream rclone error")
+
+    is_ok_stream = 200 <= status_code < 300
+    if is_ok_stream:
+        profile = str(request.query_params.get("profile", "") or getattr(request.state, "profile", "") or "").strip()[:64]
+        start_pos = 0
+        cr_hdr = upstream.headers.get("content-range", "")
+        if cr_hdr.startswith("bytes "):
+            try:
+                start_pos = max(0, int(cr_hdr[6:].split("-", 1)[0]))
+            except (ValueError, IndexError):
+                start_pos = 0
+        streaming.record_play(
+            request,
+            f"gdrive:{file_id}",
+            file_id,
+            entry["name"],
+            int(entry.get("size") or 0),
+            start_pos,
+            profile=profile,
+        )
+
+    async def _body_iter():
+        try:
+            async for chunk in upstream.aiter_bytes(chunk_size=65536):
+                if chunk:
+                    if not is_internal and is_ok_stream:
+                        streaming._record_bandwidth_bytes(len(chunk))
+                    yield chunk
+        finally:
+            await upstream.aclose()
+
+    from starlette.background import BackgroundTask
+    return StreamingResponse(
+        _body_iter(),
+        status_code=status_code,
+        headers=resp_headers,
+        background=BackgroundTask(upstream.aclose),
+    )
+
+
+@app.api_route("/stream/gdrive-sub/rclone/{file_id}/{filename}", methods=["GET", "HEAD"])
+@app.api_route("/{api_key}/stream/gdrive-sub/rclone/{file_id}/{filename}", methods=["GET", "HEAD"])
+async def stream_gdrive_subtitle(file_id: str, filename: str, request: Request, api_key: str = ""):
+    _verify_stream_auth(request, api_key)
+    is_internal = streaming.is_internal_request(request)
+    if not is_internal and request.method != "HEAD":
+        allowed, bw_info = streaming.check_bandwidth_cap()
+        if not allowed:
+            return streaming._bandwidth_exceeded_response(bw_info)
+    if not gdrive.is_gdrive_enabled():
+        raise HTTPException(status_code=404, detail="Google Drive rclone is not enabled")
+    entry = await gdrive.gdrive_client.get_file_by_id(file_id)
+    if not entry or entry.get("kind") != "subtitle":
+        raise HTTPException(status_code=404, detail="Google Drive subtitle not found")
+
+    upstream_url = gdrive.gdrive_client.build_upstream_url(entry["rel_path"])
+    try:
+        upstream = await gdrive.gdrive_client.send_safe_stream_request(
+            request.method, upstream_url, headers={"Accept-Encoding": "identity"}
+        )
+    except BaseException as e:
+        if isinstance(e, (asyncio.CancelledError, KeyboardInterrupt)):
+            raise
+        logger.warning(f"rclone Google Drive subtitle upstream error for {file_id}: {gdrive._sanitize_upstream_error(e)}")
+        raise HTTPException(status_code=502, detail=gdrive._sanitize_upstream_error(e))
+
+    try:
+        if upstream.status_code != 200:
+            raise HTTPException(
+                status_code=502 if upstream.status_code >= 500 else upstream.status_code,
+                detail="Upstream subtitle error",
+            )
+        headers = {
+            "Cache-Control": "no-store",
+            "Content-Type": entry.get("mime") or "text/plain; charset=utf-8",
+            "Content-Disposition": streaming.content_disposition(entry["name"]),
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "X-Subtitle-Encoding",
+            "X-Content-Type-Options": "nosniff",
+        }
+        cl = upstream.headers.get("content-length")
+        if request.method == "HEAD":
+            if cl is not None:
+                headers["Content-Length"] = cl
+            return Response(status_code=200, headers=headers)
+
+        buf = bytearray()
+        async for chunk in upstream.aiter_bytes(chunk_size=65536):
+            buf.extend(chunk)
+            if len(buf) > gdrive._MAX_SUBTITLE_BYTES:
+                raise HTTPException(status_code=413, detail="Subtitle file exceeds maximum allowed size")
+        raw_content = bytes(buf)
+    finally:
+        await upstream.aclose()
+
+    lower = entry["name"].lower()
+    if lower.endswith(streaming._TEXT_SUB_EXTS) and not (lower.endswith(".sub") and raw_content.startswith(streaming._VOBSUB_PACK_MAGIC)):
+        content, enc = streaming.decode_subtitle_to_utf8(raw_content)
+        headers["X-Subtitle-Encoding"] = enc
+    else:
+        content = raw_content
+    headers["Content-Length"] = str(len(content))
+    if not is_internal and content:
+        streaming._record_bandwidth_bytes(len(content))
+    return Response(content=content, status_code=200, headers=headers)
 
 
 if __name__ == "__main__":

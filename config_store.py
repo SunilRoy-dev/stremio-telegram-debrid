@@ -6,15 +6,17 @@ Env vars act as defaults; values saved in data/config.json take precedence.
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import math
 import os
 import re
 import secrets
+import socket
 import tempfile
 import threading
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 logger = logging.getLogger("config_store")
 
@@ -36,7 +38,10 @@ WIZARD_KEYS = [
     "ENABLE_ANIME_KITSU", "PREFERRED_SUB_LANG",
     "META_PROVIDER", "META_FALLBACK_PROVIDER",
     "ENABLE_TVDB", "TVDB_API_KEY", "TVDB_PIN",
+    "DEPLOYMENT_MODE", "CF_TUNNEL_URL",
     "CF_STREAM_MODE", "CF_STREAM_URL", "CF_STREAM_SECRET", "CF_STREAM_TTL_HOURS",
+    "HLS_SEGMENT_TYPE",
+    "GDRIVE_RCLONE_ENABLED", "GDRIVE_RCLONE_URL", "GDRIVE_RCLONE_USER", "GDRIVE_RCLONE_PASS", "GDRIVE_RCLONE_ROOT", "GDRIVE_RCLONE_TTL",
     "MONTHLY_BANDWIDTH_WARN_GB", "MONTHLY_BANDWIDTH_CAP_GB",
     "WATCH_LOG_EVENTS", "CONFIG_PASSWORD",
 ]
@@ -66,8 +71,13 @@ EXPORTABLE_KEYS = (
     "META_PROVIDER",
     "META_FALLBACK_PROVIDER",
     "ENABLE_TVDB",
+    "DEPLOYMENT_MODE",
     "CF_STREAM_MODE",
     "CF_STREAM_TTL_HOURS",
+    "HLS_SEGMENT_TYPE",
+    "GDRIVE_RCLONE_ENABLED",
+    "GDRIVE_RCLONE_ROOT",
+    "GDRIVE_RCLONE_TTL",
     "MONTHLY_BANDWIDTH_WARN_GB",
     "MONTHLY_BANDWIDTH_CAP_GB",
     "WATCH_LOG_EVENTS",
@@ -82,6 +92,15 @@ META_FALLBACK_PROVIDERS = ("cinemeta", "tmdb", "tvdb", "kitsu", "anilist", "mal"
 _META_FALLBACK_PROVIDER_SET = set(META_FALLBACK_PROVIDERS)
 CF_STREAM_MODES = ("off", "cloudflare", "both")
 _CF_STREAM_MODE_SET = set(CF_STREAM_MODES)
+DEPLOYMENT_MODES = ("auto", "local_tunnel", "cloud_vps", "cloud_worker", "cloud_worker_mtproto")
+_DEPLOYMENT_MODE_SET = set(DEPLOYMENT_MODES)
+HLS_SEGMENT_TYPES = ("ts", "fmp4")
+_HLS_SEGMENT_TYPE_SET = set(HLS_SEGMENT_TYPES)
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+})
 
 _INT_BOUNDS = {
     "CACHE_TTL": (60, 604_800),
@@ -92,6 +111,7 @@ _INT_BOUNDS = {
     "TG_MAX_CONCURRENT_MEDIA": (1, 4),
     "TG_SYNC_COOLDOWN": (30, 86_400),
     "CF_STREAM_TTL_HOURS": (1, 168),
+    "GDRIVE_RCLONE_TTL": (30, 86_400),
 }
 _FLOAT_BOUNDS = {
     "TG_MIN_RPC_GAP": (0.25, 30.0),
@@ -111,15 +131,16 @@ _BOOL_KEYS = {
     "ENABLE_GAP_SYNC",
     "ENABLE_ANIME_KITSU",
     "ENABLE_TVDB",
+    "GDRIVE_RCLONE_ENABLED",
 }
 _SECRET_KEYS = {
     "API_HASH", "BOT_TOKEN", "USER_SESSION_STRING", "API_KEY", "TMDB_API_KEY",
-    "TVDB_API_KEY", "TVDB_PIN", "CF_STREAM_SECRET",
+    "TVDB_API_KEY", "TVDB_PIN", "CF_STREAM_SECRET", "GDRIVE_RCLONE_PASS",
     "CONFIG_PASSWORD", "SETUP_TOKEN",
 }
 
 PBKDF2_PREFIX = "pbkdf2$"
-PBKDF2_ITERATIONS = 120_000
+PBKDF2_ITERATIONS = 210_000
 MIN_PASSWORD_LEN = 6
 MAX_PASSWORD_LEN = 256
 SETUP_TOKEN_ENV = "SETUP_TOKEN"
@@ -155,6 +176,95 @@ def _is_valid_cf_stream_url(url: str) -> bool:
         and parsed.password is None
         and not parsed.query
         and not parsed.fragment
+    )
+
+
+def is_blocked_ssrf_ip(ip_obj) -> bool:
+    """Block cloud-metadata, link-local, unspecified, and multicast targets.
+
+    Loopback (127.0.0.1 / ::1) and private RFC1918 hosts remain allowed so
+    local self-hosted `rclone serve http` endpoints work out of the box.
+    """
+    try:
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        return bool(ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast)
+    except Exception:
+        return True
+
+
+def is_safe_rclone_host(hostname: str, port: int = None, resolve_dns: bool = False) -> bool:
+    """Validate an rclone target host against cloud-metadata/link-local SSRF."""
+    host = (hostname or "").strip().lower().rstrip(".")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host or host in _BLOCKED_METADATA_HOSTS:
+        return False
+    try:
+        return not is_blocked_ssrf_ip(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, port or 80, type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        if not infos:
+            return False
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            try:
+                ip_obj = ipaddress.ip_address(sockaddr[0])
+            except ValueError:
+                return False
+            if is_blocked_ssrf_ip(ip_obj):
+                return False
+    return True
+
+
+def is_safe_rclone_root(root: str) -> bool:
+    """Allow normal folder names (even 'My..Folder') while blocking traversal segments."""
+    if not isinstance(root, str):
+        return False
+    stripped = root.strip()
+    if len(stripped) > 300 or _CTRL_RE.search(stripped):
+        return False
+    if "\\" in stripped or "%5c" in stripped.lower() or "%00" in stripped.lower():
+        return False
+    candidate = stripped
+    for _ in range(3):
+        if "\\" in candidate or _CTRL_RE.search(candidate):
+            return False
+        if any(seg in (".", "..") for seg in candidate.split("/") if seg):
+            return False
+        decoded = unquote(candidate)
+        if decoded == candidate:
+            break
+        candidate = decoded
+    return True
+
+
+def _is_valid_rclone_url(url: str) -> bool:
+    """Validate an http(s):// rclone serve URL without userinfo, query, fragment, or metadata/link-local host."""
+    if len(url) > 300 or _CTRL_OR_WS_RE.search(url):
+        return False
+    if "@" in url or "?" in url or "#" in url:
+        return False
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() in ("http", "https")
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and not parsed.query
+        and not parsed.fragment
+        and is_safe_rclone_host(parsed.hostname, resolve_dns=False)
     )
 
 _file_lock = threading.RLock()
@@ -315,6 +425,9 @@ def sanitize_file_config(data: dict) -> dict:
             parsed = _parse_strict_int(v)
             if parsed is None:
                 continue
+            bounds = _INT_BOUNDS.get(k)
+            if bounds and not (bounds[0] <= parsed <= bounds[1]):
+                continue
             v = parsed
         elif k in _FLOAT_KEYS:
             parsed = _parse_strict_float(v)
@@ -348,6 +461,20 @@ def sanitize_file_config(data: dict) -> dict:
             if prov not in _META_FALLBACK_PROVIDER_SET:
                 continue
             v = prov
+        elif k == "DEPLOYMENT_MODE":
+            if not isinstance(v, str):
+                continue
+            mode = v.strip().lower()
+            if mode not in _DEPLOYMENT_MODE_SET:
+                continue
+            v = mode
+        elif k == "CF_TUNNEL_URL":
+            if not isinstance(v, str):
+                continue
+            url = v.strip().rstrip("/")
+            if url and not _is_valid_cf_stream_url(url):
+                continue
+            v = url
         elif k == "CF_STREAM_MODE":
             if not isinstance(v, str):
                 continue
@@ -355,6 +482,13 @@ def sanitize_file_config(data: dict) -> dict:
             if mode not in _CF_STREAM_MODE_SET:
                 continue
             v = mode
+        elif k == "HLS_SEGMENT_TYPE":
+            if not isinstance(v, str):
+                continue
+            seg_type = v.strip().lower()
+            if seg_type not in _HLS_SEGMENT_TYPE_SET:
+                continue
+            v = seg_type
         elif k == "CF_STREAM_URL":
             if not isinstance(v, str):
                 continue
@@ -362,7 +496,35 @@ def sanitize_file_config(data: dict) -> dict:
             if url and not _is_valid_cf_stream_url(url):
                 continue
             v = url
-        elif k in ("CF_STREAM_SECRET", "TVDB_API_KEY", "TVDB_PIN"):
+        elif k == "GDRIVE_RCLONE_URL":
+            if not isinstance(v, str):
+                continue
+            url = v.strip().rstrip("/")
+            if url and not _is_valid_rclone_url(url):
+                continue
+            v = url
+        elif k == "GDRIVE_RCLONE_ROOT":
+            if not isinstance(v, str):
+                continue
+            root = v.strip() or "/"
+            if not is_safe_rclone_root(root):
+                continue
+            v = root
+        elif k == "GDRIVE_RCLONE_USER":
+            if not isinstance(v, str):
+                continue
+            val = v.strip()
+            if val and (len(val) > 128 or _CTRL_RE.search(val)):
+                continue
+            v = val
+        elif k == "TMDB_API_KEY":
+            if not isinstance(v, str):
+                continue
+            val = v.strip()
+            if val and (len(val) > 256 or _CTRL_OR_WS_RE.search(val)):
+                continue
+            v = val
+        elif k in ("CF_STREAM_SECRET", "TVDB_API_KEY", "TVDB_PIN", "GDRIVE_RCLONE_PASS"):
             if not isinstance(v, str):
                 continue
             val = v.strip()
@@ -439,11 +601,6 @@ def verify_wizard_password(password: str) -> bool:
     env_pass = os.getenv("CONFIG_PASSWORD", "")
     if env_pass and env_pass.strip():
         return _safe_compare(password, env_pass)
-    # Fail closed to env API_KEY only if config.json isn't corrupt/unreadable.
-    if _config_file_state() != "error":
-        api_key = os.getenv("API_KEY", "").strip()
-        if api_key:
-            return _safe_compare(password, api_key)
     return False
 
 
@@ -452,8 +609,6 @@ def can_unlock_wizard() -> bool:
     if file_cfg.get("CONFIG_PASSWORD"):
         return True
     if os.getenv("CONFIG_PASSWORD", "").strip():
-        return True
-    if _config_file_state() != "error" and os.getenv("API_KEY", "").strip():
         return True
     return False
 
@@ -774,6 +929,56 @@ def validate_config_dict(data: dict) -> list:
     if cf_mode in ("cloudflare", "both") and cf_url and len(cf_secret) < 16:
         errors.append("CF_STREAM_SECRET must be at least 16 characters when CF_STREAM_MODE is enabled with CF_STREAM_URL.")
 
+    raw_hls_seg = data.get("HLS_SEGMENT_TYPE")
+    if raw_hls_seg not in (None, ""):
+        if not isinstance(raw_hls_seg, str) or raw_hls_seg.strip().lower() not in _HLS_SEGMENT_TYPE_SET:
+            errors.append(f"HLS_SEGMENT_TYPE must be one of: {', '.join(HLS_SEGMENT_TYPES)}.")
+    raw_dep_mode = data.get("DEPLOYMENT_MODE")
+    if raw_dep_mode not in (None, ""):
+        if not isinstance(raw_dep_mode, str) or raw_dep_mode.strip().lower() not in _DEPLOYMENT_MODE_SET:
+            errors.append(f"DEPLOYMENT_MODE must be one of: {', '.join(DEPLOYMENT_MODES)}.")
+    raw_tunnel_url = data.get("CF_TUNNEL_URL")
+    if raw_tunnel_url not in (None, ""):
+        if not isinstance(raw_tunnel_url, str):
+            errors.append(
+                "CF_TUNNEL_URL must be an https:// URL (max 300 chars) without whitespace, credentials, query, or fragment."
+            )
+        else:
+            cand_tunnel = raw_tunnel_url.strip().rstrip("/")
+            if cand_tunnel and not _is_valid_cf_stream_url(cand_tunnel):
+                errors.append(
+                    "CF_TUNNEL_URL must be an https:// URL (max 300 chars) without whitespace, credentials, query, or fragment."
+                )
+
+    raw_gd_url = data.get("GDRIVE_RCLONE_URL")
+    if raw_gd_url not in (None, ""):
+        if not isinstance(raw_gd_url, str):
+            errors.append(
+                "GDRIVE_RCLONE_URL must be an http:// or https:// URL (max 300 chars) without whitespace, credentials, query, fragment, or metadata/link-local host."
+            )
+        else:
+            cand_gd = raw_gd_url.strip().rstrip("/")
+            if cand_gd and not _is_valid_rclone_url(cand_gd):
+                errors.append(
+                    "GDRIVE_RCLONE_URL must be an http:// or https:// URL (max 300 chars) without whitespace, credentials, query, fragment, or metadata/link-local host."
+                )
+    raw_gd_root = data.get("GDRIVE_RCLONE_ROOT")
+    if raw_gd_root not in (None, ""):
+        if not isinstance(raw_gd_root, str) or not is_safe_rclone_root(raw_gd_root):
+            errors.append("GDRIVE_RCLONE_ROOT must be a valid folder path without traversal segments or control characters.")
+    raw_gd_user = data.get("GDRIVE_RCLONE_USER")
+    if raw_gd_user not in (None, ""):
+        if not isinstance(raw_gd_user, str) or len(raw_gd_user.strip()) > 128 or _CTRL_RE.search(raw_gd_user.strip()):
+            errors.append("GDRIVE_RCLONE_USER must be at most 128 characters without control characters.")
+    raw_gd_pass = data.get("GDRIVE_RCLONE_PASS")
+    if raw_gd_pass not in (None, ""):
+        if not isinstance(raw_gd_pass, str) or len(raw_gd_pass.strip()) > 256 or _CTRL_OR_WS_RE.search(raw_gd_pass.strip()):
+            errors.append("GDRIVE_RCLONE_PASS must be at most 256 characters without whitespace or control characters.")
+    raw_tmdb_key = data.get("TMDB_API_KEY")
+    if raw_tmdb_key not in (None, ""):
+        if not isinstance(raw_tmdb_key, str) or len(raw_tmdb_key.strip()) > 256 or _CTRL_OR_WS_RE.search(raw_tmdb_key.strip()):
+            errors.append("TMDB_API_KEY must be at most 256 characters without whitespace or control characters.")
+
     for tvdb_key in ("TVDB_API_KEY", "TVDB_PIN"):
         raw_tvdb = data.get(tvdb_key)
         if raw_tvdb not in (None, ""):
@@ -857,6 +1062,19 @@ def export_tuning_settings() -> dict:
             val = str(raw).strip().lower()
             if val in _CF_STREAM_MODE_SET:
                 exported[key] = val
+        elif key == "DEPLOYMENT_MODE":
+            val = str(raw).strip().lower()
+            if val in _DEPLOYMENT_MODE_SET:
+                exported[key] = val
+        elif key == "HLS_SEGMENT_TYPE":
+            val = str(raw).strip().lower()
+            if val in _HLS_SEGMENT_TYPE_SET:
+                exported[key] = val
+        elif key == "GDRIVE_RCLONE_ROOT":
+            if isinstance(raw, str):
+                val = raw.strip() or "/"
+                if is_safe_rclone_root(val):
+                    exported[key] = val
         elif key == "PREFERRED_SUB_LANG":
             if isinstance(raw, str):
                 val = raw.strip()
@@ -938,6 +1156,33 @@ def validate_import_settings(payload: dict) -> tuple[dict, dict]:
             val = raw.strip().lower()
             if val not in _CF_STREAM_MODE_SET:
                 errors[key] = f"CF_STREAM_MODE must be one of: {', '.join(CF_STREAM_MODES)}."
+            else:
+                clean[key] = val
+        elif key == "DEPLOYMENT_MODE":
+            if not isinstance(raw, str):
+                errors[key] = f"DEPLOYMENT_MODE must be one of: {', '.join(DEPLOYMENT_MODES)}."
+                continue
+            val = raw.strip().lower()
+            if val not in _DEPLOYMENT_MODE_SET:
+                errors[key] = f"DEPLOYMENT_MODE must be one of: {', '.join(DEPLOYMENT_MODES)}."
+            else:
+                clean[key] = val
+        elif key == "HLS_SEGMENT_TYPE":
+            if not isinstance(raw, str):
+                errors[key] = f"HLS_SEGMENT_TYPE must be one of: {', '.join(HLS_SEGMENT_TYPES)}."
+                continue
+            val = raw.strip().lower()
+            if val not in _HLS_SEGMENT_TYPE_SET:
+                errors[key] = f"HLS_SEGMENT_TYPE must be one of: {', '.join(HLS_SEGMENT_TYPES)}."
+            else:
+                clean[key] = val
+        elif key == "GDRIVE_RCLONE_ROOT":
+            if not isinstance(raw, str):
+                errors[key] = "GDRIVE_RCLONE_ROOT must be a valid folder path without traversal segments or control characters."
+                continue
+            val = raw.strip() or "/"
+            if not is_safe_rclone_root(val):
+                errors[key] = "GDRIVE_RCLONE_ROOT must be a valid folder path without traversal segments or control characters."
             else:
                 clean[key] = val
         elif key == "PREFERRED_SUB_LANG":

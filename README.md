@@ -1,5 +1,5 @@
 ---
-title: Telegram Stremio Addon
+title: Telegram Stremio & Nuvio Addon
 emoji: 🎬
 colorFrom: blue
 colorTo: purple
@@ -7,15 +7,15 @@ sdk: docker
 pinned: false
 ---
 
-# Telegram Stremio Addon
+# Telegram Stremio & Nuvio Addon
 
-![Telegram Stremio Addon Banner](stremio_telegram_banner.png)
+![Telegram Stremio & Nuvio Addon Banner](stremio_telegram_banner.png)
 
 [![License](https://img.shields.io/badge/License-PolyForm_NC_1.0.0-blue?style=for-the-badge)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/SunilRoy-dev/stremio-telegram-debrid?style=for-the-badge&logo=github)](https://github.com/SunilRoy-dev/stremio-telegram-debrid/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/SunilRoy-dev/stremio-telegram-debrid?style=for-the-badge)](https://github.com/SunilRoy-dev/stremio-telegram-debrid/network/members)
 
-Turn your private Telegram channels into a personal video library in Stremio. Upload your own videos to a channel, connect this addon once, and browse and watch them straight from Stremio with posters, clean part lists, and instant playback. Nothing gets downloaded to your phone or PC first — when you press play, it streams straight from Telegram as you watch.
+Turn your private Telegram channels (and optionally your own Google Drive) into a personal video library in **Stremio** and **Nuvio**. Upload your own videos to a channel, connect this Stremio / Nuvio addon once, and browse and watch them with posters, clean part lists, and instant playback. Nothing gets downloaded to your phone or PC first — when you press play, it streams straight from your cloud as you watch.
 
 ### Why I built this
 
@@ -31,28 +31,18 @@ Found a bug, or is something in this guide confusing? Please open an Issue. Pull
 
 ## Key Features
 
-- **Easy web setup (`/configure`)** — deploy it, open `/configure` in your browser, unlock it as the owner (with your password or one-time Setup Token), fill out a simple form, test your Telegram connection, and hit save. You even get a ready-to-copy Stremio install link right after saving.
-- **Shows new uploads right away** — as soon as you upload a video to your channel, the addon notices it automatically and makes it searchable right away without constantly poking Telegram.
-- **Recently Added & simple filters** — see your newest uploads first, filter by quality (`4K`, `1080p`, `720p`, `480p`), file type (`MKV`, `MP4`), split videos, or sort by **Newest** or **By Size**. If you add more than one channel, you also get separate rows for each one (`Channel 1`, `Channel 2`, ...).
-- **Smarter, faster search** — finds files even with small typos, accents, hyphens, or apostrophes, and never freezes waiting for poster lookups.
-- **Fix wrong titles, posters & episode numbers** — if a video gets the wrong poster, title, or episode order, set the right name, year, ID, custom poster, short description, or episode numbers straight from `/configure`.
-- **Match tester & quick-fix for unmatched files** — paste any filename or caption into **"Why didn't this match?"** to see how the addon reads it, and fix unmatched or missing-poster files with one click.
-- **Optional anime support (off by default)** — turn on Kitsu anime lookup in `/configure` if you organize anime (you can also link `kitsu:`, `anilist:`, or `mal:` IDs directly in an override). Refresh or reinstall the addon in Stremio once after turning it on.
-- **Smooth playback for big split videos** — videos uploaded in parts (over Telegram's 2GB / 4GB limit) appear as both **one combined video** (with audio and video in sync, audio language switching when there are multiple tracks, built-in subtitles, and chapters when available) and as **separate parts** (`Part 1`, `Part 2`, ...), with quick badges showing which stream fits your device and warning you about tricky formats like AV1/VP9 or ZIP/raw splits.
-- **Browser preview player** — open a video directly in your browser to watch outside Stremio, with speed controls, keyboard shortcuts, resume, an **Up Next** button, and track details.
-- **Duplicate-file finder & backup/restore** — spot duplicate uploads in your library without extra Telegram requests, and back up or restore your title fixes and watch history anytime (no passwords or tokens included).
-- **512 MB low-memory mode** — runs comfortably on small free-tier servers by automatically trimming caches and buffers (or force `low` mode inside `/configure`).
-- **Videos grouped cleanly** — episodes and multi-part files stay grouped under one card in the right order (`Part 1` to `Part 10`), instead of cluttering your screen as loose files.
-- **Posters and titles in your language** — add a free TMDB key and pick your language (like `hi-IN` or `es-ES`) to load posters, titles, and descriptions in that language.
-- **Pick your poster/metadata provider & fallback** — choose TMDB, Cinemeta/IMDb, optional Kitsu (or AniList/MAL), or optional TVDB with your own API key, and it automatically falls back if a key isn't set or nothing matches.
-- **Automatic subtitles that display cleanly** — upload a `.srt` or `.vtt` file next to your video and it shows up automatically in Stremio's subtitle menu. Older subtitle files with messy text encoding are cleaned up automatically, and you can pick a preferred subtitle language.
-- **Manual upload tagging session** — start a timed session in `/configure` before uploading a batch of files and the addon tags them locally without editing any Telegram messages. Undo the last tag with one click or quick-tag older uploads anytime.
-- **Continue Watching, Nuvio & family profiles** — remembers where you paused across restarts, gives each person a separate `/p/<name>/manifest.json` link so Stremio and Nuvio keep watch history apart, and can optionally post play, seek, and stop logs to a Telegram channel you pick.
-- **M3U playlist export** — grab a `/playlist.m3u` link straight from `/configure` to open your indexed videos in VLC, MPV, or Kodi.
-- **Monthly bandwidth meter & optional cap** — see how much data your addon has streamed this month inside `/configure`, get a clear warning before hitting your host's limit, or set a monthly GB cap.
-- **Optional self-hosted Cloudflare Worker proxy** — get faster routing, a custom domain, and signed expiring stream links using your own Cloudflare account ([setup guide](deployment/cloudflare/README.md)). It never shares your Telegram login and never caches video bytes.
-- **Built-in account safety** — automatically paces requests, slows down when Telegram is busy, remembers past lookups so it doesn't ask twice, and safely groups multi-file uploads so your account stays protected.
-- **Optional visitor rate limit** — off by default for personal use. Sharing your link with friends? Turn on one switch so nobody uses up all the bandwidth.
+- **Simple browser setup** — Open `/configure`, fill out a quick form, test your connection, and copy your Stremio install link. No editing config files.
+- **Stream straight from your cloud** — Play videos from your private Telegram channels (and optionally your own Google Drive via `rclone`) without downloading them first.
+- **Big split videos play as one** — Multi-part uploads (over Telegram's 2GB/4GB limit) combine into one smooth video with synced audio, subtitles, and language switching.
+- **Clean library & fast search** — New uploads appear right away, episodes stay grouped under one card, and you can filter by quality (`4K`, `1080p`, `720p`) or file type (`MKV`, `MP4`).
+- **Posters & subtitles included** — Loads posters in your language (TMDB, Cinemeta, TVDB, or optional Kitsu for anime), picks up `.srt`/`.vtt` subtitles automatically, and lets you fix wrong matches in one click.
+- **Continue Watching & family profiles** — Remembers where you paused and gives each person a separate Stremio/Nuvio profile link so watch history stays separate.
+- **Watch in any player** — Works in Stremio, Nuvio, the built-in browser player, or VLC/MPV/Kodi via a one-click M3U playlist link.
+- **Cloud or local — your choice** — Run free on your PC or a 24/7 Oracle VPS with Cloudflare Tunnel, deploy on Render/Koyeb/Heroku, or use Cloudflare Workers Paid ($5/mo).
+- **Built for small free servers** — Includes a 512 MB low-memory mode, a monthly data usage meter, and an optional GB cap.
+- **Safe for your account** — Automatically paces Telegram requests, caches lookups, and includes an optional rate limit if you share your link with friends.
+
+Want the full breakdown of tools (duplicate finder, match tester, upload tagging, backups)? See [What it can do](#what-it-can-do) and [The configuration wizard](#the-configuration-wizard) below.
 
 ---
 
@@ -66,7 +56,7 @@ No coding needed. You only touch a terminal once (to create a session string).
 | **2. Get Telegram API keys** | Create free API keys at [my.telegram.org](https://my.telegram.org). Takes about 2 minutes — [guide below](#one-time-setup-telegram-api-keys). | Telegram website |
 | **3. Get a session string** | Run one small script on your computer, phone, or browser to get `USER_SESSION_STRING`. [Computer guide](#how-to-generate-user_session_string-on-your-computer) · [Phone / browser guide](#how-to-generate-user_session_string-on-your-phone) | Your device |
 | **4. Deploy it** | Pick a host from the [deploy options](#where-can-i-deploy-this) and click its deploy button. | Hosting platform |
-| **5. Configure and install** | Open `https://your-deployed-url/configure`, sign in with `CONFIG_PASSWORD` (or claim it with the one-time **Setup Token** from your server logs and set a password), paste your keys, click **Save & apply**, and install in Stremio. ([Stremio guide](#installing-it-in-stremio)) | Browser + Stremio |
+| **5. Configure and install** | Open `https://your-deployed-url/configure`, sign in with `CONFIG_PASSWORD` (or claim it with the one-time **Setup Token** from your server logs and set a password), paste your keys, click **Save & apply**, and install in Stremio or Nuvio. ([Install guide](#installing-it-in-stremio-or-nuvio)) | Browser + Stremio / Nuvio |
 
 If you prefer environment variables instead of the web wizard, those work too — see the [Technical Reference](#technical-reference-for-advanced-users) at the bottom.
 
@@ -99,9 +89,12 @@ Every service below has a one-click deploy button.
 | **Railway** | Free trial credits (~500 hours), then stops unless upgraded. | [![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/new/template?template=https://github.com/SunilRoy-dev/stremio-telegram-debrid) |
 | **Zeabur** | Free trial credits, similar to Railway. | [![Deploy on Zeabur](https://zeabur.com/button.svg)](https://zeabur.com/templates/deploy?template=https://github.com/SunilRoy-dev/stremio-telegram-debrid) |
 | **Heroku** | Paid from $5/month — always on, fast, and reliable. | [![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://www.heroku.com/deploy/?template=https://github.com/SunilRoy-dev/stremio-telegram-debrid) |
+| **Oracle Cloud Free VPS + Cloudflare Tunnel** | Free, 24/7 (your PC stays off), and includes 10TB/month outbound data. Uses Cloudflare Tunnel for a safe HTTPS link without exposing your home IP. | [Setup guide](deployment/oracle-vps/README.md) |
+| **Your own PC + Cloudflare Tunnel** | Free, no Render bandwidth limits. Your PC just needs to be on while you watch. | [Setup guide](deployment/cloudflare-tunnel/README.md) |
+| **Cloudflare Workers Paid ($5/mo)** | Paid ($5/month), 24/7, streams directly from Cloudflare's edge with 0 Render bandwidth. | [Setup guide](deployment/cloudflare-mtproto/README.md) |
 | **Google Colab** | Free, temporary (shuts down after a few hours). Nice for quick testing. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SunilRoy-dev/stremio-telegram-debrid/blob/main/deployment/colab/deploy_colab.ipynb) |
 
-**Honest advice:** watching video uses a lot of data — one 1080p video is roughly 1–2GB. Free tiers with small data limits fill up fast. Render is the easiest place to try it, Koyeb is great if you don't mind the card check, and Heroku or a cheap VPS is best for daily use. See [Deployment platform details](#deployment-platform-details) below for more info.
+**Honest advice:** watching video uses a lot of data — one 1080p video is roughly 1–2GB. Free PaaS tiers with small limits (like Render's 5GB/month) fill up fast. Render is the easiest place to try it, **Oracle Cloud Free VPS + Cloudflare Tunnel** is the best free 24/7 option with plenty of data, **your own PC + Cloudflare Tunnel** is great if you don't mind keeping your computer on, and **Cloudflare Workers Paid ($5/mo)** or Heroku is solid if you want a simple paid setup. See [Deployment platform details](#deployment-platform-details) below for more info.
 
 ---
 
@@ -174,7 +167,8 @@ The easiest way to set up and manage everything — no editing config files need
 - **Export / import basic settings:** download or upload your tuning settings as a small file to reuse on another server — passwords, keys, tokens, and channel IDs are **never** included.
 - **Advanced & safety settings (Section 6):** adjust pacing, search speed limit, memory mode (`auto` / `low` for 512 MB hosts / `standard`), optional Kitsu anime lookup (off by default), preferred subtitle language, monthly bandwidth warning/cap, separate channel rows, album grouping, and gap sync — the defaults are already safe for most people.
 - **Pick your poster/metadata provider & fallback (Section 6):** choose TMDB, Cinemeta/IMDb, optional Kitsu (or AniList/MAL), or optional TVDB with your own API key — automatically falls back if a key isn't set or nothing matches.
-- **Optional self-hosted Cloudflare Worker proxy (Section 6):** connect your own Cloudflare Worker ([deployment/cloudflare/README.md](deployment/cloudflare/README.md)) for faster routing, a custom domain, and signed expiring stream links without sharing your Telegram login or caching video bytes.
+- **Deployment & streaming mode (Section 6):** switch between standard hosting (`auto`), local PC + Cloudflare Tunnel, 24/7 Oracle VPS + Cloudflare Tunnel, self-hosted Cloudflare Worker proxy ([guide](deployment/cloudflare/README.md)), or Cloudflare Workers Paid ($5/mo) direct edge ([guide](deployment/cloudflare-mtproto/README.md)), plus set your `CF_TUNNEL_URL` when using a tunnel.
+- **Own Google Drive via rclone (Section 6):** turn on personal Google Drive browsing by pointing the addon to your `rclone serve http` server (with optional username/password and folder path). Saving updates clears the Drive cache right away so changes show up immediately.
 
 > [!TIP]
 > **Uploaded a new video?** It shows up automatically right away. If you ever want to refresh older cached results, click **Clear search cache** (your watch history stays safe). If your server was offline during an upload, click **Resync channels**.
@@ -331,7 +325,7 @@ pip install -r requirements.txt
 python addon.py
 ```
 
-Open `http://localhost:7860/configure` to set it up. To watch from other devices, use a tunnel like ngrok or cloudflared.
+Open `http://localhost:7860/configure` to set it up. To watch from your TV or phone over HTTPS without opening router ports, use the ready-made scripts in [`deployment/cloudflare-tunnel/`](deployment/cloudflare-tunnel/README.md) (`start-tunnel.ps1` on Windows or `start-tunnel.sh` on Linux/macOS).
 
 **With Docker Compose:**
 
@@ -339,7 +333,7 @@ Open `http://localhost:7860/configure` to set it up. To watch from other devices
 docker compose up --build
 ```
 
-Your settings and cache are saved in the `data/` folder so they survive rebuilds.
+Your settings and cache are saved in the `data/` folder so they survive rebuilds. If you want Docker + Cloudflare Tunnel together, use `deployment/cloudflare-tunnel/docker-compose.tunnel.yml`. For a free 24/7 cloud server, see [`deployment/oracle-vps/README.md`](deployment/oracle-vps/README.md).
 
 **On a VPS with Traefik ([Viren070/docker-compose-template](https://github.com/Viren070/docker-compose-template)):**
 
@@ -352,20 +346,22 @@ Include `apps/stremio-telegram-debrid/compose.yaml` in your root compose file, m
 
 ---
 
-## Installing it in Stremio
+## Installing it in Stremio or Nuvio
 
-### Method A — One-click install (easiest)
+This addon uses the standard Stremio manifest format, so it works out of the box in both **Stremio** and **Nuvio**.
+
+### Method A — One-click install for Stremio (easiest)
 1. Open your deployed URL `https://your-deployed-url` in your browser.
 2. If you set an `API_KEY`, enter it in the box.
 3. Click **Install on Stremio App** (desktop/mobile) or **Install on Stremio Web** (browser).
 
-### Method B — Manual install
-1. Open **Stremio** and go to **Add-ons** (puzzle piece icon).
-2. Paste your manifest URL into the search bar:
+### Method B — Manual install (Stremio & Nuvio)
+1. Open **Stremio** → **Add-ons** (puzzle piece icon) **or** open **Nuvio** → **Settings → Add-ons**.
+2. Paste your manifest URL (you can also use `/p/YOUR_NAME/manifest.json` for a separate profile):
    - Without API key: `https://your-deployed-url/manifest.json`
    - With API key: `https://your-deployed-url/YOUR_API_KEY/manifest.json`
 3. Click **Install**.
-4. Your Telegram video rows and Continue Watching will show up on the Home / Discover screen. Split videos show both the combined stream (`[HLS · N Parts]`) and individual parts (`Part 1/N` .. `Part N/N`).
+4. Your Telegram (and optional Google Drive) video rows and Continue Watching will show up on your Home / Discover screen. Split videos show both the combined stream (`[HLS · N Parts]`) and individual parts (`Part 1/N` .. `Part N/N`).
 
 ### Troubleshooting: Nothing shows up?
 - **Check your filenames:** make sure the title is easy to read — e.g. `My_Video_2025_1080p.mkv` or `Demo_Series_S01E01.mkv`. See the [naming guide](#naming-and-matching-guide).
@@ -431,6 +427,7 @@ Settings saved in `/configure` override environment variables. Items marked `(en
 | `ALBUM_DEBOUNCE_S` | No | `0.75` (`0.0–5.0`) | Coalesce window for `media_group_id` SQLite writes (flushed on search/recent/stop). |
 | `ENABLE_GAP_SYNC` | No | `true` | One-shot cooldown-gated `sync_channels(force=False)` on message ID gaps. |
 | `MEMORY_MODE` | No | `auto` (`auto`/`low`/`standard`) | Memory tuning profile (`low` for 512 MB hosts such as Render free tier; `auto` detects low-RAM containers). |
+| `HLS_SEGMENT_TYPE` | No | `ts` (`ts`/`fmp4`) | HLS segment format (`ts` default MPEG-TS; opt-in `fmp4` enables AV1/VP9/HDR HLS). |
 | `ENABLE_ANIME_KITSU` | No | `false` | Optional anime metadata lookup via Kitsu (off by default). |
 | `PREFERRED_SUB_LANG` | No | `""` | Optional preferred subtitle language code (2–3 lowercase letters, e.g. `en`, `hi`, `jpn`). |
 | `MONTHLY_BANDWIDTH_WARN_GB` | No | `0` (`0–100000`) | Monthly outbound bandwidth warning threshold in GB (`0` = disabled). |
@@ -440,10 +437,18 @@ Settings saved in `/configure` override environment variables. Items marked `(en
 | `ENABLE_TVDB` | No | `false` | Enables optional TheTVDB v4 metadata lookup (off by default; requires `TVDB_API_KEY`). |
 | `TVDB_API_KEY` | No | — | Optional TheTVDB v4 API key (secret; never echoed in `/configure`). |
 | `TVDB_PIN` | No | — | Optional TheTVDB subscriber PIN (secret; never echoed in `/configure`). |
-| `CF_STREAM_MODE` | No | `off` (`off`/`cloudflare`/`both`) | Stream link mode for optional self-hosted Cloudflare Worker proxy. |
-| `CF_STREAM_URL` | No | — | HTTPS URL of your own deployed `deployment/cloudflare/worker.js` Worker. |
+| `DEPLOYMENT_MODE` | No | `auto` (`auto`/`local_tunnel`/`cloud_vps`/`cloud_worker`/`cloud_worker_mtproto`) | Selects streaming/deployment mode in `/configure` and enables mode-specific URL routing and warnings. |
+| `CF_TUNNEL_URL` | No | — | HTTPS URL of your Cloudflare Tunnel; automatically used for manifest/stream links in `local_tunnel` / `cloud_vps` when `ADDON_URL` is empty or `localhost`. |
+| `CF_STREAM_MODE` | No | `off` (`off`/`cloudflare`/`both`) | Stream link mode for optional self-hosted Cloudflare Worker proxy or MTProto edge Worker. |
+| `CF_STREAM_URL` | No | — | HTTPS URL of your deployed Cloudflare Worker (`deployment/cloudflare/worker.js` or `deployment/cloudflare-mtproto/`). |
 | `CF_STREAM_SECRET` | No | — | HMAC signing secret shared with your Worker (secret, min 16 chars when enabled; never echoed). |
-| `CF_STREAM_TTL_HOURS` | No | `24` (`1–168`) | Expiry lifetime in hours for HMAC-signed Cloudflare proxy stream links. |
+| `CF_STREAM_TTL_HOURS` | No | `24` (`1–168`) | Expiry lifetime in hours for HMAC-signed Cloudflare stream links. |
+| `GDRIVE_RCLONE_ENABLED` | No | `false` | Enables personal Google Drive catalog and streaming via your `rclone serve http` endpoint. |
+| `GDRIVE_RCLONE_URL` | No | — | Base HTTP/HTTPS URL of your `rclone serve http` server. |
+| `GDRIVE_RCLONE_USER` | No | — | Optional HTTP Basic Auth username for `rclone serve http`. |
+| `GDRIVE_RCLONE_PASS` | No | — | Optional HTTP Basic Auth password for `rclone serve http` (secret; never echoed). |
+| `GDRIVE_RCLONE_ROOT` | No | `/` | Starting directory path inside the rclone remote. |
+| `GDRIVE_RCLONE_TTL` | No | `300` (`30–86400`) | Directory listing cache TTL in seconds (cleared immediately on `/configure/save`). |
 | `DATA_DIR` | No | `./data` | `(env only)` Persistent directory for SQLite DB and `config.json`. |
 | `PORT` | No | `7860` (`1–65535`) | `(env only)` HTTP listen port. |
 | `AUTO_UPDATE` | No | `false` | `(env only)` Pull latest repo code on Docker restart (fails open). |
@@ -454,32 +459,35 @@ Settings saved in `/configure` override environment variables. Items marked `(en
 ### Key HTTP endpoints
 
 - **Stremio / Nuvio:** `GET /manifest.json` (and `/<API_KEY>/manifest.json`), `GET /p/{profile}/manifest.json` (and `/{API_KEY}/p/{profile}/...` for catalog/meta/stream/subtitles), `GET /catalog/{type}/{id}[/{extra}].json`, `GET /meta/{type}/{id}.json`, `GET /stream/{type}/{id}.json`, `GET /subtitles/{type}/{id}.json` — all return `Cache-Control: no-store` and `cacheMaxAge: 0`. Append `?profile=<name>` or use the `/p/{profile}/` path prefix for separate watch-progress profiles (default `""` keeps legacy keys).
-- **M3U playlist export:** `GET /playlist.m3u` and `GET /{API_KEY}/playlist.m3u` — generates an M3U playlist for external players (VLC, MPV, Kodi).
-- **Browser preview:** `GET /preview/{chat}/{msg_id}` (and split/HLS variants under `/preview/...`) — browser preview player with keyboard shortcuts (`Space`, `Left`/`Right`, `F`, `M`, `N`), `0.5x–2x` speed, `localStorage` resume, **Up Next**, subtitles, track details, and plain-English `503` notices.
+- **Google Drive via rclone (`gdrive.py`, when enabled):** adds `gdrive-movies` and `gdrive-series` catalogs (with sibling episodes grouped under `gdrive_` series metadata and Season `N` subfolders collapsed), plus `GET /stream/gdrive/rclone/{file_id}/{filename}` (pooled SSRF-guarded byte-range proxy with monthly bandwidth cap and byte tracking), `GET /stream/gdrive-sub/rclone/{file_id}/{filename}` (same-folder sidecar subtitles), and `GET /preview/gdrive/{file_id}` (browser preview player). Also serves as a fallback source during Telegram outages/cooldowns.
+- **M3U playlist export:** `GET /playlist.m3u` and `GET /{API_KEY}/playlist.m3u` — generates an M3U playlist for external players (VLC, MPV, Kodi), including optional Google Drive videos.
+- **Browser preview:** `GET /preview/{chat}/{msg_id}` (and split/HLS variants under `/preview/...`) — browser preview player with keyboard shortcuts (`Space`, `Left`/`Right`, `J`/`K`/`L`, `C`, `Up`/`Down`, `0`–`9`, `F`, `M`, `N`), `0.5x–2x` speed, `localStorage` resume, **Up Next** auto-play countdown, companion/embedded subtitle menu with sync offset & font controls, Picture-in-Picture, Direct/HLS toggle, live buffer stats, track details, and plain-English `503` notices.
 - **Health & metrics:**
   - `GET /health` — unauthenticated liveness/degraded JSON (`ffmpeg_available`, `effective_rpc_gap`, `backoff_warning`, `backoff_message`, `telegram_alert`, `bandwidth`, plus `Retry-After` during cooldowns; no secrets, paths, channel IDs, or filenames).
   - `GET /status` — API-key protected when `API_KEY` is set; adds `hls`, `streaming`, `metadata`, sanitized per-channel cursor summaries, `fts_enabled`, `overrides_count`, `telegram_alert`, and `bandwidth`.
 - **HLS multi-part streaming (`hls.py`):**
   - `GET /stream/hls/{chat}/{ids}/playlist.m3u8[?a=<idx>]` — media playlist (`#EXTINF:`) with optional audio-track selection (`a=0` default).
-  - `GET /stream/hls/{chat}/{ids}/master.m3u8` — `#EXT-X-VERSION:4` master playlist with `#EXT-X-MEDIA` audio & text subtitle renditions (linked as an extra stream entry when >1 audio track exists).
+  - `GET /stream/hls/{chat}/{ids}/master.m3u8` — `#EXT-X-VERSION:7` master playlist (`#EXT-X-INDEPENDENT-SEGMENTS`, peak & average bandwidth) with `#EXT-X-MEDIA` audio & text subtitle renditions (linked as an extra stream entry when >1 audio track exists).
   - `GET /stream/hls/{chat}/{ids}/audio/{audio_idx}.m3u8` & `/audio/{audio_idx}/{part}/{seg}.ts` — audio-only alternate rendition playlist and segments.
   - `GET /stream/hls/{chat}/{ids}/info.json` — stream probe metadata (codecs, duration, tracks, compatibility warnings).
   - `GET /stream/hls/{chat}/{ids}/seg/{part}/{seg}.ts[?a=<idx>]` — MPEG-TS segments keyed per audio track.
   - `GET /stream/hls/{chat}/{ids}/subs/{sub_idx}.m3u8` & `.vtt` — offset-aligned WebVTT subtitle extraction across parts.
   - `GET /stream/hls/{chat}/{ids}/chapters.json` — chapter markers from MP4 `moov/udta/chpl`, MKV EBML `Chapters` (`0x1043A770`), or `ffprobe -show_chapters`.
 - **Wizard API (`wizard.py`, auth-protected + CSRF-protected mutations):**
-  - `GET /configure/health` (includes `bandwidth` monthly usage, plain-English `alert`, and `config_warnings`), `POST /configure/clear-search-cache`, `POST /configure/clear-cache`, `POST /configure/resync` (429 + `Retry-After` during cooldown), `POST /configure/test`, `GET/POST /configure/overrides` (accepts optional `poster_url` (`https://`, max 500), `description` (max 1000), `episode_map` (JSON, max 4096), and `anime_id` (`kitsu:`/`anilist:`/`mal:`)), `DELETE /configure/overrides/{match_key}`, `GET /configure/upload-session`, `POST /configure/upload-session/start`, `POST /configure/upload-session/stop`, `POST /configure/upload-session/undo`, `GET/POST /configure/upload-tags`, `DELETE /configure/upload-tags/{channel_index}/{msg_id}` (channels masked as `Channel N`; never exposes raw private chat IDs), `POST /configure/match-test` (local match debugger, 64 KB max, 0 Telegram/provider RPCs), `GET /configure/unmatched` (unmatched / no-poster local index list, 0 Telegram RPCs), `GET /configure/export` (strict non-secret `EXPORTABLE_KEYS` allowlist), `POST /configure/import` (64 KB max, drops unknown/secret keys), `GET /configure/duplicates` (local index duplicate scan, 0 Telegram RPCs), `GET /configure/backup` (secret-free overrides, `upload_tags`, and watch-history JSON), `POST /configure/restore` (2 MB max, validated restore including `upload_tags`).
+  - `GET /configure/health` (includes `bandwidth` monthly usage, plain-English `alert`, and `config_warnings`), `POST /configure/clear-search-cache`, `POST /configure/clear-cache`, `POST /configure/resync` (429 + `Retry-After` during cooldown), `POST /configure/test`, `POST /configure/test-rclone` (SSRF-guarded rclone connection check), `GET/POST /configure/overrides` (accepts optional `poster_url` (`https://`, max 500), `description` (max 1000), `episode_map` (JSON, max 4096), and `anime_id` (`kitsu:`/`anilist:`/`mal:`)), `DELETE /configure/overrides/{match_key}`, `GET /configure/upload-session`, `POST /configure/upload-session/start`, `POST /configure/upload-session/stop`, `POST /configure/upload-session/undo`, `GET/POST /configure/upload-tags`, `DELETE /configure/upload-tags/{channel_index}/{msg_id}` (channels masked as `Channel N`; never exposes raw private chat IDs), `POST /configure/match-test` (local match debugger, 64 KB max, 0 Telegram/provider RPCs), `GET /configure/unmatched` (unmatched / no-poster local index list, 0 Telegram RPCs), `GET /configure/export` (strict non-secret `EXPORTABLE_KEYS` allowlist), `POST /configure/import` (64 KB max, drops unknown/secret keys), `GET /configure/duplicates` (local index duplicate scan, 0 Telegram RPCs), `GET /configure/backup` (secret-free overrides, `upload_tags`, and watch-history JSON), `POST /configure/restore` (2 MB max, validated restore including `upload_tags`).
 
 ### Internals & safety architecture
 
 - **HLS stitching (`hls_plan` v4):** rolling `_PartSession` using `ffmpeg -f hls -hls_time 10 -hls_flags temp_file -muxdelay 0 -muxpreload 0`; MP4 `ctts`/`elst` and MKV `Cues`/tail-duration probing; `EXT-X-DISCONTINUITY` between parts; unified cross-part audio (stream-copied only when codec, sample rate, and channel count match identically across parts, else transcoded uniformly to AAC 48 kHz stereo with `aresample=async=1`); bounded runahead/disk/session caps, subprocess kill/reap, and disconnect checks.
 - **Database & indexing (`cache.py`, `PRAGMA user_version = 5`):** SQLite WAL mode with `busy_timeout=5000`, `quick_check` corruption recovery, `channel_messages_fts` (`unicode61 remove_diacritics 2`) with `norm_text` accent/apostrophe folding and Damerau-Levenshtein typo fallback (auto-falls back to `LIKE` if FTS5 is unavailable), `media_overrides` (posters, descriptions, episode maps, anime IDs), `upload_tags` and timed upload-tagging session state (stored locally without editing Telegram messages; included in backup/restore), `watch_sessions.profile`, monthly outbound bandwidth tracking, `channel_cursors`, and revision-keyed cache entries (`(size, file_unique_id)`) so in-place Telegram media replacements invalidate stale `hls_plan`, `split_probe`, `_block_cache`, and `zip`/`zip_neg` caches.
 - **Telegram & provider anti-ban (`tg_client.py`, `metadata.py`, `ratelimit.py`):** always-on global `FloodWait`/`SlowmodeWait` circuit breakers, fatal auth/ban stop, adaptive DC backoff (relaxes `effective_rpc_gap` up to `min(base*4, 10s)` when `flood_streak >= 2`, decaying after clean RPCs), `sleep_threshold=0` chunk-paced `_patched_get_file`, capped `CdnFileReuploadNeeded` retries, singleflight coalescing, passive `filters.channel | filters.group` message/edit handlers with `_index_version` race guard, `media_group_id` debouncing, one-shot gap catch-up sync, and rate-limited shared `httpx.AsyncClient` for TMDB/Cinemeta (plus opt-in Kitsu/AniList/MAL) with `Retry-After` backoff and 6h negative caching.
-- **Wizard security (`config_store.py`, `wizard.py`):** versioned `pbkdf2$120000$<salt>$<digest>` password hashing, atomic `0600` writes with `fsync`, owner-only first-run claiming via `CONFIG_PASSWORD` or a one-time setup token at `data/.setup_token` (`0600`, deleted after claim; overridable with `SETUP_TOKEN`), fail-closed claiming on corrupt `config.json`, `HttpOnly` `/configure`-scoped cookies, SHA-256 hashed 12h SQLite sessions rotated on password change, CSRF/Origin + JSON content-type checks, and iframe-safe `sessionStorage` + `x-wizard-token` auth (no tokens in URLs).
+- **Wizard security (`config_store.py`, `wizard.py`):** versioned `pbkdf2$210000$<salt>$<digest>` password hashing, atomic `0600` writes with `fsync`, owner-only first-run claiming via `CONFIG_PASSWORD` or a one-time setup token at `data/.setup_token` (`0600`, deleted after claim; overridable with `SETUP_TOKEN`), fail-closed claiming on corrupt `config.json`, `HttpOnly` `/configure`-scoped cookies, SHA-256 hashed 12h SQLite sessions rotated on password change, CSRF/Origin + JSON content-type checks, strict CSP headers, and iframe-safe `sessionStorage` + `x-wizard-token` auth (no tokens in URLs).
 - **Platform notes:**
   - `render.yaml`: `runtime: docker`, `healthCheckPath: /health`; attach a persistent disk at `/app/data` on paid plans to keep SQLite/config across restarts.
   - `app.json`: uses `heroku/heroku-buildpack-activestorage-preview` (for `ffmpeg`/`ffprobe`) ahead of `heroku/python` and sets `TRUST_PROXY_HEADERS=true`.
   - `docker-compose.yml` & `deployment/vps/compose.yaml`: mount `./data:/app/data` (writable by UID `1000`), set `init: true` (reaps `ffmpeg` zombies), `stop_grace_period: 15s`, and `/health` healthcheck.
+  - `deployment/cloudflare-tunnel/` & `deployment/oracle-vps/`: ready-to-run configs and setup scripts for local Cloudflare Tunnel (`cloudflared`) and 24/7 Oracle Cloud Always Free VPS.
+  - `deployment/cloudflare-mtproto/`: architecture guide and `wrangler.toml` template only (no bundled `src/index.js` Worker implementation is included).
   - `deployment/colab/*.ipynb`: tracks `main`, installs `ffmpeg`, and `generate_session.ipynb` uses `in_memory=True, no_updates=True`.
 
 ### Running the offline test suite

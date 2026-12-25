@@ -1,7 +1,8 @@
 import math
 import os
 import re
-from urllib.parse import urlparse
+import secrets
+from urllib.parse import urlparse, urlsplit
 
 try:
     from dotenv import load_dotenv
@@ -88,7 +89,37 @@ _ALLOWED_MEMORY_MODES = frozenset({"auto", "low", "standard"})
 _ALLOWED_META_PROVIDERS = ("auto", "tmdb", "cinemeta", "tvdb", "kitsu", "anilist", "mal")
 _ALLOWED_META_FALLBACK_PROVIDERS = ("cinemeta", "tmdb", "tvdb", "kitsu", "anilist", "mal", "none")
 _ALLOWED_CF_STREAM_MODES = ("off", "cloudflare", "both")
+_ALLOWED_DEPLOYMENT_MODES = ("auto", "local_tunnel", "cloud_vps", "cloud_worker", "cloud_worker_mtproto")
+_ALLOWED_HLS_SEGMENT_TYPES = ("ts", "fmp4")
 _CTRL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_INTERNAL_REQUEST_TOKEN = secrets.token_hex(16)
+
+is_blocked_ssrf_ip = config_store.is_blocked_ssrf_ip
+is_safe_rclone_host = config_store.is_safe_rclone_host
+is_safe_rclone_root = config_store.is_safe_rclone_root
+
+
+def get_internal_request_token() -> str:
+    """Return this process's unguessable token for internal loopback HLS->stream fetches."""
+    return _INTERNAL_REQUEST_TOKEN
+
+
+def get_effective_addon_url(cfg=None) -> str:
+    """Return CF_TUNNEL_URL when tunnel mode is active and ADDON_URL is empty/loopback."""
+    c = cfg if cfg is not None else Config
+    dep_mode = str(getattr(c, "DEPLOYMENT_MODE", "auto") or "auto").strip().lower()
+    tunnel_url = _normalize_cf_stream_url(getattr(c, "CF_TUNNEL_URL", "") or "")
+    base = str(getattr(c, "ADDON_URL", "") or "").strip().rstrip("/")
+    if dep_mode in ("local_tunnel", "cloud_vps") and tunnel_url:
+        host = ""
+        if base:
+            try:
+                host = (urlsplit(base).hostname or "").strip().lower()
+            except ValueError:
+                host = ""
+        if host in ("", "localhost", "127.0.0.1", "::1", "0.0.0.0"):
+            return tunnel_url
+    return base
 
 
 def _normalize_choice(val, allowed, default: str) -> str:
@@ -121,6 +152,34 @@ def _normalize_cf_stream_url(val) -> str:
         or parsed.query
         or parsed.fragment
     ):
+        return ""
+    return s
+
+
+def _normalize_rclone_url(val) -> str:
+    """Return a normalized http(s):// URL without userinfo, query, or fragment, or '' if invalid."""
+    if not isinstance(val, str):
+        return ""
+    s = val.strip().rstrip("/")
+    if not s or len(s) > 300 or _CTRL_OR_WS_RE.search(s):
+        return ""
+    if "@" in s or "?" in s or "#" in s:
+        return ""
+    try:
+        parsed = urlparse(s)
+        _ = parsed.port
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return ""
+    if not is_safe_rclone_host(parsed.hostname, resolve_dns=False):
         return ""
     return s
 _LOW_MEMORY_THRESHOLD_BYTES = 768 * 1024 * 1024
@@ -212,15 +271,28 @@ class Config:
     ENABLE_TVDB = _env_bool("ENABLE_TVDB", "false")
     TVDB_API_KEY = (os.getenv("TVDB_API_KEY") or "").strip()
     TVDB_PIN = (os.getenv("TVDB_PIN") or "").strip()
+    DEPLOYMENT_MODE = _normalize_choice(os.getenv("DEPLOYMENT_MODE"), _ALLOWED_DEPLOYMENT_MODES, "auto")
+    CF_TUNNEL_URL = _normalize_cf_stream_url(os.getenv("CF_TUNNEL_URL") or "")
     CF_STREAM_MODE = _normalize_choice(os.getenv("CF_STREAM_MODE"), _ALLOWED_CF_STREAM_MODES, "off")
     CF_STREAM_URL = _normalize_cf_stream_url(os.getenv("CF_STREAM_URL") or "")
     CF_STREAM_SECRET = (os.getenv("CF_STREAM_SECRET") or "").strip()
     CF_STREAM_TTL_HOURS = _env_int("CF_STREAM_TTL_HOURS", 24, min_val=1, max_val=168)
+    HLS_SEGMENT_TYPE = _normalize_choice(os.getenv("HLS_SEGMENT_TYPE"), _ALLOWED_HLS_SEGMENT_TYPES, "ts")
+    GDRIVE_RCLONE_ENABLED = _env_bool("GDRIVE_RCLONE_ENABLED", "false")
+    GDRIVE_RCLONE_URL = _normalize_rclone_url(os.getenv("GDRIVE_RCLONE_URL") or "")
+    GDRIVE_RCLONE_USER = (os.getenv("GDRIVE_RCLONE_USER") or "").strip()
+    GDRIVE_RCLONE_PASS = (os.getenv("GDRIVE_RCLONE_PASS") or "").strip()
+    GDRIVE_RCLONE_ROOT = (os.getenv("GDRIVE_RCLONE_ROOT") or "/").strip() or "/"
+    GDRIVE_RCLONE_TTL = _env_int("GDRIVE_RCLONE_TTL", 300, min_val=30, max_val=86400)
     MONTHLY_BANDWIDTH_WARN_GB = _env_float("MONTHLY_BANDWIDTH_WARN_GB", 0.0, min_val=0.0, max_val=100000.0)
     MONTHLY_BANDWIDTH_CAP_GB = _env_float("MONTHLY_BANDWIDTH_CAP_GB", 0.0, min_val=0.0, max_val=100000.0)
 
     CONFIG_PASSWORD = os.getenv("CONFIG_PASSWORD", "")
     DISABLE_WIZARD = _env_bool("DISABLE_WIZARD", "false")
+
+    @classmethod
+    def effective_addon_url(cls) -> str:
+        return get_effective_addon_url(cls)
 
     @classmethod
     def is_low_memory(cls) -> bool:
@@ -317,6 +389,7 @@ class Config:
             "ADDON_URL", "API_KEY", "API_HASH", "BOT_TOKEN", "USER_SESSION_STRING",
             "TMDB_API_KEY", "TMDB_LANGUAGE", "TIMEZONE",
             "TVDB_API_KEY", "TVDB_PIN", "CF_STREAM_SECRET",
+            "GDRIVE_RCLONE_USER", "GDRIVE_RCLONE_PASS", "GDRIVE_RCLONE_ROOT",
         ):
             val = getattr(cls, attr, None)
             if isinstance(val, str):
@@ -327,6 +400,8 @@ class Config:
                     stripped = "UTC"
                 elif attr == "TMDB_LANGUAGE" and not stripped:
                     stripped = "en-US"
+                elif attr == "GDRIVE_RCLONE_ROOT" and not stripped:
+                    stripped = "/"
                 setattr(cls, attr, stripped)
 
         for attr in ("TELEGRAM_CHANNEL_ID", "LOG_CHANNEL_ID"):
@@ -353,9 +428,15 @@ class Config:
             cls.META_FALLBACK_PROVIDER, _ALLOWED_META_FALLBACK_PROVIDERS, "cinemeta"
         )
         cls.ENABLE_TVDB = _to_bool(cls.ENABLE_TVDB, False)
+        cls.DEPLOYMENT_MODE = _normalize_choice(cls.DEPLOYMENT_MODE, _ALLOWED_DEPLOYMENT_MODES, "auto")
+        cls.CF_TUNNEL_URL = _normalize_cf_stream_url(cls.CF_TUNNEL_URL)
         cls.CF_STREAM_MODE = _normalize_choice(cls.CF_STREAM_MODE, _ALLOWED_CF_STREAM_MODES, "off")
         cls.CF_STREAM_URL = _normalize_cf_stream_url(cls.CF_STREAM_URL)
         cls.CF_STREAM_TTL_HOURS = _to_int(cls.CF_STREAM_TTL_HOURS, 24, min_val=1, max_val=168)
+        cls.HLS_SEGMENT_TYPE = _normalize_choice(cls.HLS_SEGMENT_TYPE, _ALLOWED_HLS_SEGMENT_TYPES, "ts")
+        cls.GDRIVE_RCLONE_ENABLED = _to_bool(cls.GDRIVE_RCLONE_ENABLED, False)
+        cls.GDRIVE_RCLONE_URL = _normalize_rclone_url(cls.GDRIVE_RCLONE_URL)
+        cls.GDRIVE_RCLONE_TTL = _to_int(cls.GDRIVE_RCLONE_TTL, 300, min_val=30, max_val=86400)
         cls.MONTHLY_BANDWIDTH_WARN_GB = _to_float(cls.MONTHLY_BANDWIDTH_WARN_GB, 0.0, min_val=0.0, max_val=100000.0)
         cls.MONTHLY_BANDWIDTH_CAP_GB = _to_float(cls.MONTHLY_BANDWIDTH_CAP_GB, 0.0, min_val=0.0, max_val=100000.0)
         cls.DISABLE_WIZARD = _to_bool(cls.DISABLE_WIZARD, False)

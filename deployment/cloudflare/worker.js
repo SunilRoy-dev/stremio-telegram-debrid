@@ -23,8 +23,10 @@ const ALLOWED_PREFIXES = [
   "/stream/zip/",
   "/stream/subtitle/",
   "/stream/hls/",
+  "/stream/gdrive/",
+  "/stream/gdrive-sub/",
 ];
-const ALLOWED_KINDS = new Set(["file", "split", "zip", "subtitle", "hls"]);
+const ALLOWED_KINDS = new Set(["file", "split", "zip", "subtitle", "hls", "gdrive", "gdrive-sub"]);
 const PASSTHROUGH_RESPONSE_HEADERS = [
   "content-type",
   "content-length",
@@ -231,6 +233,15 @@ function appendSignedParams(rawUri, expStr, sigLower, originUrl, requestOrigin) 
         candidate.origin === originUrl.origin || candidate.origin === requestOrigin;
       if (!sameHost) {
         return rawUri;
+      }
+      if (candidate.origin === originUrl.origin && requestOrigin) {
+        const reqOriginUrl = new URL(requestOrigin);
+        candidate.protocol = reqOriginUrl.protocol;
+        candidate.host = reqOriginUrl.host;
+        const originBasePath = originUrl.pathname.replace(/\/+$/, "");
+        if (originBasePath && candidate.pathname.startsWith(originBasePath + "/")) {
+          candidate.pathname = candidate.pathname.slice(originBasePath.length);
+        }
       }
       candidate.searchParams.delete("e");
       candidate.searchParams.delete("s");

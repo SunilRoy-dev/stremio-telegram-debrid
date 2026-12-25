@@ -1243,7 +1243,8 @@ assert.match(body, new RegExp(`URI="audio/1\\.m3u8\\?a=1&e=${expVal}&s=${sigVal}
 assert.match(body, /URI="skd:\/\/key-id"/);
 assert.match(body, /URI="data:text\/plain;base64,AAAA"/);
 assert.match(body, new RegExp(`playlist\\.m3u8\\?a=0&e=${expVal}&s=${sigVal}`));
-assert.match(body, new RegExp(`${cfg.originUrl.replace(/\./g, "\\.")}/stream/hls/${cfg.chatId}/42/seg/0/0\\.ts\\?type=movie&e=${expVal}&s=${sigVal}`));
+assert.match(body, new RegExp(`${cfg.cfUrl.replace(/\./g, "\\.")}/stream/hls/${cfg.chatId}/42/seg/0/0\\.ts\\?type=movie&e=${expVal}&s=${sigVal}`));
+assert.equal(body.includes(cfg.originUrl), false);
 assert.match(body, new RegExp(`${cfg.cfUrl.replace(/\./g, "\\.")}/stream/hls/${cfg.chatId}/42/seg/0/1\\.ts\\?e=${expVal}&s=${sigVal}`));
 assert.match(body, /https:\/\/external\.example\.net\/seg\/other\.ts/);
 

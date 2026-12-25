@@ -6,7 +6,7 @@ This folder contains an optional, self-hosted Cloudflare Worker (`worker.js`) th
 
 - Routes playback traffic through Cloudflare's edge network and lets you use a custom HTTPS domain (`*.workers.dev` or your own domain).
 - Protects every stream link with an expiring HMAC-SHA256 signature (`?e=<unix_exp>&s=<32_hex_sig>`), including rewritten HLS `.m3u8` playlists and segment/audio/subtitle URIs.
-- Only forwards `/stream/file/`, `/stream/split/`, `/stream/zip/`, `/stream/subtitle/`, and `/stream/hls/`. Admin, config, manifest, and status routes are blocked (`403`).
+- Only forwards `/stream/file/`, `/stream/split/`, `/stream/zip/`, `/stream/subtitle/`, `/stream/hls/`, `/stream/gdrive/`, and `/stream/gdrive-sub/`. Admin, config, manifest, and status routes are blocked (`403`).
 - **Never shares your Telegram login or session with Cloudflare.** Your Telegram credentials stay strictly on your own origin server.
 
 ## Important note about traffic and caching

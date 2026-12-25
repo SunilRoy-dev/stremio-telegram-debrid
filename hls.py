@@ -48,6 +48,8 @@ _MAX_MP4_SAMPLES = 5_000_000
 _MKV_HEAD_READ_BYTES = 2 * 1024 * 1024
 _MKV_TAIL_SCAN_BYTES = 2 * 1024 * 1024
 _TS_COPY_AUDIO_CODECS = {"aac", "ac3", "eac3", "mp3", "mp2"}
+_SUPPORTED_TS_VIDEO_CODECS = {"h264", "hevc", "mpeg2video", "mpeg1video", "mpeg4"}
+_SUPPORTED_FMP4_VIDEO_CODECS = _SUPPORTED_TS_VIDEO_CODECS | {"av1", "vp9"}
 _UNSUPPORTED_TS_VIDEO_CODECS = {"av1", "vp9"}
 _TEXT_SUB_CODECS = {"subrip", "srt", "webvtt", "ass", "ssa", "mov_text"}
 _TARGET_AAC_AR = 48000
@@ -251,7 +253,7 @@ def _query_suffix(actual_key: str, request: Request, audio_idx: Optional[int] = 
     kind = request.query_params.get("type", "")
     if kind in ("movie", "series"):
         qs_parts.append(f"type={kind}")
-    profile = str(request.query_params.get("profile", "") or "").strip()[:64]
+    profile = str(request.query_params.get("profile", "") or getattr(request.state, "profile", "") or "").strip()[:64]
     if profile:
         qs_parts.append(f"profile={urllib.parse.quote(profile, safe='')}")
     return ("?" + "&".join(qs_parts)) if qs_parts else ""
@@ -493,7 +495,9 @@ def _parse_moov_keyframes(moov: bytes, start_time: float = 0.0) -> list:
 
                     if sample_idx in stss_set:
                         pts = dts + cur_cto - edit_media_time
-                        t_sec = pts / timescale + edit_delay_sec + start_time
+                        # ffprobe vstream.start_time already reflects elst empty-edit delay; avoid double-adding it
+                        base_off = edit_delay_sec if start_time == 0.0 else start_time
+                        t_sec = pts / timescale + base_off
                         if t_sec >= start_time - 0.5:
                             kfs.append(round(max(start_time, t_sec), 6))
                     dts += sd
@@ -1197,10 +1201,12 @@ def _build_segments_from_keyframes(
 
 
 def _local_part_url(local_base: str, chat_id, msg_id: int, fn: str) -> str:
-    params = ["internal=1"]
-    if Config.API_KEY:
-        params.append(f"api_key={urllib.parse.quote(Config.API_KEY, safe='')}")
-    return f"{local_base}/stream/file/{chat_id}/{msg_id}/{urllib.parse.quote(fn, safe='')}?{'&'.join(params)}"
+    from config import get_internal_request_token
+    tok = urllib.parse.quote(get_internal_request_token(), safe="")
+    # Use ephemeral in-process loopback token instead of putting Config.API_KEY in subprocess argv
+    params = ["internal=1", f"internal_token={tok}"]
+    safe_chat = urllib.parse.quote(str(chat_id), safe="")
+    return f"{local_base}/stream/file/{safe_chat}/{msg_id}/{urllib.parse.quote(fn, safe='')}?{'&'.join(params)}"
 
 
 def _parse_hls_msg_ids(msg_ids_str: str) -> List[int]:
@@ -1637,6 +1643,10 @@ async def get_hls_plan(chat_id, msg_ids_str: str, local_base: str) -> dict:
         if not fut.done():
             fut.set_result(plan)
         return plan
+    except asyncio.CancelledError:
+        if not fut.done():
+            fut.cancel()
+        raise
     except Exception as e:
         if not fut.done():
             fut.set_exception(e)
@@ -1720,7 +1730,19 @@ async def _build_hls_plan(chat_id, chat_val, msg_ids_str: str, cache_key: str, l
         streams = probe.get("streams") or []
         probe_chapters = _parse_ffprobe_chapters(probe)
 
-        vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
+        # Skip embedded cover art (attached_pic=1) so MJPEG/PNG thumbnails aren't treated as the main video stream
+        vstream = next(
+            (
+                s for s in streams
+                if s.get("codec_type") == "video"
+                and not (s.get("disposition") or {}).get("attached_pic")
+                and (s.get("codec_name") or "").strip().lower() not in ("mjpeg", "png", "bmp", "webp")
+            ),
+            None,
+        ) or next(
+            (s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")),
+            None,
+        )
         astreams = [s for s in streams if s.get("codec_type") == "audio"]
         text_subs = [
             s for s in streams
@@ -1904,34 +1926,46 @@ async def _build_hls_plan(chat_id, chat_val, msg_ids_str: str, cache_key: str, l
                 "target_ar": None if track_copy else _TARGET_AAC_AR,
             }
 
+    default_audio_idx = 0
+    for tr in audio_tracks:
+        if bool(tr.get("default")):
+            default_audio_idx = int(tr["index"])
+            break
+
     for p in parts_plan:
-        cfg0 = _part_audio_cfg(p, 0)
-        p["audio_map_idx"] = cfg0.get("audio_map_idx")
-        p["acodec"] = cfg0.get("acodec")
-        p["sample_rate"] = cfg0.get("sample_rate")
-        p["channels"] = cfg0.get("channels")
-        p["audio_copy"] = cfg0.get("audio_copy", True)
-        p["target_ac"] = cfg0.get("target_ac")
-        p["target_ar"] = cfg0.get("target_ar")
+        cfg_def = _part_audio_cfg(p, default_audio_idx)
+        p["audio_map_idx"] = cfg_def.get("audio_map_idx")
+        p["acodec"] = cfg_def.get("acodec")
+        p["sample_rate"] = cfg_def.get("sample_rate")
+        p["channels"] = cfg_def.get("channels")
+        p["audio_copy"] = cfg_def.get("audio_copy", True)
+        p["target_ac"] = cfg_def.get("target_ac")
+        p["target_ar"] = cfg_def.get("target_ar")
 
     primary_vstream = next((v for v in part_vstreams_all if v), None)
     vcodecs = {p["vcodec"] for p in parts_plan if p.get("vcodec")}
-    unsupported_v = sorted(vcodecs & _UNSUPPORTED_TS_VIDEO_CODECS)
+    seg_type = str(getattr(Config, "HLS_SEGMENT_TYPE", "ts") or "ts").strip().lower()
+    use_fmp4 = seg_type == "fmp4"
+    allowed_v = _SUPPORTED_FMP4_VIDEO_CODECS if use_fmp4 else _SUPPORTED_TS_VIDEO_CODECS
+    unsupported_v = sorted(vc for vc in vcodecs if vc not in allowed_v)
     hls_supported = True
     warning = None
     if not primary_vstream:
         hls_supported = False
-        warning = "No video stream found for MPEG-TS HLS; use Direct Part playback"
+        warning = "No video stream found for HLS; use Direct Part playback"
     elif unsupported_v:
         hls_supported = False
-        warning = "AV1/VP9 video is not supported in MPEG-TS HLS; use Direct Part playback"
+        if use_fmp4:
+            warning = f"Video codec ({', '.join(unsupported_v)}) is not supported in HLS; use Direct Part playback"
+        else:
+            warning = "AV1/VP9 or non-MPEG-TS video codec is not supported in MPEG-TS HLS; enable fMP4 HLS or use Direct Part playback"
 
-    cfg0 = _part_audio_cfg(parts_plan[0], 0)
+    cfg_def0 = _part_audio_cfg(parts_plan[0], default_audio_idx)
     codec_parts = []
     v_rfc = _video_rfc6381(primary_vstream)
     if v_rfc:
         codec_parts.append(v_rfc)
-    a_rfc = _audio_rfc6381(cfg0.get("acodec"), cfg0.get("aprofile") or "", bool(cfg0.get("audio_copy", True)))
+    a_rfc = _audio_rfc6381(cfg_def0.get("acodec"), cfg_def0.get("aprofile") or "", bool(cfg_def0.get("audio_copy", True)))
     if a_rfc:
         codec_parts.append(a_rfc)
     codecs_str = ",".join(codec_parts)
@@ -1950,12 +1984,14 @@ async def _build_hls_plan(chat_id, chat_val, msg_ids_str: str, cache_key: str, l
         "msg_ids": msg_ids_str,
         "parts": parts_plan,
         "audio_tracks": audio_tracks,
+        "default_audio_idx": default_audio_idx,
         "subtitle_tracks": canonical_subs,
         "chapters": chapters,
         "total_duration": round(total_duration, 6),
         "total_size": total_size,
         "audio_copy": unified_audio_copy,
         "hls_supported": hls_supported,
+        "hls_segment_type": "fmp4" if use_fmp4 else "ts",
         "warning": warning,
         "codecs": codecs_str,
         "hdr": hdr_label,
@@ -2139,9 +2175,12 @@ class _PartSession:
                 cmd.extend(["-output_ts_offset", f"{-part_ref_start:.6f}"])
 
         seg_pattern = os.path.join(self.temp_dir, "seg_%05d.ts")
-        if self.audio_only:
-            # Cut audio-only TS segments at exact planned video segment boundaries.
-            cuts = [f"{max(0.001, seg_end - fmt_start):.6f}" for _, seg_end in part["segments"][self.base_s_idx:-1]]
+        use_fmp4 = (self.plan.get("hls_segment_type") == "fmp4") and not self.audio_only
+        if self.audio_only or (is_mid_seek and not use_fmp4):
+            # Use exact planned segment boundary cuts on mid-seek (video & audio-only) so
+            # segment indices and durations never drift from playlist.m3u8 / audio/{idx}.m3u8.
+            ref_origin = part_ref_start if part_ref_start > 0.0 else fmt_start
+            cuts = [f"{max(0.001, seg_end - ref_origin):.6f}" for _, seg_end in part["segments"][self.base_s_idx:-1]]
             cmd.extend(["-muxdelay", "0", "-muxpreload", "0", "-f", "segment", "-segment_format", "mpegts"])
             if cuts:
                 cmd.extend(["-segment_times", ",".join(cuts)])
@@ -2163,8 +2202,10 @@ class _PartSession:
                 "-hls_flags", "temp_file",
                 "-start_number", str(self.base_s_idx),
                 "-hls_segment_filename", seg_pattern,
-                pl_path,
             ])
+            if use_fmp4:
+                cmd.extend(["-hls_segment_type", "fmp4"])
+            cmd.append(pl_path)
 
         try:
             self.proc = await asyncio.create_subprocess_exec(
@@ -2198,13 +2239,26 @@ class _PartSession:
         disk_limit = _session_disk_limit_bytes()
         while True:
             self.last_access = time.monotonic()
+            # Resume POSIX-paused ffmpeg if backpressure had stopped it
+            if getattr(self, "_sigstopped", False) and self.proc is not None and self.proc.returncode is None:
+                import signal
+                sigcont = getattr(signal, "SIGCONT", None)
+                if sigcont is not None:
+                    try:
+                        os.kill(self.proc.pid, sigcont)
+                    except OSError:
+                        pass
+                self._sigstopped = False
             if self._is_seg_ready(s_idx):
-                with open(path, "rb") as f:
-                    data = f.read()
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
+                def _read_and_unlink(p=path):
+                    with open(p, "rb") as f:
+                        buf = f.read()
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+                    return buf
+                data = await asyncio.to_thread(_read_and_unlink)
                 self.last_served_idx = max(self.last_served_idx, s_idx)
                 _prune_old_segments(self.temp_dir, max(0, s_idx - 1))
                 self._scan_max_emitted()
@@ -2227,10 +2281,19 @@ class _PartSession:
             if self.proc is not None and self.proc.returncode is None:
                 disk_bytes, unconsumed_after = _dir_size_and_unconsumed(self.temp_dir, s_idx)
                 if unconsumed_after > 0 and (unconsumed_after >= _MAX_SESSION_AHEAD_SEGS or disk_bytes >= disk_limit):
-                    logger.debug(
-                        f"Backpressure pausing session {self.key}: unconsumed={unconsumed_after}, disk={disk_bytes}"
-                    )
-                    await _kill_and_reap(self.proc)
+                    import signal
+                    sigstop = getattr(signal, "SIGSTOP", None)
+                    if sigstop is not None and not getattr(self, "_sigstopped", False):
+                        try:
+                            os.kill(self.proc.pid, sigstop)
+                            self._sigstopped = True
+                        except OSError:
+                            await _kill_and_reap(self.proc)
+                    else:
+                        logger.debug(
+                            f"Backpressure pausing session {self.key}: unconsumed={unconsumed_after}, disk={disk_bytes}"
+                        )
+                        await _kill_and_reap(self.proc)
 
             if self.proc is not None and self.proc.returncode is not None:
                 if self._is_seg_ready(s_idx):
@@ -2292,6 +2355,8 @@ async def close_all_sessions():
         await sess.close()
     for proc in list(_active_procs):
         await _kill_and_reap(proc)
+    if _cleanup_tasks:
+        await asyncio.gather(*list(_cleanup_tasks), return_exceptions=True)
 
 
 async def _session_reaper():
@@ -2300,6 +2365,7 @@ async def _session_reaper():
             await asyncio.sleep(_WATCHDOG_INTERVAL_S)
             now = time.monotonic()
             idle_ttl = _session_idle_ttl_s()
+            disk_limit = _session_disk_limit_bytes()
             to_close = []
             async with _get_sessions_lock():
                 for skey, sess in list(_sessions.items()):
@@ -2307,6 +2373,22 @@ async def _session_reaper():
                         if _sessions.get(skey) is sess:
                             _sessions.pop(skey, None)
                         to_close.append(sess)
+                    elif sess.proc is not None and sess.proc.returncode is None:
+                        # Apply backpressure even while paused so ffmpeg cannot fill tmpfs while idle
+                        disk_bytes, unconsumed_after = _dir_size_and_unconsumed(sess.temp_dir, sess.last_served_idx)
+                        if unconsumed_after >= _MAX_SESSION_AHEAD_SEGS or disk_bytes >= disk_limit:
+                            import signal
+                            sigstop = getattr(signal, "SIGSTOP", None)
+                            if sigstop is not None and not getattr(sess, "_sigstopped", False):
+                                try:
+                                    os.kill(sess.proc.pid, sigstop)
+                                    sess._sigstopped = True
+                                except OSError:
+                                    _sessions.pop(skey, None)
+                                    to_close.append(sess)
+                            elif sigstop is None:
+                                _sessions.pop(skey, None)
+                                to_close.append(sess)
                 if not _sessions:
                     for sess in to_close:
                         await sess.close()
@@ -2334,6 +2416,11 @@ async def _get_or_create_session(
     skey = (plan["chat_id"], plan["msg_ids"], audio_idx, p_idx, bool(audio_only))
     to_close = []
     max_sess = _max_sessions()
+    if max_sess == 1 and audio_only:
+        # Avoid thrashing video + alternate-audio sessions on every segment in low-memory mode
+        max_sess = 2
+    elif max_sess == 1 and any(k[4] for k in _sessions if k[0] == plan["chat_id"] and k[1] == plan["msg_ids"]):
+        max_sess = 2
 
     async with _get_sessions_lock():
         existing = _sessions.get(skey)
@@ -2590,7 +2677,7 @@ def _shift_and_merge_vtt(part_vtts: List[Tuple[str, float]]) -> str:
             cues.append((st_shifted, en_shifted, settings, payload))
 
     cues.sort(key=lambda c: (c[0], c[1]))
-    out = ["WEBVTT"]
+    out = ["WEBVTT", "X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"]
     for st, en, settings, payload in cues:
         out.append(f"{_format_vtt_ts(st)} --> {_format_vtt_ts(en)}{settings}\n{payload}")
     return "\n\n".join(out) + "\n"
@@ -2692,14 +2779,15 @@ async def _get_subtitle_vtt(plan: dict, sub_idx: int, local_base: str) -> bytes:
             _sub_cache_put(mem_key, data)
             return data
 
-    # Reject multi-GB linear downloads upfront so subtitle requests never starve Telegram bandwidth.
+    # Reject multi-GB or unknown-size linear downloads upfront so subtitle requests never starve Telegram bandwidth.
     for part in plan["parts"]:
         if (part.get("subtitle_tracks_map") or {}).get(str(sub_idx)):
-            if int(part.get("size") or 0) > _MAX_SUB_EXTRACT_FILE_BYTES:
+            psize = int(part.get("size") or 0)
+            if psize <= 0 or psize > _MAX_SUB_EXTRACT_FILE_BYTES:
                 raise HTTPException(
                     status_code=422,
                     detail=(
-                        "Embedded subtitle extraction disabled for very large files to avoid "
+                        "Embedded subtitle extraction disabled for very large or unknown-size files to avoid "
                         "excess Telegram downloads; upload a companion .srt/.vtt file instead"
                     ),
                 )
@@ -2832,7 +2920,7 @@ async def hls_info(chat_id: str, message_ids: str, request: Request, api_key: st
     )
 
 
-@router.get("/stream/hls/{chat_id}/{message_ids}/master.m3u8")
+@router.api_route("/stream/hls/{chat_id}/{message_ids}/master.m3u8", methods=["GET", "HEAD"])
 async def hls_master(chat_id: str, message_ids: str, request: Request, api_key: str = ""):
     actual_key = _check_api_key(request, api_key)
     if not is_available():
@@ -2848,14 +2936,13 @@ async def hls_master(chat_id: str, message_ids: str, request: Request, api_key: 
 
     lines = [
         "#EXTM3U",
-        "#EXT-X-VERSION:4",
+        "#EXT-X-VERSION:7",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
     ]
 
-    default_audio_idx = 0
-    for tr in audio_tracks:
-        if bool(tr.get("default")):
-            default_audio_idx = int(tr["index"])
-            break
+    default_audio_idx = int(plan.get("default_audio_idx") or 0)
+    if audio_tracks and not any(int(tr["index"]) == default_audio_idx for tr in audio_tracks):
+        default_audio_idx = int(audio_tracks[0]["index"])
 
     for tr in audio_tracks:
         t_idx = int(tr["index"])
@@ -2895,8 +2982,9 @@ async def hls_master(chat_id: str, message_ids: str, request: Request, api_key: 
 
     total_dur = max(1.0, float(plan.get("total_duration") or 1.0))
     total_size = max(0, int(plan.get("total_size") or 0))
-    bandwidth = max(256000, int((total_size * 8.0) / total_dur))
-    stream_attrs = [f"BANDWIDTH={bandwidth}"]
+    avg_bandwidth = max(256000, int((total_size * 8.0) / total_dur))
+    peak_bandwidth = max(avg_bandwidth, int(avg_bandwidth * 1.25))
+    stream_attrs = [f"BANDWIDTH={peak_bandwidth}", f"AVERAGE-BANDWIDTH={avg_bandwidth}"]
     codecs_str = (plan.get("codecs") or "").strip()
     if codecs_str:
         stream_attrs.append(f'CODECS="{_m3u8_quote(codecs_str)}"')
@@ -2907,8 +2995,11 @@ async def hls_master(chat_id: str, message_ids: str, request: Request, api_key: 
     lines.append(f"#EXT-X-STREAM-INF:{','.join(stream_attrs)}")
     lines.append(f"playlist.m3u8{_query_suffix(actual_key, request, audio_idx=default_audio_idx)}")
 
+    content_str = "\n".join(lines) + "\n"
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/vnd.apple.mpegurl", headers=_hls_headers())
     return Response(
-        content="\n".join(lines) + "\n",
+        content=content_str,
         media_type="application/vnd.apple.mpegurl",
         headers=_hls_headers(),
     )
@@ -2937,7 +3028,7 @@ def _render_vod_playlist(plan: dict, seg_uri_builder) -> str:
     return "\n".join(lines) + "\n"
 
 
-@router.get("/stream/hls/{chat_id}/{message_ids}/playlist.m3u8")
+@router.api_route("/stream/hls/{chat_id}/{message_ids}/playlist.m3u8", methods=["GET", "HEAD"])
 async def hls_playlist(chat_id: str, message_ids: str, request: Request, api_key: str = ""):
     actual_key = _check_api_key(request, api_key)
     if not is_available():
@@ -2951,6 +3042,8 @@ async def hls_playlist(chat_id: str, message_ids: str, request: Request, api_key
     _ensure_hls_supported(plan)
     audio_idx = _parse_audio_idx_param(request, plan)
 
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/vnd.apple.mpegurl", headers=_hls_headers())
     qs = _query_suffix(actual_key, request, audio_idx=audio_idx if audio_idx > 0 else None)
     body = _render_vod_playlist(plan, lambda p_idx, s_idx: f"seg/{p_idx}/{s_idx}.ts{qs}")
 
@@ -3005,8 +3098,6 @@ async def hls_audio_segment(
     api_key: str = "",
 ):
     _check_api_key(request, api_key)
-    if not is_available():
-        raise HTTPException(status_code=501, detail="ffmpeg is not available")
     if audio_idx < 0:
         raise HTTPException(status_code=400, detail="Invalid audio track index")
     if await request.is_disconnected():
@@ -3016,6 +3107,8 @@ async def hls_audio_segment(
     allowed, bw_info = check_bandwidth_cap()
     if not allowed:
         return _bandwidth_exceeded_response(bw_info)
+    if not is_available():
+        raise HTTPException(status_code=501, detail="ffmpeg is not available")
 
     local_base = _local_base_from_request(request)
     plan = await get_hls_plan(chat_id, message_ids, local_base)
@@ -3039,6 +3132,8 @@ async def hls_audio_segment(
 
     data = await _produce_segment(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=True)
     _schedule_prefetch(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=True)
+    if await request.is_disconnected():
+        return Response(status_code=499)
     _record_bandwidth_bytes(len(data))
 
     return Response(
@@ -3084,8 +3179,11 @@ async def hls_subtitle_playlist(
         f"{sub_idx}.vtt{qs}",
         "#EXT-X-ENDLIST",
     ]
+    content_str = "\n".join(lines) + "\n"
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/vnd.apple.mpegurl", headers=_hls_headers())
     return Response(
-        content="\n".join(lines) + "\n",
+        content=content_str,
         media_type="application/vnd.apple.mpegurl",
         headers=_hls_headers(),
     )
@@ -3100,12 +3198,17 @@ async def hls_subtitle_vtt(
     api_key: str = "",
 ):
     _check_api_key(request, api_key)
-    if not is_available():
-        raise HTTPException(status_code=501, detail="ffmpeg is not available")
     if sub_idx < 0:
         raise HTTPException(status_code=400, detail="Invalid subtitle track index")
     if await request.is_disconnected():
         return Response(status_code=499)
+
+    from streaming import check_bandwidth_cap, _bandwidth_exceeded_response, _record_bandwidth_bytes
+    allowed, bw_info = check_bandwidth_cap()
+    if not allowed:
+        return _bandwidth_exceeded_response(bw_info)
+    if not is_available():
+        raise HTTPException(status_code=501, detail="ffmpeg is not available")
 
     local_base = _local_base_from_request(request)
     plan = await get_hls_plan(chat_id, message_ids, local_base)
@@ -3116,8 +3219,9 @@ async def hls_subtitle_vtt(
     if await request.is_disconnected():
         return Response(status_code=499)
 
-    from streaming import _record_bandwidth_bytes
     data = await _get_subtitle_vtt(plan, sub_idx, local_base)
+    if await request.is_disconnected():
+        return Response(status_code=499)
     _record_bandwidth_bytes(len(data))
     return Response(
         content=data,
@@ -3158,8 +3262,6 @@ async def hls_segment(
     api_key: str = "",
 ):
     _check_api_key(request, api_key)
-    if not is_available():
-        raise HTTPException(status_code=501, detail="ffmpeg is not available")
     if await request.is_disconnected():
         return Response(status_code=499)
 
@@ -3167,6 +3269,8 @@ async def hls_segment(
     allowed, bw_info = check_bandwidth_cap()
     if not allowed:
         return _bandwidth_exceeded_response(bw_info)
+    if not is_available():
+        raise HTTPException(status_code=501, detail="ffmpeg is not available")
 
     _parse_audio_idx_param(request)
     local_base = _local_base_from_request(request)
@@ -3187,27 +3291,30 @@ async def hls_segment(
     fg_key = _seg_cache_key(plan, audio_idx, part_idx, seg_idx, audio_only=False)
     _cancel_stale_prefetch(scope_key, keep_seg_key=fg_key)
 
+    data = await _produce_segment(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=False)
+    _schedule_prefetch(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=False)
+    if await request.is_disconnected():
+        return Response(status_code=499)
+    _record_bandwidth_bytes(len(data))
+
     t0, _ = part["segments"][seg_idx]
     elapsed = part["offset_time"] + max(0.0, t0 - float(part.get("start_time") or 0.0))
     total_dur = plan["total_duration"] or 1.0
     virtual_pos = int((elapsed / total_dur) * plan["total_size"])
     chat_val = _to_int_chat(chat_id)
-    meta_id = f"tgfile_{chat_val}_{message_ids}" if len(plan["parts"]) == 1 else f"tgfile_split_{chat_val}_{message_ids}"
+    canon_ids = plan["msg_ids"]
+    meta_id = f"tgfile_{chat_val}_{canon_ids}" if len(plan["parts"]) == 1 else f"tgfile_split_{chat_val}_{canon_ids}"
     record_play(
         request,
-        f"hls:{chat_val}:{message_ids}",
+        f"hls:{chat_val}:{canon_ids}",
         meta_id,
         plan["parts"][0]["filename"],
         plan["total_size"],
         virtual_pos,
         chat_val,
         plan["parts"][0]["msg_id"],
-        profile=request.query_params.get("profile", ""),
+        profile=str(request.query_params.get("profile", "") or getattr(request.state, "profile", "") or "").strip()[:64],
     )
-
-    data = await _produce_segment(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=False)
-    _schedule_prefetch(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=False)
-    _record_bandwidth_bytes(len(data))
 
     return Response(
         content=data,

@@ -132,6 +132,11 @@
       "description": "Memory tuning profile: auto (detect low-memory hosts), low (512 MB containers), or standard (default: auto)",
       "required": false
     },
+    "HLS_SEGMENT_TYPE": {
+      "description": "HLS segment container format: ts (default MPEG-TS) or fmp4 (opt-in fragmented MP4 for AV1/VP9/HDR)",
+      "required": false,
+      "value": "ts"
+    },
     "ENABLE_ANIME_KITSU": {
       "description": "Enable optional anime metadata lookup via Kitsu (true/false, default: false)",
       "required": false
@@ -188,6 +193,42 @@
       "description": "Expiry lifetime in hours for signed Cloudflare proxy stream links (1-168, default: 24)",
       "required": false,
       "value": "24"
+    },
+    "DEPLOYMENT_MODE": {
+      "description": "Deployment/streaming mode: auto, local_tunnel, cloud_vps, cloud_worker, or cloud_worker_mtproto (default: auto)",
+      "required": false,
+      "value": "auto"
+    },
+    "CF_TUNNEL_URL": {
+      "description": "Optional HTTPS URL of your Cloudflare Tunnel (used when ADDON_URL is empty or localhost)",
+      "required": false
+    },
+    "GDRIVE_RCLONE_ENABLED": {
+      "description": "Enable optional personal Google Drive browsing/streaming via rclone serve http (true/false, default: false)",
+      "required": false,
+      "value": "false"
+    },
+    "GDRIVE_RCLONE_URL": {
+      "description": "Base HTTP/HTTPS URL of your rclone serve http endpoint",
+      "required": false
+    },
+    "GDRIVE_RCLONE_USER": {
+      "description": "Optional HTTP Basic Auth username for rclone serve http",
+      "required": false
+    },
+    "GDRIVE_RCLONE_PASS": {
+      "description": "Optional HTTP Basic Auth password for rclone serve http (secret)",
+      "required": false
+    },
+    "GDRIVE_RCLONE_ROOT": {
+      "description": "Starting directory path inside the rclone remote (default: /)",
+      "required": false,
+      "value": "/"
+    },
+    "GDRIVE_RCLONE_TTL": {
+      "description": "Directory listing cache TTL in seconds (30-86400, default: 300)",
+      "required": false,
+      "value": "300"
     }
   },
   "buildpacks": [
