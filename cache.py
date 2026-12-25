@@ -6,6 +6,7 @@ across restarts so Telegram API calls stay minimal.
 
 import os
 import json
+import math
 import time
 import sqlite3
 import logging
@@ -29,10 +30,11 @@ DB_PATH = _DEFAULT_DB
 class MediaInfo:
     """Lightweight stand-in for pyrogram media metadata."""
 
-    def __init__(self, file_name, file_size, mime_type):
+    def __init__(self, file_name, file_size, mime_type, file_unique_id: str = ""):
         self.file_name = file_name
         self.file_size = file_size
         self.mime_type = mime_type
+        self.file_unique_id = file_unique_id or ""
 
 
 class ChatInfo:
@@ -43,10 +45,21 @@ class ChatInfo:
 class CachedMessage:
     """Lightweight stand-in for pyrogram Message objects restored from cache."""
 
-    def __init__(self, msg_id, chat_id, kind, file_name, file_size, mime_type, caption, date):
+    def __init__(
+        self,
+        msg_id,
+        chat_id,
+        kind,
+        file_name,
+        file_size,
+        mime_type,
+        caption,
+        date,
+        file_unique_id: str = "",
+    ):
         self.id = msg_id
         self.chat = ChatInfo(chat_id)
-        media = MediaInfo(file_name, file_size, mime_type) if kind else None
+        media = MediaInfo(file_name, file_size, mime_type, file_unique_id=file_unique_id) if kind else None
         self.video = media if kind == "video" else None
         self.document = media if kind == "document" else None
         self.audio = media if kind == "audio" else None
@@ -67,7 +80,10 @@ def msg_to_dict(msg) -> dict:
     )
     date = getattr(msg, "date", None)
     if isinstance(date, datetime):
-        date_epoch = date.timestamp()
+        if date.tzinfo is None:
+            date_epoch = date.replace(tzinfo=timezone.utc).timestamp()
+        else:
+            date_epoch = date.timestamp()
     elif isinstance(date, (int, float)):
         date_epoch = float(date)
     else:
@@ -81,6 +97,7 @@ def msg_to_dict(msg) -> dict:
         "mime_type": getattr(media, "mime_type", None) if media else None,
         "caption": getattr(msg, "caption", None) or "",
         "date": date_epoch,
+        "file_unique_id": (getattr(media, "file_unique_id", None) or "") if media else "",
     }
 
 
@@ -99,6 +116,7 @@ def dict_to_msg(d: dict) -> CachedMessage:
         mime_type=d.get("mime_type"),
         caption=d.get("caption") or "",
         date=date_dt,
+        file_unique_id=d.get("file_unique_id") or "",
     )
 
 
@@ -110,12 +128,19 @@ def _max_cache_entries() -> int:
         return 5000
 
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _PRUNE_INTERVAL_S = 300.0
 _PRUNE_EVERY_WRITES = 100
+_CKPT_INTERVAL_S = 600.0
+_CKPT_EVERY_WRITES = 500
+_FTS_REBUILD_BATCH = 500
+_LIKE_FALLBACK_SCAN_LIMIT = 2000
 _last_prune_mono = 0.0
 _writes_since_prune = 0
+_last_ckpt_mono = 0.0
+_writes_since_ckpt = 0
 _fts_enabled = False
+_overrides_cache: Optional[list] = None
 
 
 _APOSTROPHE_RE = re.compile(r"['\u2019]+")
@@ -130,7 +155,20 @@ _COMPANION_SUB_TAG_RE = re.compile(
     r"chi|zho|zh-cn|zh-tw|ara|dut|nld|pol|tur|ind|sdh|forced|cc|sub|subtitle|srt|vtt))+$",
     re.IGNORECASE,
 )
-_norm_conn_id = None
+_conn_seq = 0
+_norm_conn_ref = None
+_norm_conn_gen = -1
+
+
+def _safe_rollback_locked(c: sqlite3.Connection = None):
+    target = c if c is not None else conn
+    if target is None:
+        return
+    try:
+        if target.in_transaction:
+            target.rollback()
+    except Exception:
+        pass
 
 
 def _norm_text_py(text) -> str:
@@ -182,154 +220,210 @@ def _fts_insert_rows_locked(c: sqlite3.Connection, rows: list):
 
 def _fts_rebuild_locked(c: sqlite3.Connection):
     c.execute("DELETE FROM channel_messages_fts")
-    src_rows = c.execute("SELECT rowid, chat_id, msg_id, file_name, caption FROM channel_messages").fetchall()
-    if src_rows:
+    cur = c.execute("SELECT rowid, chat_id, msg_id, file_name, caption FROM channel_messages")
+    while True:
+        batch = cur.fetchmany(_FTS_REBUILD_BATCH)
+        if not batch:
+            break
         _fts_insert_rows_locked(
             c,
-            [(r[0], r[1], r[2], _fts_row_text(r[3], r[4])) for r in src_rows],
+            [(r[0], r[1], r[2], _fts_row_text(r[3], r[4])) for r in batch],
         )
 
 
 def _ensure_norm_func(c: sqlite3.Connection):
-    global _norm_conn_id
-    if _norm_conn_id == id(c):
+    global _norm_conn_ref, _norm_conn_gen, _conn_seq
+    if _norm_conn_ref is c and _norm_conn_gen == _conn_seq:
         return
     try:
         c.create_function("norm_text", 1, _normalize_search_text, deterministic=True)
     except TypeError:
         c.create_function("norm_text", 1, _normalize_search_text)
-    _norm_conn_id = id(c)
+    _norm_conn_ref = c
+    _norm_conn_gen = _conn_seq
+
+
+def _ensure_column(c: sqlite3.Connection, table: str, column: str, ddl_type: str):
+    cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
 
 
 def _open_and_migrate(path: str) -> sqlite3.Connection:
-    global _fts_enabled
+    global _fts_enabled, _conn_seq, _norm_conn_ref, _norm_conn_gen
     c = sqlite3.connect(path, timeout=30.0, check_same_thread=False)
-    c.execute("PRAGMA busy_timeout=5000")
-    check = c.execute("PRAGMA quick_check(1)").fetchone()
-    if not check or str(check[0]).lower() != "ok":
-        c.close()
-        raise sqlite3.DatabaseError(f"SQLite quick_check failed: {check}")
-    c.execute("PRAGMA journal_mode=WAL")
-    c.execute("PRAGMA synchronous=NORMAL")
-    c.execute("PRAGMA temp_store=MEMORY")
-    _ensure_norm_func(c)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS kv_cache (
-            ns TEXT NOT NULL,
-            key TEXT NOT NULL,
-            value TEXT NOT NULL,
-            expires REAL NOT NULL,
-            PRIMARY KEY (ns, key)
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS watch_sessions (
-            file_key TEXT PRIMARY KEY,
-            meta_id TEXT,
-            display_name TEXT,
-            poster TEXT,
-            kind TEXT,
-            show_meta_id TEXT,
-            show_name TEXT,
-            show_poster TEXT,
-            total_bytes INTEGER,
-            max_pos INTEGER,
-            last_pos INTEGER,
-            play_count INTEGER,
-            started_at REAL,
-            last_seen REAL,
-            completed INTEGER
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS show_map (
-            chat_id TEXT,
-            msg_id INTEGER,
-            show_meta_id TEXT,
-            show_name TEXT,
-            PRIMARY KEY (chat_id, msg_id)
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS channel_messages (
-            chat_id TEXT NOT NULL,
-            msg_id INTEGER NOT NULL,
-            kind TEXT,
-            file_name TEXT,
-            file_size INTEGER,
-            mime_type TEXT,
-            caption TEXT,
-            date REAL,
-            PRIMARY KEY (chat_id, msg_id)
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS media_overrides (
-            match_key TEXT PRIMARY KEY,
-            title TEXT NOT NULL DEFAULT '',
-            imdb_id TEXT NOT NULL DEFAULT '',
-            year INTEGER,
-            media_type TEXT NOT NULL DEFAULT '',
-            notes TEXT NOT NULL DEFAULT '',
-            updated_at REAL NOT NULL DEFAULT 0
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS channel_cursors (
-            chat_id TEXT PRIMARY KEY,
-            last_msg_id INTEGER NOT NULL DEFAULT 0,
-            last_event_at REAL NOT NULL DEFAULT 0,
-            last_sync_at REAL NOT NULL DEFAULT 0,
-            indexed_count INTEGER NOT NULL DEFAULT 0
-        )
-    """)
-    c.execute("CREATE INDEX IF NOT EXISTS idx_kv_expires ON kv_cache (expires)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_kv_ns_expires ON kv_cache (ns, expires)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_chan_date ON channel_messages (chat_id, date DESC, msg_id DESC)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_chan_all_date ON channel_messages (date DESC, msg_id DESC)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_watch_kind_seen ON watch_sessions (kind, last_seen DESC)")
-
-    ver_row = c.execute("PRAGMA user_version").fetchone()
-    ver = int(ver_row[0] or 0) if ver_row else 0
-
-    # Non-destructive seed of channel_cursors for existing rows
-    cursor_rows = c.execute(
-        "SELECT chat_id, MAX(msg_id), COUNT(*) FROM channel_messages GROUP BY chat_id"
-    ).fetchall()
-    for cid, max_mid, cnt in cursor_rows:
-        c.execute(
-            "INSERT INTO channel_cursors (chat_id, last_msg_id, last_event_at, last_sync_at, indexed_count) "
-            "VALUES (?, ?, 0, 0, ?) "
-            "ON CONFLICT(chat_id) DO UPDATE SET "
-            "last_msg_id = MAX(channel_cursors.last_msg_id, excluded.last_msg_id), "
-            "indexed_count = excluded.indexed_count",
-            (str(cid), int(max_mid or 0), int(cnt or 0)),
-        )
-
-    fts_ok = False
     try:
-        existed = c.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_messages_fts'"
-        ).fetchone() is not None
-        c.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS channel_messages_fts USING fts5("
-            "chat_id UNINDEXED, msg_id UNINDEXED, search_text, "
-            "tokenize='unicode61 remove_diacritics 2')"
-        )
-        fts_ok = True
-        msg_cnt = int(c.execute("SELECT COUNT(*) FROM channel_messages").fetchone()[0] or 0)
-        fts_cnt = int(c.execute("SELECT COUNT(*) FROM channel_messages_fts").fetchone()[0] or 0)
-        if not existed or ver < _SCHEMA_VERSION or msg_cnt != fts_cnt:
-            _fts_rebuild_locked(c)
-    except sqlite3.DatabaseError as e:
-        fts_ok = False
-        logger.info(f"SQLite FTS5 unavailable ({e}); using normalized LIKE search fallback")
+        c.execute("PRAGMA busy_timeout=5000")
+        page_count_row = c.execute("PRAGMA page_count").fetchone()
+        is_fresh = not page_count_row or int(page_count_row[0] or 0) == 0
+        if is_fresh:
+            c.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        check = c.execute("PRAGMA quick_check(1)").fetchone()
+        if not check or str(check[0]).lower() != "ok":
+            raise sqlite3.DatabaseError(f"SQLite quick_check failed: {check}")
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA temp_store=MEMORY")
 
-    _fts_enabled = fts_ok
-    if ver < _SCHEMA_VERSION:
-        c.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
-    c.commit()
-    return c
+        _conn_seq += 1
+        _norm_conn_ref = None
+        _norm_conn_gen = -1
+        _ensure_norm_func(c)
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS kv_cache (
+                ns TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                expires REAL NOT NULL,
+                PRIMARY KEY (ns, key)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS watch_sessions (
+                file_key TEXT PRIMARY KEY,
+                meta_id TEXT,
+                display_name TEXT,
+                poster TEXT,
+                kind TEXT,
+                show_meta_id TEXT,
+                show_name TEXT,
+                show_poster TEXT,
+                total_bytes INTEGER,
+                max_pos INTEGER,
+                last_pos INTEGER,
+                play_count INTEGER,
+                started_at REAL,
+                last_seen REAL,
+                completed INTEGER,
+                seek_count INTEGER NOT NULL DEFAULT 0,
+                bytes_sent INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS show_map (
+                chat_id TEXT,
+                msg_id INTEGER,
+                show_meta_id TEXT,
+                show_name TEXT,
+                PRIMARY KEY (chat_id, msg_id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS channel_messages (
+                chat_id TEXT NOT NULL,
+                msg_id INTEGER NOT NULL,
+                kind TEXT,
+                file_name TEXT,
+                file_size INTEGER,
+                mime_type TEXT,
+                caption TEXT,
+                date REAL,
+                file_unique_id TEXT DEFAULT '',
+                PRIMARY KEY (chat_id, msg_id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS media_overrides (
+                match_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                imdb_id TEXT NOT NULL DEFAULT '',
+                year INTEGER,
+                media_type TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL DEFAULT 0
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS channel_cursors (
+                chat_id TEXT PRIMARY KEY,
+                last_msg_id INTEGER NOT NULL DEFAULT 0,
+                last_event_at REAL NOT NULL DEFAULT 0,
+                last_sync_at REAL NOT NULL DEFAULT 0,
+                indexed_count INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        # Non-destructive schema migrations for existing DBs
+        _ensure_column(c, "channel_messages", "file_unique_id", "TEXT DEFAULT ''")
+        _ensure_column(c, "watch_sessions", "seek_count", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(c, "watch_sessions", "bytes_sent", "INTEGER NOT NULL DEFAULT 0")
+
+        c.execute("CREATE INDEX IF NOT EXISTS idx_kv_expires ON kv_cache (expires)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_kv_ns_expires ON kv_cache (ns, expires)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_chan_date ON channel_messages (chat_id, date DESC, msg_id DESC)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_chan_all_date ON channel_messages (date DESC, msg_id DESC)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_watch_kind_seen ON watch_sessions (kind, last_seen DESC)")
+        try:
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chan_file_uid ON channel_messages (file_unique_id) "
+                "WHERE file_unique_id IS NOT NULL AND file_unique_id != ''"
+            )
+        except sqlite3.OperationalError:
+            c.execute("CREATE INDEX IF NOT EXISTS idx_chan_file_uid ON channel_messages (file_unique_id)")
+
+        ver_row = c.execute("PRAGMA user_version").fetchone()
+        ver = int(ver_row[0] or 0) if ver_row else 0
+
+        # Non-destructive seed of channel_cursors for existing rows
+        cursor_rows = c.execute(
+            "SELECT chat_id, MAX(msg_id), COUNT(*) FROM channel_messages GROUP BY chat_id"
+        ).fetchall()
+        for cid, max_mid, cnt in cursor_rows:
+            c.execute(
+                "INSERT INTO channel_cursors (chat_id, last_msg_id, last_event_at, last_sync_at, indexed_count) "
+                "VALUES (?, ?, 0, 0, ?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET "
+                "last_msg_id = MAX(channel_cursors.last_msg_id, excluded.last_msg_id), "
+                "indexed_count = excluded.indexed_count",
+                (str(cid), int(max_mid or 0), int(cnt or 0)),
+            )
+
+        fts_ok = False
+        try:
+            existed = c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_messages_fts'"
+            ).fetchone() is not None
+            c.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS channel_messages_fts USING fts5("
+                "chat_id UNINDEXED, msg_id UNINDEXED, search_text, "
+                "tokenize='unicode61 remove_diacritics 2')"
+            )
+            fts_ok = True
+            msg_cnt = int(c.execute("SELECT COUNT(*) FROM channel_messages").fetchone()[0] or 0)
+            fts_cnt = int(c.execute("SELECT COUNT(*) FROM channel_messages_fts").fetchone()[0] or 0)
+            if not existed or ver < _SCHEMA_VERSION or msg_cnt != fts_cnt:
+                _fts_rebuild_locked(c)
+        except sqlite3.DatabaseError as e:
+            fts_ok = False
+            logger.info(f"SQLite FTS5 unavailable ({e}); using normalized LIKE search fallback")
+
+        _fts_enabled = fts_ok
+        if ver < _SCHEMA_VERSION:
+            c.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+        c.commit()
+        return c
+    except BaseException:
+        _safe_rollback_locked(c)
+        try:
+            c.close()
+        except Exception:
+            pass
+        raise
+
+
+def _is_corruption_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "malformed",
+            "not a database",
+            "corrupt",
+            "file is encrypted",
+            "quick_check failed",
+        )
+    )
 
 
 def _backup_corrupt_db(path: str):
@@ -346,7 +440,7 @@ def _backup_corrupt_db(path: str):
 
 
 def init(db_path: str = None):
-    global conn, DB_PATH, _last_prune_mono, _writes_since_prune
+    global conn, DB_PATH, _last_prune_mono, _writes_since_prune, _last_ckpt_mono, _writes_since_ckpt, _overrides_cache
     if db_path:
         DB_PATH = db_path
     db_dir = os.path.dirname(DB_PATH)
@@ -358,30 +452,40 @@ def init(db_path: str = None):
         try:
             conn = _open_and_migrate(DB_PATH)
         except sqlite3.DatabaseError as e:
+            if not _is_corruption_error(e):
+                logger.error(f"Database open failed for {DB_PATH} (non-corruption error): {e}")
+                raise
             logger.error(f"Database at {DB_PATH} appears corrupted ({e}); rebuilding fresh cache DB")
             _backup_corrupt_db(DB_PATH)
             conn = _open_and_migrate(DB_PATH)
-        _last_prune_mono = time.monotonic()
+        now_mono = time.monotonic()
+        _last_prune_mono = now_mono
         _writes_since_prune = 0
+        _last_ckpt_mono = now_mono
+        _writes_since_ckpt = 0
+        _overrides_cache = None
         logger.info(f"Persistent cache initialized at {DB_PATH} (fts5={_fts_enabled})")
 
 
 def close():
-    global conn, _norm_conn_id, _fts_enabled
+    global conn, _norm_conn_ref, _norm_conn_gen, _conn_seq, _fts_enabled, _overrides_cache
     with _db_lock:
         if conn is not None:
             try:
                 conn.commit()
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except Exception:
-                pass
+                _safe_rollback_locked(conn)
             try:
                 conn.close()
             except Exception:
                 pass
             conn = None
-            _norm_conn_id = None
+            _conn_seq += 1
+            _norm_conn_ref = None
+            _norm_conn_gen = -1
             _fts_enabled = False
+            _overrides_cache = None
 
 
 def _maybe_prune_locked(now_wall: float, force: bool = False):
@@ -405,6 +509,23 @@ def _maybe_prune_locked(now_wall: float, force: bool = False):
             ")",
             (excess,),
         )
+
+
+def _maybe_wal_checkpoint_locked():
+    """Run a periodic non-blocking PASSIVE WAL checkpoint outside active transactions."""
+    global _last_ckpt_mono, _writes_since_ckpt
+    if conn is None or conn.in_transaction:
+        return
+    mono = time.monotonic()
+    _writes_since_ckpt += 1
+    if _writes_since_ckpt < _CKPT_EVERY_WRITES and (mono - _last_ckpt_mono) < _CKPT_INTERVAL_S:
+        return
+    _last_ckpt_mono = mono
+    _writes_since_ckpt = 0
+    try:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+    except Exception as e:
+        logger.debug(f"Passive WAL checkpoint skipped: {e}")
 
 
 def cache_get(ns: str, key: str):
@@ -433,26 +554,33 @@ def cache_set(ns: str, key: str, value, ttl: int = 1800):
         payload = json.dumps(value, ensure_ascii=False)
         now_wall = time.time()
         safe_ttl = max(1, int(ttl if ttl is not None else 1800))
-        with _db_lock:
+    except Exception as e:
+        logger.debug(f"cache_set encode failed for {ns}:{key}: {e}")
+        return
+    with _db_lock:
+        try:
             conn.execute(
                 "INSERT OR REPLACE INTO kv_cache (ns, key, value, expires) VALUES (?, ?, ?, ?)",
                 (ns, key, payload, now_wall + safe_ttl),
             )
             _maybe_prune_locked(now_wall)
             conn.commit()
-    except Exception as e:
-        logger.debug(f"cache_set failed for {ns}:{key}: {e}")
+            _maybe_wal_checkpoint_locked()
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"cache_set failed for {ns}:{key}: {e}")
 
 
 def cache_delete(ns: str, key: str) -> None:
     if conn is None:
         return
-    try:
-        with _db_lock:
+    with _db_lock:
+        try:
             conn.execute("DELETE FROM kv_cache WHERE ns=? AND key=?", (ns, key))
             conn.commit()
-    except Exception as e:
-        logger.debug(f"cache_delete failed for {ns}:{key}: {e}")
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"cache_delete failed for {ns}:{key}: {e}")
 
 
 def negative_cache_set(ns: str, key: str, ttl: int = 300) -> None:
@@ -489,32 +617,93 @@ def message_cache_set(msg) -> None:
         logger.debug(f"message_cache_set failed: {e}")
 
 
+def message_cache_set_many(msgs: list, ttl: int = 86400) -> int:
+    """Persist multiple cached message metadata blobs in a single transaction."""
+    if conn is None or not msgs:
+        return 0
+    now_wall = time.time()
+    safe_ttl = max(1, int(ttl if ttl is not None else 86400))
+    expires = now_wall + safe_ttl
+    rows = []
+    for msg in msgs:
+        try:
+            d = msg if isinstance(msg, dict) else msg_to_dict(msg)
+            payload = json.dumps(d, ensure_ascii=False)
+            rows.append(("msg", f"{d['chat_id']}:{d['msg_id']}", payload, expires))
+        except Exception:
+            continue
+    if not rows:
+        return 0
+    with _db_lock:
+        try:
+            conn.executemany(
+                "INSERT OR REPLACE INTO kv_cache (ns, key, value, expires) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+            _maybe_prune_locked(now_wall)
+            conn.commit()
+            _maybe_wal_checkpoint_locked()
+            return len(rows)
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"message_cache_set_many failed: {e}")
+            return 0
+
+
 def clear_search_cache() -> None:
     if conn is None:
         return
-    try:
-        with _db_lock:
+    with _db_lock:
+        try:
             conn.execute("DELETE FROM kv_cache WHERE ns IN ('search', 'neg:search')")
             conn.commit()
-    except Exception as e:
-        logger.debug(f"clear_search_cache failed: {e}")
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"clear_search_cache failed: {e}")
 
 
 def clear_search_caches_only() -> int:
     """Clear only search and negative-lookup caches, preserving history, overrides, and index."""
     if conn is None:
         return 0
-    try:
-        with _db_lock:
+    with _db_lock:
+        try:
             cur = conn.execute(
                 "DELETE FROM kv_cache WHERE ns IN ('search', 'neg:search', 'neg:tg_search', 'neg:msg')"
             )
             deleted = max(0, int(cur.rowcount or 0))
             conn.commit()
-        return deleted
-    except Exception as e:
-        logger.debug(f"clear_search_caches_only failed: {e}")
+            return deleted
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"clear_search_caches_only failed: {e}")
+            return 0
+
+
+def clear_channel_messages_and_fts() -> int:
+    """Atomically clear channel_messages, channel_messages_fts, and channel_cursors."""
+    if conn is None:
         return 0
+    with _db_lock:
+        try:
+            cur = conn.execute("DELETE FROM channel_messages")
+            deleted = max(0, int(cur.rowcount or 0))
+            if _fts_enabled:
+                conn.execute("DELETE FROM channel_messages_fts")
+            else:
+                has_fts = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_messages_fts'"
+                ).fetchone()
+                if has_fts is not None:
+                    conn.execute("DELETE FROM channel_messages_fts")
+            conn.execute("DELETE FROM channel_cursors")
+            conn.commit()
+            _maybe_wal_checkpoint_locked()
+            return deleted
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"clear_channel_messages_and_fts failed: {e}")
+            return 0
 
 
 def _cursor_touch_locked(
@@ -522,17 +711,23 @@ def _cursor_touch_locked(
     last_msg_id: Optional[int] = None,
     last_event_at: Optional[float] = None,
     last_sync_at: Optional[float] = None,
+    added_count: Optional[int] = None,
 ) -> None:
-    cnt_row = conn.execute(
-        "SELECT COUNT(*), COALESCE(MAX(msg_id), 0) FROM channel_messages WHERE chat_id=?",
-        (chat_id_str,),
-    ).fetchone()
-    indexed_count = int(cnt_row[0] or 0) if cnt_row else 0
-    db_max_id = int(cnt_row[1] or 0) if cnt_row else 0
     prev = conn.execute(
-        "SELECT last_msg_id, last_event_at, last_sync_at FROM channel_cursors WHERE chat_id=?",
+        "SELECT last_msg_id, last_event_at, last_sync_at, indexed_count FROM channel_cursors WHERE chat_id=?",
         (chat_id_str,),
     ).fetchone()
+    if prev is not None and added_count is not None:
+        indexed_count = max(0, int(prev[3] or 0) + int(added_count))
+        db_max_id = 0
+    else:
+        cnt_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(msg_id), 0) FROM channel_messages WHERE chat_id=?",
+            (chat_id_str,),
+        ).fetchone()
+        indexed_count = int(cnt_row[0] or 0) if cnt_row else 0
+        db_max_id = int(cnt_row[1] or 0) if cnt_row else 0
+
     prev_msg = int(prev[0] or 0) if prev else 0
     prev_ev = float(prev[1] or 0.0) if prev else 0.0
     prev_sy = float(prev[2] or 0.0) if prev else 0.0
@@ -572,17 +767,19 @@ def channel_cursor_update(
 ) -> None:
     if conn is None or chat_id is None:
         return
-    try:
-        with _db_lock:
+    with _db_lock:
+        try:
             _cursor_touch_locked(
                 str(chat_id),
                 last_msg_id=last_msg_id,
                 last_event_at=last_event_at,
                 last_sync_at=last_sync_at,
+                added_count=0,
             )
             conn.commit()
-    except Exception as e:
-        logger.debug(f"channel_cursor_update failed: {e}")
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"channel_cursor_update failed: {e}")
 
 
 def channel_cursors_get() -> List[dict]:
@@ -629,19 +826,21 @@ def channel_upsert_messages(messages: list) -> int:
                 d.get("mime_type"),
                 d.get("caption") or "",
                 float(d.get("date") or 0.0),
+                str(d.get("file_unique_id") or ""),
             )
         except Exception:
             continue
     if not rows_by_pk:
         return 0
-    try:
-        changed = []
-        old_rowids = []
-        affected_max_ids = {}
-        with _db_lock:
+    changed = []
+    old_rowids = []
+    affected_max_ids = {}
+    added_by_chat = {}
+    with _db_lock:
+        try:
             for pk, row in rows_by_pk.items():
                 cur = conn.execute(
-                    "SELECT rowid, kind, file_name, file_size, mime_type, caption, date "
+                    "SELECT rowid, kind, file_name, file_size, mime_type, caption, date, COALESCE(file_unique_id, '') "
                     "FROM channel_messages WHERE chat_id=? AND msg_id=?",
                     pk,
                 ).fetchone()
@@ -649,6 +848,8 @@ def channel_upsert_messages(messages: list) -> int:
                     changed.append(row)
                     if cur is not None:
                         old_rowids.append(cur[0])
+                    else:
+                        added_by_chat[pk[0]] = added_by_chat.get(pk[0], 0) + 1
                     prev_max = affected_max_ids.get(pk[0], 0)
                     if pk[1] > prev_max:
                         affected_max_ids[pk[0]] = pk[1]
@@ -660,8 +861,8 @@ def channel_upsert_messages(messages: list) -> int:
             for row in changed:
                 cur_ins = conn.execute(
                     "INSERT OR REPLACE INTO channel_messages "
-                    "(chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "(chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, file_unique_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     row,
                 )
                 if _fts_enabled:
@@ -669,13 +870,19 @@ def channel_upsert_messages(messages: list) -> int:
             if _fts_enabled and fts_rows:
                 _fts_insert_rows_locked(conn, fts_rows)
             for cid_str, max_mid in affected_max_ids.items():
-                _cursor_touch_locked(cid_str, last_msg_id=max_mid)
+                _cursor_touch_locked(
+                    cid_str,
+                    last_msg_id=max_mid,
+                    added_count=added_by_chat.get(cid_str, 0),
+                )
             conn.execute("DELETE FROM kv_cache WHERE ns IN ('search', 'neg:search')")
             conn.commit()
-        return len(changed)
-    except Exception as e:
-        logger.debug(f"channel_upsert_messages failed: {e}")
-        return 0
+            _maybe_wal_checkpoint_locked()
+            return len(changed)
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"channel_upsert_messages failed: {e}")
+            return 0
 
 
 def channel_delete_messages(chat_id, msg_ids: list) -> None:
@@ -684,7 +891,11 @@ def channel_delete_messages(chat_id, msg_ids: list) -> None:
     try:
         cid_str = str(chat_id)
         params = [(cid_str, int(mid)) for mid in msg_ids]
-        with _db_lock:
+    except Exception as e:
+        logger.debug(f"channel_delete_messages bad input: {e}")
+        return
+    with _db_lock:
+        try:
             old_rowids = []
             if _fts_enabled:
                 for pk in params:
@@ -704,8 +915,11 @@ def channel_delete_messages(chat_id, msg_ids: list) -> None:
                 _cursor_touch_locked(cid_str)
                 conn.execute("DELETE FROM kv_cache WHERE ns IN ('search', 'neg:search')")
             conn.commit()
-    except Exception as e:
-        logger.debug(f"channel_delete_messages failed: {e}")
+            if deleted > 0:
+                _maybe_wal_checkpoint_locked()
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"channel_delete_messages failed: {e}")
 
 
 def channel_get_max_id(chat_id) -> int:
@@ -809,6 +1023,7 @@ def _row_to_msg_dict(r) -> dict:
         "mime_type": r[5],
         "caption": r[6],
         "date": r[7],
+        "file_unique_id": (r[8] or "") if len(r) > 8 else "",
     }
 
 
@@ -828,7 +1043,7 @@ def _build_fts_prefix_query(tokens: list) -> str:
 def channel_query_messages(chat_ids: list, query: str = "", limit: int = 150) -> list:
     """
     Search the local channel_messages index using SQLite FTS5 prefix/token matching
-    (falling back gracefully to norm_text LIKE and conservative typo matching),
+    (falling back gracefully to bounded norm_text LIKE and conservative typo matching),
     preserving accent/apostrophe folding and split-part sibling grouping.
     """
     if conn is None or not chat_ids:
@@ -836,7 +1051,10 @@ def channel_query_messages(chat_ids: list, query: str = "", limit: int = 150) ->
     safe_limit = max(1, min(int(limit or 150), 1000))
     str_ids = [str(c) for c in chat_ids]
     placeholders = ",".join("?" for _ in str_ids)
-    q_tokens = [t for t in _norm_text_py(query or "").split() if t]
+    raw_query = "" if query is None else str(query).strip()
+    q_tokens = [t for t in _norm_text_py(raw_query).split() if t]
+    if raw_query and not q_tokens:
+        return []
     norm_expr = "norm_text(COALESCE(file_name,'') || ' ' || COALESCE(caption,''))"
 
     rows = []
@@ -850,7 +1068,7 @@ def channel_query_messages(chat_ids: list, query: str = "", limit: int = 150) ->
                         try:
                             rows = conn.execute(
                                 f"SELECT m.chat_id, m.msg_id, m.kind, m.file_name, m.file_size, "
-                                f"m.mime_type, m.caption, m.date "
+                                f"m.mime_type, m.caption, m.date, COALESCE(m.file_unique_id, '') "
                                 f"FROM channel_messages_fts "
                                 f"JOIN channel_messages m ON m.rowid = channel_messages_fts.rowid "
                                 f"WHERE channel_messages_fts MATCH ? AND m.chat_id IN ({placeholders}) "
@@ -862,17 +1080,27 @@ def channel_query_messages(chat_ids: list, query: str = "", limit: int = 150) ->
                             rows = []
                 if not rows:
                     like_clauses = [f"{norm_expr} LIKE ? ESCAPE '\\'" for _ in q_tokens]
-                    params = list(str_ids) + [f"%{_escape_like(tok)}%" for tok in q_tokens] + [2000]
+                    params = (
+                        list(str_ids)
+                        + [_LIKE_FALLBACK_SCAN_LIMIT]
+                        + [f"%{_escape_like(tok)}%" for tok in q_tokens]
+                        + [2000]
+                    )
                     rows = conn.execute(
-                        f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date "
-                        f"FROM channel_messages WHERE chat_id IN ({placeholders}) "
-                        f"AND {' AND '.join(like_clauses)} "
+                        f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, "
+                        f"COALESCE(file_unique_id, '') "
+                        f"FROM ("
+                        f"  SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, file_unique_id "
+                        f"  FROM channel_messages WHERE chat_id IN ({placeholders}) "
+                        f"  ORDER BY date DESC, msg_id DESC LIMIT ?"
+                        f") WHERE {' AND '.join(like_clauses)} "
                         f"ORDER BY date DESC, msg_id DESC LIMIT ?",
                         params,
                     ).fetchall()
             else:
                 rows = conn.execute(
-                    f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date "
+                    f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, "
+                    f"COALESCE(file_unique_id, '') "
                     f"FROM channel_messages WHERE chat_id IN ({placeholders}) "
                     f"ORDER BY date DESC, msg_id DESC LIMIT ?",
                     list(str_ids) + [safe_limit],
@@ -892,7 +1120,8 @@ def channel_query_messages(chat_ids: list, query: str = "", limit: int = 150) ->
             try:
                 with _db_lock:
                     typo_rows = conn.execute(
-                        f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date "
+                        f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, "
+                        f"COALESCE(file_unique_id, '') "
                         f"FROM channel_messages WHERE chat_id IN ({placeholders}) "
                         f"ORDER BY date DESC, msg_id DESC LIMIT 1000",
                         list(str_ids),
@@ -911,7 +1140,7 @@ def channel_query_messages(chat_ids: list, query: str = "", limit: int = 150) ->
     else:
         matched = candidates[:safe_limit]
 
-    # Attach any split-part siblings via targeted SQL lookup instead of loading the entire table
+    # Attach any split-part siblings via bounded targeted SQL lookup
     kept_keys = {(str(m.chat.id), m.id) for m in matched}
     active_bases = set()
     base_tokens_by_chat = {}
@@ -928,15 +1157,24 @@ def channel_query_messages(chat_ids: list, query: str = "", limit: int = 150) ->
         sibling_rows = []
         try:
             with _db_lock:
+                _ensure_norm_func(conn)
                 for cid_str, tok_sets in base_tokens_by_chat.items():
                     for toks in list(tok_sets)[:25]:
                         clauses = [f"{norm_expr} LIKE ? ESCAPE '\\'" for _ in toks]
-                        params = [cid_str] + [f"%{_escape_like(t)}%" for t in toks] + [200]
+                        params = (
+                            [cid_str, _LIKE_FALLBACK_SCAN_LIMIT]
+                            + [f"%{_escape_like(t)}%" for t in toks]
+                            + [200]
+                        )
                         sibling_rows.extend(
                             conn.execute(
-                                f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date "
-                                f"FROM channel_messages WHERE chat_id=? "
-                                f"AND {' AND '.join(clauses)} "
+                                f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, "
+                                f"COALESCE(file_unique_id, '') "
+                                f"FROM ("
+                                f"  SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, file_unique_id "
+                                f"  FROM channel_messages WHERE chat_id=? "
+                                f"  ORDER BY date DESC, msg_id DESC LIMIT ?"
+                                f") WHERE {' AND '.join(clauses)} "
                                 f"ORDER BY date DESC, msg_id DESC LIMIT ?",
                                 params,
                             ).fetchall()
@@ -976,13 +1214,15 @@ def channel_recent_messages(limit: int = 50, offset: int = 0, chat_id=None) -> L
         with _db_lock:
             if chat_id is None:
                 rows = conn.execute(
-                    "SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date "
+                    "SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, "
+                    "COALESCE(file_unique_id, '') "
                     "FROM channel_messages ORDER BY date DESC, msg_id DESC LIMIT ? OFFSET ?",
                     (safe_limit, safe_offset),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date "
+                    "SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, "
+                    "COALESCE(file_unique_id, '') "
                     "FROM channel_messages WHERE chat_id=? "
                     "ORDER BY date DESC, msg_id DESC LIMIT ? OFFSET ?",
                     (str(chat_id), safe_limit, safe_offset),
@@ -1036,7 +1276,8 @@ def channel_find_companion_subtitles(base_name: str, chat_id=None, limit: int = 
                 params.append(f"%{_escape_like(tok)}%")
             params.append(200)
             rows = conn.execute(
-                f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date "
+                f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, "
+                f"COALESCE(file_unique_id, '') "
                 f"FROM channel_messages WHERE {' AND '.join(where_parts)} "
                 f"ORDER BY date DESC, msg_id DESC LIMIT ?",
                 params,
@@ -1077,15 +1318,14 @@ def _row_to_override(r) -> dict:
     }
 
 
-def override_set(
+def _validate_override_fields(
     match_key: str,
     title: str = "",
     imdb_id: str = "",
     year=None,
     media_type: str = "",
     notes: str = "",
-) -> dict:
-    """Create or update a normalized manual title/IMDb override entry."""
+) -> tuple:
     norm_key = _norm_text_py(str(match_key or "").strip()[:200])
     if not norm_key:
         raise ValueError("match_key must not be empty")
@@ -1107,12 +1347,28 @@ def override_set(
     if clean_type not in ("", "movie", "series"):
         raise ValueError("media_type must be '', 'movie', or 'series'")
     clean_notes = str(notes or "").strip()[:200]
+    return norm_key, clean_title, clean_imdb, clean_year, clean_type, clean_notes
+
+
+def override_set(
+    match_key: str,
+    title: str = "",
+    imdb_id: str = "",
+    year=None,
+    media_type: str = "",
+    notes: str = "",
+) -> dict:
+    """Create or update a normalized manual title/IMDb override entry."""
+    global _overrides_cache
+    norm_key, clean_title, clean_imdb, clean_year, clean_type, clean_notes = _validate_override_fields(
+        match_key, title=title, imdb_id=imdb_id, year=year, media_type=media_type, notes=notes
+    )
     updated_at = time.time()
 
     if conn is None:
         return {}
-    try:
-        with _db_lock:
+    with _db_lock:
+        try:
             conn.execute(
                 "INSERT OR REPLACE INTO media_overrides "
                 "(match_key, title, imdb_id, year, media_type, notes, updated_at) "
@@ -1120,18 +1376,20 @@ def override_set(
                 (norm_key, clean_title, clean_imdb, clean_year, clean_type, clean_notes, updated_at),
             )
             conn.commit()
-        return {
-            "match_key": norm_key,
-            "title": clean_title,
-            "imdb_id": clean_imdb,
-            "year": clean_year,
-            "media_type": clean_type,
-            "notes": clean_notes,
-            "updated_at": updated_at,
-        }
-    except Exception as e:
-        logger.debug(f"override_set failed: {e}")
-        return {}
+            _overrides_cache = None
+            return {
+                "match_key": norm_key,
+                "title": clean_title,
+                "imdb_id": clean_imdb,
+                "year": clean_year,
+                "media_type": clean_type,
+                "notes": clean_notes,
+                "updated_at": updated_at,
+            }
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"override_set failed: {e}")
+            return {}
 
 
 def override_get(match_key: str) -> Optional[dict]:
@@ -1154,20 +1412,24 @@ def override_get(match_key: str) -> Optional[dict]:
 
 
 def override_delete(match_key: str) -> bool:
+    global _overrides_cache
     if conn is None:
         return False
     norm_key = _norm_text_py(str(match_key or "").strip()[:200])
     if not norm_key:
         return False
-    try:
-        with _db_lock:
+    with _db_lock:
+        try:
             cur = conn.execute("DELETE FROM media_overrides WHERE match_key=?", (norm_key,))
             deleted = (cur.rowcount or 0) > 0
             conn.commit()
-        return deleted
-    except Exception as e:
-        logger.debug(f"override_delete failed: {e}")
-        return False
+            if deleted:
+                _overrides_cache = None
+            return deleted
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"override_delete failed: {e}")
+            return False
 
 
 def override_list(limit: int = 200) -> List[dict]:
@@ -1195,27 +1457,33 @@ def override_list(limit: int = 200) -> List[dict]:
 
 def override_match_text(text: str) -> Optional[dict]:
     """Match normalized exact or token-bounded override key against text (longest match wins)."""
+    global _overrides_cache
     if conn is None or not text:
         return None
     norm_hay = _norm_text_py(text)
     if not norm_hay:
         return None
     padded_hay = f" {norm_hay} "
-    try:
-        with _db_lock:
-            rows = conn.execute(
-                "SELECT match_key, title, imdb_id, year, media_type, notes, updated_at "
-                "FROM media_overrides ORDER BY LENGTH(match_key) DESC, updated_at DESC"
-            ).fetchall()
-    except Exception as e:
-        logger.debug(f"override_match_text failed: {e}")
-        return None
-    for r in rows:
-        key = r[0] or ""
+    cached = _overrides_cache
+    if cached is None:
+        try:
+            with _db_lock:
+                if _overrides_cache is None:
+                    rows = conn.execute(
+                        "SELECT match_key, title, imdb_id, year, media_type, notes, updated_at "
+                        "FROM media_overrides ORDER BY LENGTH(match_key) DESC, updated_at DESC"
+                    ).fetchall()
+                    _overrides_cache = [_row_to_override(r) for r in rows]
+                cached = _overrides_cache
+        except Exception as e:
+            logger.debug(f"override_match_text failed: {e}")
+            return None
+    for ov in cached:
+        key = ov.get("match_key") or ""
         if not key:
             continue
         if key == norm_hay or f" {key} " in padded_hay:
-            return _row_to_override(r)
+            return dict(ov)
     return None
 
 
@@ -1223,14 +1491,53 @@ def show_map_put(chat_id, msg_ids: list, show_meta_id: str, show_name: str):
     if conn is None or not msg_ids:
         return
     try:
-        with _db_lock:
+        params = [(str(chat_id), int(m), show_meta_id, show_name) for m in msg_ids]
+    except Exception as e:
+        logger.debug(f"show_map_put bad input: {e}")
+        return
+    with _db_lock:
+        try:
             conn.executemany(
                 "INSERT OR REPLACE INTO show_map (chat_id, msg_id, show_meta_id, show_name) VALUES (?, ?, ?, ?)",
-                [(str(chat_id), int(m), show_meta_id, show_name) for m in msg_ids],
+                params,
             )
             conn.commit()
-    except Exception as e:
-        logger.debug(f"show_map_put failed: {e}")
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"show_map_put failed: {e}")
+
+
+def show_map_put_many(items: list) -> int:
+    """Persist multiple (chat_id, msg_id, show_meta_id, show_name) entries in a single transaction."""
+    if conn is None or not items:
+        return 0
+    rows = []
+    for item in items:
+        try:
+            if isinstance(item, dict):
+                cid = item["chat_id"]
+                mid = item["msg_id"]
+                smeta = item.get("show_meta_id")
+                sname = item.get("show_name")
+            else:
+                cid, mid, smeta, sname = item
+            rows.append((str(cid), int(mid), str(smeta or ""), str(sname or "")))
+        except Exception:
+            continue
+    if not rows:
+        return 0
+    with _db_lock:
+        try:
+            conn.executemany(
+                "INSERT OR REPLACE INTO show_map (chat_id, msg_id, show_meta_id, show_name) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+            return len(rows)
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"show_map_put_many failed: {e}")
+            return 0
 
 
 def show_map_get(chat_id, msg_id):
@@ -1251,6 +1558,28 @@ def show_map_get(chat_id, msg_id):
 _MIN_START_GAP = 900
 _SEEK_THRESHOLD = 4 * 1024 * 1024
 _STOP_IDLE = 600
+_PROBE_POS_RATIO = 0.90
+_PROBE_ELAPSED_S = 5.0
+_PROBE_BYTES_MIN = 2 * 1024 * 1024
+
+
+def _is_tiny_transfer(total_bytes: int, bytes_sent: int) -> bool:
+    if total_bytes <= 0:
+        return bytes_sent <= 0
+    if bytes_sent < int(total_bytes * 0.02):
+        return True
+    if total_bytes >= 10 * 1024 * 1024 and bytes_sent < _PROBE_BYTES_MIN:
+        return True
+    return False
+
+
+def _safe_nonneg_int(val, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return default
 
 
 def record_watch(
@@ -1263,55 +1592,99 @@ def record_watch(
     chat_id=None,
     msg_id=None,
     poster: str = None,
+    bytes_sent: int = 0,
 ) -> dict:
-    """Record a byte-range playback position; returns notable events ('start', 'seek', 'progress')."""
+    """Record a byte-range playback position while filtering EOF header probes."""
     if conn is None or not file_key:
         return {"type": None}
     now = time.time()
-    position = max(0, int(position or 0))
+    position = _safe_nonneg_int(position, 0)
+    total_bytes = _safe_nonneg_int(total_bytes, 0)
+    delta_bytes = _safe_nonneg_int(bytes_sent, 0)
     event = {"type": "progress"}
 
-    try:
-        with _db_lock:
+    with _db_lock:
+        try:
             row = conn.execute(
-                "SELECT total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, display_name "
+                "SELECT total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, "
+                "display_name, poster, seek_count, bytes_sent "
                 "FROM watch_sessions WHERE file_key=?",
                 (file_key,),
             ).fetchone()
 
             if row is None:
+                is_probe = (
+                    total_bytes > 0
+                    and position >= total_bytes * _PROBE_POS_RATIO
+                    and (delta_bytes <= 0 or _is_tiny_transfer(total_bytes, delta_bytes))
+                )
+                stored_pos = 0 if is_probe else position
                 conn.execute(
                     "INSERT INTO watch_sessions (file_key, meta_id, display_name, poster, kind, show_meta_id, "
-                    "show_name, show_poster, total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "show_name, show_poster, total_bytes, max_pos, last_pos, play_count, started_at, last_seen, "
+                    "completed, seek_count, bytes_sent) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (file_key, meta_id, display_name, poster, kind, None, None, None,
-                     total_bytes, position, position, 1, now, now, 0),
+                     total_bytes, stored_pos, stored_pos, 1, now, now, 0, 0, delta_bytes),
                 )
-                event = {"type": "start", "play_count": 1, "position": position}
+                if is_probe:
+                    event = {"type": "progress", "probe": True}
+                else:
+                    event = {"type": "start", "play_count": 1, "position": position}
             else:
-                (db_total, max_pos, last_pos, play_count, started_at, last_seen, _, db_name) = row
+                (
+                    db_total, max_pos, last_pos, play_count, started_at, last_seen, _,
+                    db_name, db_poster, db_seek_count, db_bytes_sent,
+                ) = row
+                eff_total = total_bytes or _safe_nonneg_int(db_total, 0)
+                eff_poster = poster if poster else db_poster
                 new_session = (now - (last_seen or 0)) > _MIN_START_GAP
-                if new_session:
-                    play_count = (play_count or 0) + 1
-                    started_at = now
-                    max_pos = position
-                    event = {"type": "start", "play_count": play_count, "position": position}
-                elif abs(position - (last_pos or 0)) > _SEEK_THRESHOLD:
-                    event = {
-                        "type": "seek",
-                        "play_count": play_count or 1,
-                        "position": position,
-                        "from_position": last_pos or 0,
-                    }
+                cur_seek_count = 0 if new_session else _safe_nonneg_int(db_seek_count, 0)
+                cur_bytes_sent = delta_bytes if new_session else (_safe_nonneg_int(db_bytes_sent, 0) + delta_bytes)
+                elapsed = 0.0 if new_session else max(0.0, now - float(started_at or now))
 
-                max_pos = max(max_pos or 0, position)
+                is_near_eof = eff_total > 0 and position >= eff_total * _PROBE_POS_RATIO
+                is_probe = False
+                if is_near_eof and cur_seek_count == 0:
+                    if new_session and (delta_bytes <= 0 or _is_tiny_transfer(eff_total, cur_bytes_sent)):
+                        is_probe = True
+                    elif not new_session and (
+                        elapsed < _PROBE_ELAPSED_S
+                        or (delta_bytes > 0 and _is_tiny_transfer(eff_total, cur_bytes_sent))
+                    ):
+                        is_probe = True
+
                 name = display_name or db_name
-                conn.execute(
-                    "UPDATE watch_sessions SET meta_id=?, display_name=?, poster=?, kind=?, total_bytes=?, "
-                    "max_pos=?, last_pos=?, play_count=?, started_at=?, last_seen=?, completed=0 WHERE file_key=?",
-                    (meta_id, name, poster, kind, total_bytes or db_total, max_pos, position,
-                     play_count or 1, started_at or now, now, file_key),
-                )
+                if is_probe:
+                    conn.execute(
+                        "UPDATE watch_sessions SET meta_id=?, display_name=?, poster=?, kind=?, total_bytes=?, "
+                        "bytes_sent=?, last_seen=? WHERE file_key=?",
+                        (meta_id, name, eff_poster, kind, eff_total, cur_bytes_sent, now, file_key),
+                    )
+                    event = {"type": "progress", "probe": True}
+                else:
+                    if new_session:
+                        play_count = (play_count or 0) + 1
+                        started_at = now
+                        max_pos = position
+                        event = {"type": "start", "play_count": play_count, "position": position}
+                    elif abs(position - (last_pos or 0)) > _SEEK_THRESHOLD:
+                        cur_seek_count += 1
+                        event = {
+                            "type": "seek",
+                            "play_count": play_count or 1,
+                            "position": position,
+                            "from_position": last_pos or 0,
+                        }
+
+                    max_pos = max(max_pos or 0, position)
+                    conn.execute(
+                        "UPDATE watch_sessions SET meta_id=?, display_name=?, poster=?, kind=?, total_bytes=?, "
+                        "max_pos=?, last_pos=?, play_count=?, started_at=?, last_seen=?, completed=0, "
+                        "seek_count=?, bytes_sent=? WHERE file_key=?",
+                        (meta_id, name, eff_poster, kind, eff_total, max_pos, position,
+                         play_count or 1, started_at or now, now, cur_seek_count, cur_bytes_sent, file_key),
+                    )
 
             if kind == "series" and chat_id is not None and msg_id is not None:
                 srow = conn.execute(
@@ -1324,8 +1697,9 @@ def record_watch(
                         (srow[0], srow[1], file_key),
                     )
             conn.commit()
-    except Exception as e:
-        logger.debug(f"record_watch failed: {e}")
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"record_watch failed: {e}")
 
     return event
 
@@ -1336,10 +1710,11 @@ def finalize_stale_sessions(idle_seconds: int = _STOP_IDLE) -> list:
         return []
     now = time.time()
     finalized = []
-    try:
-        with _db_lock:
+    with _db_lock:
+        try:
             rows = conn.execute(
-                "SELECT file_key, display_name, show_name, total_bytes, max_pos, play_count, last_seen, completed "
+                "SELECT file_key, display_name, show_name, total_bytes, max_pos, play_count, "
+                "last_seen, completed, started_at, seek_count, bytes_sent "
                 "FROM watch_sessions WHERE completed=0 AND last_seen < ?",
                 (now - idle_seconds,),
             ).fetchall()
@@ -1349,21 +1724,33 @@ def finalize_stale_sessions(idle_seconds: int = _STOP_IDLE) -> list:
                     (now - idle_seconds,),
                 )
                 conn.commit()
-        for r in rows:
-            total = r[3] or 0
-            max_pos = r[4] or 0
-            progress = (max_pos / total * 100) if total else 0
-            finalized.append({
-                "file_key": r[0],
-                "display_name": r[1],
-                "show_name": r[2],
-                "progress": round(progress, 1),
-                "play_count": r[5] or 1,
-                "last_seen": r[6],
-                "finished": progress >= 92,
-            })
-    except Exception as e:
-        logger.debug(f"finalize_stale_sessions failed: {e}")
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"finalize_stale_sessions failed: {e}")
+            return []
+    for r in rows:
+        total = _safe_nonneg_int(r[3], 0)
+        max_pos = _safe_nonneg_int(r[4], 0)
+        last_seen = float(r[6] or 0.0)
+        started_at = float(r[8] or 0.0)
+        seek_count = _safe_nonneg_int(r[9], 0)
+        bytes_sent = _safe_nonneg_int(r[10], 0)
+        progress = (max_pos / total * 100) if total else 0
+        is_probe_row = (
+            total > 0
+            and seek_count == 0
+            and (last_seen - started_at) < _PROBE_ELAPSED_S
+            and (bytes_sent <= 0 or _is_tiny_transfer(total, bytes_sent))
+        )
+        finalized.append({
+            "file_key": r[0],
+            "display_name": r[1],
+            "show_name": r[2],
+            "progress": round(progress, 1),
+            "play_count": r[5] or 1,
+            "last_seen": last_seen,
+            "finished": bool(progress >= 92 and not is_probe_row),
+        })
     return finalized
 
 
@@ -1381,13 +1768,18 @@ def get_continue_watching(kind: str = "movie", limit: int = 20) -> list:
     if safe_limit <= 0:
         return []
     safe_limit = min(safe_limit, 200)
+    scan_limit = max(safe_limit * 20, 400)
     try:
         with _db_lock:
             rows = conn.execute(
                 "SELECT meta_id, display_name, poster, show_meta_id, show_name, show_poster, "
                 "total_bytes, max_pos, play_count, last_seen, kind "
-                "FROM watch_sessions WHERE kind=? ORDER BY last_seen DESC LIMIT ?",
-                (kind, safe_limit * 4),
+                "FROM watch_sessions "
+                "WHERE kind=? AND total_bytes > 0 "
+                "AND (CAST(max_pos AS REAL) * 100.0 / total_bytes) >= 0.5 "
+                "AND (CAST(max_pos AS REAL) * 100.0 / total_bytes) <= 95.0 "
+                "ORDER BY last_seen DESC LIMIT ?",
+                (kind, scan_limit),
             ).fetchall()
         items = []
         seen_ids = set()
@@ -1421,6 +1813,345 @@ def get_continue_watching(kind: str = "movie", limit: int = 20) -> list:
         return []
 
 
+def _channel_index_map(chat_id_strs: set) -> dict:
+    ordered = []
+    try:
+        from config import Config
+        raw_cfg = getattr(Config, "TELEGRAM_CHANNEL_ID", None)
+        if raw_cfg:
+            for part in str(raw_cfg).split(","):
+                tok = part.strip()
+                if tok:
+                    ordered.append(tok)
+    except Exception:
+        pass
+    mapping = {}
+    idx = 1
+    for tok in ordered:
+        if tok in chat_id_strs and tok not in mapping:
+            mapping[tok] = idx
+            idx += 1
+    for cid_str in sorted(chat_id_strs):
+        if cid_str not in mapping:
+            mapping[cid_str] = idx
+            idx += 1
+    return mapping
+
+
+def find_duplicate_messages(limit: int = 100) -> dict:
+    """
+    Detect duplicate indexed media items locally (0 Telegram RPCs), grouping by
+    non-empty file_unique_id and by (normalized_name, file_size).
+    Omits raw private chat IDs in favor of 1-based channel_index.
+    """
+    empty = {"groups": [], "total_duplicate_files": 0, "reclaimable_bytes": 0}
+    if conn is None:
+        return empty
+    try:
+        safe_limit = 100 if limit is None else int(limit)
+    except (TypeError, ValueError):
+        safe_limit = 100
+    safe_limit = max(1, min(safe_limit, 500))
+
+    try:
+        with _db_lock:
+            rows = conn.execute(
+                "SELECT chat_id, msg_id, file_name, file_size, date, COALESCE(file_unique_id, '') "
+                "FROM channel_messages ORDER BY date ASC, msg_id ASC"
+            ).fetchall()
+    except Exception as e:
+        logger.debug(f"find_duplicate_messages failed: {e}")
+        return empty
+
+    if not rows:
+        return empty
+
+    chat_ids = {str(r[0]) for r in rows}
+    ch_idx_map = _channel_index_map(chat_ids)
+
+    by_uid = {}
+    by_name_size = {}
+    for cid, mid, fname, fsize, date_val, fuid in rows:
+        cid_str = str(cid)
+        size_int = _safe_nonneg_int(fsize, 0)
+        entry = (cid_str, int(mid), fname or "", size_int, float(date_val or 0.0))
+        uid = (fuid or "").strip()
+        if uid:
+            by_uid.setdefault(uid, []).append(entry)
+        norm_name = _norm_text_py(fname or "")
+        if norm_name and size_int > 0:
+            by_name_size.setdefault((norm_name, size_int), []).append(entry)
+
+    groups = []
+    seen_pks_by_reason = set()
+    counted_extra_pks = set()
+    total_dup_files = 0
+    total_reclaimable = 0
+
+    def _add_group(reason: str, key_str: str, entries: list):
+        nonlocal total_dup_files, total_reclaimable
+        if len(entries) < 2:
+            return
+        pk_sig = frozenset((e[0], e[1]) for e in entries)
+        if pk_sig in seen_pks_by_reason:
+            return
+        seen_pks_by_reason.add(pk_sig)
+        rep_size = max(e[3] for e in entries)
+        extras = [e for e in entries[1:]]
+        grp_reclaim = sum(e[3] for e in extras)
+        for e in extras:
+            pk = (e[0], e[1])
+            if pk not in counted_extra_pks:
+                counted_extra_pks.add(pk)
+                total_dup_files += 1
+                total_reclaimable += e[3]
+        groups.append({
+            "reason": reason,
+            "key": key_str[:160],
+            "count": len(entries),
+            "file_size": rep_size,
+            "reclaimable_bytes": grp_reclaim,
+            "items": [
+                {
+                    "channel_index": ch_idx_map[e[0]],
+                    "msg_id": e[1],
+                    "file_name": e[2],
+                    "file_size": e[3],
+                    "date": e[4],
+                }
+                for e in entries
+            ],
+        })
+
+    for uid, entries in by_uid.items():
+        if len(entries) >= 2:
+            _add_group("file_unique_id", uid, entries)
+
+    for (norm_name, size_int), entries in by_name_size.items():
+        if len(entries) >= 2:
+            _add_group("name_and_size", f"{norm_name}|{size_int}", entries)
+
+    groups.sort(key=lambda g: (g["reclaimable_bytes"], g["count"]), reverse=True)
+    return {
+        "groups": groups[:safe_limit],
+        "total_duplicate_files": total_dup_files,
+        "reclaimable_bytes": total_reclaimable,
+    }
+
+
+_USER_DATA_VERSION = 1
+_MAX_EXPORT_OVERRIDES = 500
+_MAX_EXPORT_WATCH_SESSIONS = 1000
+_MAX_EXPORT_SHOW_MAP = 500
+
+
+def _safe_finite_float(val, default: float = 0.0) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        parsed = float(val)
+        return parsed if math.isfinite(parsed) and parsed >= 0.0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def export_user_data() -> dict:
+    """Export non-secret overrides, watch history, and show_map entries (no credentials/tokens)."""
+    if conn is None:
+        return {"version": _USER_DATA_VERSION, "media_overrides": [], "watch_sessions": [], "show_map": []}
+    with _db_lock:
+        ov_rows = conn.execute(
+            "SELECT match_key, title, imdb_id, year, media_type, notes, updated_at "
+            "FROM media_overrides ORDER BY updated_at DESC, match_key ASC LIMIT ?",
+            (_MAX_EXPORT_OVERRIDES,),
+        ).fetchall()
+        ws_rows = conn.execute(
+            "SELECT file_key, meta_id, display_name, poster, kind, show_meta_id, show_name, show_poster, "
+            "total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, seek_count, bytes_sent "
+            "FROM watch_sessions ORDER BY last_seen DESC LIMIT ?",
+            (_MAX_EXPORT_WATCH_SESSIONS,),
+        ).fetchall()
+        sm_rows = conn.execute(
+            "SELECT chat_id, msg_id, show_meta_id, show_name "
+            "FROM show_map ORDER BY chat_id ASC, msg_id ASC LIMIT ?",
+            (_MAX_EXPORT_SHOW_MAP,),
+        ).fetchall()
+    return {
+        "version": _USER_DATA_VERSION,
+        "media_overrides": [_row_to_override(r) for r in ov_rows],
+        "watch_sessions": [
+            {
+                "file_key": r[0] or "",
+                "meta_id": r[1] or "",
+                "display_name": r[2] or "",
+                "poster": r[3] or None,
+                "kind": r[4] if r[4] in ("movie", "series") else "movie",
+                "show_meta_id": r[5] or None,
+                "show_name": r[6] or None,
+                "show_poster": r[7] or None,
+                "total_bytes": _safe_nonneg_int(r[8], 0),
+                "max_pos": _safe_nonneg_int(r[9], 0),
+                "last_pos": _safe_nonneg_int(r[10], 0),
+                "play_count": max(1, _safe_nonneg_int(r[11], 1)),
+                "started_at": _safe_finite_float(r[12], 0.0),
+                "last_seen": _safe_finite_float(r[13], 0.0),
+                "completed": 1 if r[14] else 0,
+                "seek_count": _safe_nonneg_int(r[15], 0),
+                "bytes_sent": _safe_nonneg_int(r[16], 0),
+            }
+            for r in ws_rows
+        ],
+        "show_map": [
+            {
+                "chat_id": str(r[0]),
+                "msg_id": int(r[1]),
+                "show_meta_id": r[2] or "",
+                "show_name": r[3] or "",
+            }
+            for r in sm_rows
+        ],
+    }
+
+
+def import_user_data(payload: dict) -> dict:
+    """Validate and atomically import overrides, watch history, and show_map (version 1)."""
+    global _overrides_cache
+    if not isinstance(payload, dict):
+        raise ValueError("Payload must be a JSON object")
+    if payload.get("version") != _USER_DATA_VERSION or isinstance(payload.get("version"), bool):
+        raise ValueError(f"Unsupported backup version; expected {_USER_DATA_VERSION}")
+
+    raw_overrides = payload.get("media_overrides", [])
+    raw_sessions = payload.get("watch_sessions", [])
+    raw_show_map = payload.get("show_map", [])
+    if not isinstance(raw_overrides, list):
+        raise ValueError("media_overrides must be a list")
+    if not isinstance(raw_sessions, list):
+        raise ValueError("watch_sessions must be a list")
+    if not isinstance(raw_show_map, list):
+        raise ValueError("show_map must be a list")
+    if len(raw_overrides) > _MAX_EXPORT_OVERRIDES:
+        raise ValueError(f"media_overrides exceeds maximum of {_MAX_EXPORT_OVERRIDES} items")
+    if len(raw_sessions) > _MAX_EXPORT_WATCH_SESSIONS:
+        raise ValueError(f"watch_sessions exceeds maximum of {_MAX_EXPORT_WATCH_SESSIONS} items")
+    if len(raw_show_map) > _MAX_EXPORT_SHOW_MAP:
+        raise ValueError(f"show_map exceeds maximum of {_MAX_EXPORT_SHOW_MAP} items")
+
+    ov_params = []
+    for idx, item in enumerate(raw_overrides):
+        if not isinstance(item, dict):
+            raise ValueError(f"media_overrides[{idx}] must be an object")
+        norm_key, clean_title, clean_imdb, clean_year, clean_type, clean_notes = _validate_override_fields(
+            item.get("match_key", ""),
+            title=item.get("title", ""),
+            imdb_id=item.get("imdb_id", ""),
+            year=item.get("year"),
+            media_type=item.get("media_type", ""),
+            notes=item.get("notes", ""),
+        )
+        updated_at = _safe_finite_float(item.get("updated_at"), time.time())
+        ov_params.append((norm_key, clean_title, clean_imdb, clean_year, clean_type, clean_notes, updated_at))
+
+    ws_params = []
+    for idx, item in enumerate(raw_sessions):
+        if not isinstance(item, dict):
+            raise ValueError(f"watch_sessions[{idx}] must be an object")
+        file_key = str(item.get("file_key") or "").strip()
+        if not file_key or len(file_key) > 300:
+            raise ValueError(f"watch_sessions[{idx}].file_key is invalid")
+        kind = str(item.get("kind") or "movie").strip().lower()
+        if kind not in ("movie", "series"):
+            raise ValueError(f"watch_sessions[{idx}].kind must be 'movie' or 'series'")
+        poster = item.get("poster")
+        poster_val = str(poster).strip()[:500] if isinstance(poster, str) and poster.strip() else None
+        show_meta = item.get("show_meta_id")
+        show_meta_val = str(show_meta).strip()[:128] if isinstance(show_meta, str) and show_meta.strip() else None
+        show_name = item.get("show_name")
+        show_name_val = str(show_name).strip()[:300] if isinstance(show_name, str) and show_name.strip() else None
+        show_poster = item.get("show_poster")
+        show_poster_val = str(show_poster).strip()[:500] if isinstance(show_poster, str) and show_poster.strip() else None
+        completed = 1 if bool(item.get("completed")) else 0
+        ws_params.append((
+            file_key,
+            str(item.get("meta_id") or "").strip()[:300],
+            str(item.get("display_name") or "").strip()[:300],
+            poster_val,
+            kind,
+            show_meta_val,
+            show_name_val,
+            show_poster_val,
+            _safe_nonneg_int(item.get("total_bytes"), 0),
+            _safe_nonneg_int(item.get("max_pos"), 0),
+            _safe_nonneg_int(item.get("last_pos"), 0),
+            max(1, _safe_nonneg_int(item.get("play_count"), 1)),
+            _safe_finite_float(item.get("started_at"), 0.0),
+            _safe_finite_float(item.get("last_seen"), 0.0),
+            completed,
+            _safe_nonneg_int(item.get("seek_count"), 0),
+            _safe_nonneg_int(item.get("bytes_sent"), 0),
+        ))
+
+    sm_params = []
+    for idx, item in enumerate(raw_show_map):
+        if not isinstance(item, dict):
+            raise ValueError(f"show_map[{idx}] must be an object")
+        cid = str(item.get("chat_id") or "").strip()
+        if not cid or len(cid) > 64:
+            raise ValueError(f"show_map[{idx}].chat_id is invalid")
+        mid_raw = item.get("msg_id")
+        if isinstance(mid_raw, bool):
+            raise ValueError(f"show_map[{idx}].msg_id must be a positive integer")
+        try:
+            mid = int(mid_raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"show_map[{idx}].msg_id must be a positive integer")
+        if mid <= 0:
+            raise ValueError(f"show_map[{idx}].msg_id must be a positive integer")
+        sm_params.append((
+            cid,
+            mid,
+            str(item.get("show_meta_id") or "").strip()[:128],
+            str(item.get("show_name") or "").strip()[:300],
+        ))
+
+    if conn is None:
+        raise RuntimeError("Cache database is not initialized")
+
+    with _db_lock:
+        try:
+            if ov_params:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO media_overrides "
+                    "(match_key, title, imdb_id, year, media_type, notes, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ov_params,
+                )
+            if ws_params:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO watch_sessions "
+                    "(file_key, meta_id, display_name, poster, kind, show_meta_id, show_name, show_poster, "
+                    "total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed, seek_count, bytes_sent) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ws_params,
+                )
+            if sm_params:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO show_map (chat_id, msg_id, show_meta_id, show_name) VALUES (?, ?, ?, ?)",
+                    sm_params,
+                )
+            conn.commit()
+            _overrides_cache = None
+            return {
+                "ok": True,
+                "imported_overrides": len(ov_params),
+                "imported_watch_sessions": len(ws_params),
+                "imported_show_map": len(sm_params),
+            }
+        except Exception:
+            _safe_rollback_locked()
+            raise
+
+
 def get_stats() -> dict:
     if conn is None:
         return {}
@@ -1436,10 +2167,14 @@ def get_stats() -> dict:
             n_indexed = conn.execute("SELECT COUNT(*) FROM channel_messages").fetchone()[0]
             n_overrides = conn.execute("SELECT COUNT(*) FROM media_overrides").fetchone()[0]
             n_cursors = conn.execute("SELECT COUNT(*) FROM channel_cursors").fetchone()[0]
-        try:
-            db_size = os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0
-        except OSError:
-            db_size = 0
+        db_size = 0
+        for suffix in ("", "-wal"):
+            p = DB_PATH + suffix
+            try:
+                if os.path.exists(p):
+                    db_size += os.path.getsize(p)
+            except OSError:
+                pass
         return {
             "cached_entries": n_cache,
             "expired_entries": n_expired,
@@ -1457,19 +2192,9 @@ def get_stats() -> dict:
         return {}
 
 
-def format_player_position(position: int) -> str:
-    if not position or position <= 0:
-        return "0m"
-    seconds = position / (5_000_000 / 8)
-    m = int(seconds // 60) % 60
-    h = int(seconds // 3600)
-    if h > 0:
-        return f"{h}h{m:02d}m"
-    return f"{m}m"
-
-
 def friendly_ts(epoch: float) -> str:
     try:
         return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     except Exception:
         return "unknown"
+

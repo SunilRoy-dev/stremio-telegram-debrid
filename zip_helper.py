@@ -1,26 +1,39 @@
 import io
+import time
 import asyncio
 import threading
 import zipfile
 import logging
-from collections import OrderedDict
 from dataclasses import dataclass
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 import anyio
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FileReferenceExpired, FloodWait
 from pyrogram.types import Message
 
 import cache
-from utils import VIDEO_EXTENSIONS, is_video_file
+import utils as _utils
 
 logger = logging.getLogger("zip_helper")
 
 _background_tasks = set()
-_MAX_CACHED_BLOCKS = 24
-_MAX_SYNC_READ_BYTES = 16 * 1024 * 1024
+_BLOCK_SIZE = 1024 * 1024
+_MAX_SYNC_READ_BYTES = 64 * 1024 * 1024
 _SYNC_READ_TIMEOUT = 30.0
+_SYNC_POLL_S = 0.5
 _NEG_ZIP_TTL = 300
+_SUPPORTED_COMPRESS_TYPES = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+_ENTRY_KEYS = frozenset({"filename", "file_size", "compress_type", "header_offset"})
+
+
+def _to_int_chat(chat_id):
+    fn = getattr(_utils, "to_int_chat", None)
+    if callable(fn):
+        return fn(chat_id)
+    try:
+        return int(chat_id)
+    except (ValueError, TypeError):
+        return chat_id
 
 
 def _is_fatal_or_cooldown(exc: Exception) -> bool:
@@ -28,6 +41,24 @@ def _is_fatal_or_cooldown(exc: Exception) -> bool:
         return True
     name = type(exc).__name__
     return name in ("TelegramCooldownError", "TelegramFatalAuthError")
+
+
+def _is_file_ref_expired(exc: BaseException) -> bool:
+    cls_name = type(exc).__name__.upper()
+    return (
+        isinstance(exc, FileReferenceExpired)
+        or "FILEREFERENCEEXPIRED" in cls_name
+        or "FILE_REFERENCE" in str(exc).upper()
+    )
+
+
+def _extract_media(msg):
+    return (
+        getattr(msg, "video", None)
+        or getattr(msg, "document", None)
+        or getattr(msg, "audio", None)
+        or getattr(msg, "media", None)
+    )
 
 
 @dataclass
@@ -39,15 +70,16 @@ class ZipEntryInfo:
 
 
 class TelegramSeekableReader:
-    def __init__(self, client, messages: Union[Message, List[Message]], block_size: int = 1024 * 1024):
+    def __init__(self, client, messages: Union[Message, List[Message]], block_size: int = _BLOCK_SIZE):
         self.client = client
         self.messages = messages if isinstance(messages, list) else [messages]
         self.block_size = max(1, int(block_size))
+        self.had_read_error = False
 
         self.parts = []
         self.total_size = 0
         for msg in self.messages:
-            media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)
+            media = _extract_media(msg)
             if not media:
                 continue
             fsize = max(0, int(getattr(media, "file_size", 0) or 0))
@@ -60,48 +92,84 @@ class TelegramSeekableReader:
             })
             self.total_size += fsize
 
-        self.pos = 0
-        self.block_cache: OrderedDict = OrderedDict()
-
     async def fetch_block(self, part_index: int, block_index: int) -> bytes:
         if part_index < 0 or part_index >= len(self.parts) or block_index < 0:
             return b""
-        cache_key = (part_index, block_index)
-        if cache_key in self.block_cache:
-            self.block_cache.move_to_end(cache_key)
-            return self.block_cache[cache_key]
 
         part = self.parts[part_index]
         msg = part["message"]
+        chat_id = getattr(getattr(msg, "chat", None), "id", "")
 
-        block = b""
-        stream_gen = None
-        try:
-            # Pass Message (not Document/Video) to match Pyrogram's stream_media contract.
-            stream_gen = self.client.stream_media(msg, offset=block_index, limit=1)
-            async for chunk in stream_gen:
-                block = chunk
-                break
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            if _is_fatal_or_cooldown(e):
+        if self.block_size == _BLOCK_SIZE:
+            import streaming
+            try:
+                block, refreshed_msg = await streaming._fetch_block_with_msg(
+                    msg, block_index, client=self.client, chat_id=chat_id
+                )
+                if refreshed_msg is not None and refreshed_msg is not msg:
+                    part["message"] = refreshed_msg
+                if not block and block_index * self.block_size < part["size"]:
+                    self.had_read_error = True
+                return block
+            except asyncio.CancelledError:
                 raise
-            logger.error(f"Error fetching block {block_index} for part {part_index}: {e}")
-        finally:
-            if stream_gen is not None and hasattr(stream_gen, "aclose"):
-                try:
-                    await stream_gen.aclose()
-                except Exception:
-                    pass
+            except Exception as e:
+                if _is_fatal_or_cooldown(e):
+                    raise
+                self.had_read_error = True
+                logger.error(f"Error fetching block {block_index} for part {part_index}: {e}")
+                return b""
 
-        is_eof_block = (block_index + 1) * self.block_size >= part["size"]
-        if block and (len(block) == self.block_size or is_eof_block):
-            self.block_cache[cache_key] = block
-            self.block_cache.move_to_end(cache_key)
-            while len(self.block_cache) > _MAX_CACHED_BLOCKS:
-                self.block_cache.popitem(last=False)
-        return block
+        # Non-default block_size path with 1x FileReferenceExpired retry
+        cur_msg = msg
+        refresh_count = 0
+        while True:
+            block = b""
+            stream_gen = None
+            try:
+                stream_gen = self.client.stream_media(cur_msg, offset=block_index, limit=1)
+                async for chunk in stream_gen:
+                    block = chunk
+                    break
+                if not block and block_index * self.block_size < part["size"]:
+                    self.had_read_error = True
+                return block
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if _is_fatal_or_cooldown(e):
+                    raise
+                if _is_file_ref_expired(e) and refresh_count < 1:
+                    refresh_count += 1
+                    try:
+                        from tg_client import tg_client_manager
+                        refreshed = await tg_client_manager.get_fresh_message(
+                            cur_msg.id, chat_id=_to_int_chat(chat_id), force_refresh=True
+                        )
+                    except Exception as refresh_err:
+                        if _is_fatal_or_cooldown(refresh_err):
+                            raise
+                        self.had_read_error = True
+                        logger.error(f"Failed refreshing msg {cur_msg.id}: {refresh_err}")
+                        return b""
+                    if refreshed:
+                        old_m = _extract_media(cur_msg)
+                        new_m = _extract_media(refreshed)
+                        old_fid = getattr(old_m, "file_id", None)
+                        new_fid = getattr(new_m, "file_id", None)
+                        cur_msg = refreshed
+                        part["message"] = refreshed
+                        if new_fid and new_fid != old_fid:
+                            continue
+                self.had_read_error = True
+                logger.error(f"Error fetching block {block_index} for part {part_index}: {e}")
+                return b""
+            finally:
+                if stream_gen is not None and hasattr(stream_gen, "aclose"):
+                    try:
+                        await stream_gen.aclose()
+                    except Exception:
+                        pass
 
     async def read_range(self, start: int, end: int) -> bytes:
         if start < 0:
@@ -179,56 +247,122 @@ class SyncTelegramFile(io.RawIOBase):
         self.pos = max(0, min(self.pos, self.reader.total_size))
         return self.pos
 
-    def read(self, size=-1):
-        if self.stop_event is not None and self.stop_event.is_set():
-            return b""
-        if size == -1 or size is None:
-            size = min(_MAX_SYNC_READ_BYTES, self.reader.total_size - self.pos)
-        if size <= 0 or self.pos >= self.reader.total_size:
-            return b""
-        size = min(size, _MAX_SYNC_READ_BYTES)
-
+    def _read_exact_slice(self, start: int, end: int) -> bytes:
         fut = asyncio.run_coroutine_threadsafe(
-            self.reader.read_range(self.pos, self.pos + size - 1),
+            self.reader.read_range(start, end),
             self.loop,
         )
+        deadline = time.monotonic() + self.timeout
         try:
-            data = fut.result(timeout=self.timeout)
+            while True:
+                if self.stop_event is not None and self.stop_event.is_set():
+                    fut.cancel()
+                    return b""
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    fut.cancel()
+                    self.reader.had_read_error = True
+                    raise TimeoutError(f"Timed out reading ZIP data after {self.timeout:.1f}s")
+                try:
+                    return fut.result(timeout=min(_SYNC_POLL_S, remaining))
+                except TimeoutError:
+                    continue
         except Exception:
             fut.cancel()
             raise
-        self.pos += len(data)
-        return data
+
+    def read(self, size=-1):
+        if self.stop_event is not None and self.stop_event.is_set():
+            return b""
+        remaining_total = self.reader.total_size - self.pos
+        if remaining_total <= 0:
+            return b""
+        if size == -1 or size is None:
+            size = min(_MAX_SYNC_READ_BYTES, remaining_total)
+        else:
+            size = min(int(size), _MAX_SYNC_READ_BYTES, remaining_total)
+        if size <= 0:
+            return b""
+
+        buf = bytearray()
+        while len(buf) < size:
+            if self.stop_event is not None and self.stop_event.is_set():
+                break
+            chunk_len = min(self.reader.block_size * 4, size - len(buf))
+            chunk = self._read_exact_slice(self.pos, self.pos + chunk_len - 1)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            self.pos += len(chunk)
+        return bytes(buf)
+
+    def readinto(self, b):
+        with memoryview(b).cast("B") as mv:
+            data = self.read(len(mv))
+            n = len(data)
+            if n:
+                mv[:n] = data
+            return n
 
 
-def _list_zip_files_sync(reader: TelegramSeekableReader, loop: asyncio.AbstractEventLoop) -> list:
+def _list_zip_files_sync(
+    reader: TelegramSeekableReader,
+    loop: asyncio.AbstractEventLoop,
+) -> Tuple[list, bool]:
     sync_file = SyncTelegramFile(reader, loop)
+    buffered = io.BufferedReader(sync_file, buffer_size=_BLOCK_SIZE)
     try:
-        with zipfile.ZipFile(sync_file) as zf:
-            return [
-                ZipEntryInfo(
-                    filename=info.filename,
-                    file_size=info.file_size,
-                    compress_type=info.compress_type,
-                    header_offset=info.header_offset,
+        with zipfile.ZipFile(buffered) as zf:
+            entries = []
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if info.flag_bits & 0x1:
+                    logger.warning(f"Skipping encrypted ZIP entry '{info.filename}'")
+                    continue
+                if info.compress_type not in _SUPPORTED_COMPRESS_TYPES:
+                    logger.warning(
+                        f"Skipping ZIP entry '{info.filename}' with unsupported compression method {info.compress_type}"
+                    )
+                    continue
+                entries.append(
+                    ZipEntryInfo(
+                        filename=info.filename,
+                        file_size=info.file_size,
+                        compress_type=info.compress_type,
+                        header_offset=info.header_offset,
+                    )
                 )
-                for info in zf.infolist()
-                if not info.is_dir()
-            ]
+            return entries, not reader.had_read_error
+    except zipfile.BadZipFile as e:
+        if reader.had_read_error:
+            logger.warning(f"Transient read error while parsing ZIP archive: {e}")
+            return [], False
+        logger.error(f"Invalid ZIP archive: {e}")
+        return [], True
+    except (TimeoutError, OSError, ConnectionError) as e:
+        reader.had_read_error = True
+        logger.warning(f"Transient error listing ZIP files: {e}")
+        return [], False
     except Exception as e:
         if _is_fatal_or_cooldown(e):
             raise
+        reader.had_read_error = True
         logger.error(f"Failed to list ZIP files: {e}")
-        return []
+        return [], False
 
 
 def _msg_revs(msg_list: list) -> list:
     revs = []
     for m in msg_list:
-        media = getattr(m, "video", None) or getattr(m, "document", None) or getattr(m, "audio", None)
+        media = _extract_media(m)
         fsize = max(0, int(getattr(media, "file_size", 0) or 0)) if media else 0
-        uid = getattr(media, "file_unique_id", None) or "" if media else ""
-        revs.append({"s": fsize, "u": uid})
+        uid = (
+            getattr(media, "file_unique_id", None)
+            or getattr(m, "file_unique_id", None)
+            or ""
+        ) if media else (getattr(m, "file_unique_id", None) or "")
+        revs.append({"s": fsize, "u": str(uid)})
     return revs
 
 
@@ -245,16 +379,54 @@ def _revs_match(cached_revs: list, current_revs: list) -> bool:
     return True
 
 
+def _valid_entry_dicts(items) -> bool:
+    return (
+        isinstance(items, list)
+        and all(isinstance(item, dict) and _ENTRY_KEYS.issubset(item.keys()) for item in items)
+    )
+
+
+def _like_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def invalidate_message_caches(chat_id, msg_id: int) -> None:
-    """Clear ZIP positive/negative cache entries for a single edited/deleted message."""
-    if not hasattr(cache, "cache_delete"):
-        return
-    key = f"{chat_id}:{msg_id}"
-    try:
-        cache.cache_delete("zip", key)
-        cache.cache_delete("zip_neg", key)
-    except Exception:
-        pass
+    """Clear ZIP positive/negative cache entries (including split ZIP keys) for an edited/deleted message."""
+    chat_val = _to_int_chat(chat_id)
+    tokens = {f"{chat_id}:{msg_id}", f"{chat_val}:{msg_id}"}
+
+    if hasattr(cache, "cache_delete"):
+        for tok in tokens:
+            try:
+                cache.cache_delete("zip", tok)
+                cache.cache_delete("zip_neg", tok)
+            except Exception:
+                pass
+
+    conn = getattr(cache, "conn", None)
+    db_lock = getattr(cache, "_db_lock", None)
+    if conn is not None and db_lock is not None:
+        try:
+            with db_lock:
+                to_delete = []
+                for tok in tokens:
+                    like_pat = f"%{_like_escape(tok)}%"
+                    rows = conn.execute(
+                        "SELECT ns, key FROM kv_cache WHERE ns IN ('zip', 'zip_neg') AND key LIKE ? ESCAPE '\\'",
+                        (like_pat,),
+                    ).fetchall()
+                    for ns, key in rows:
+                        parts = [p.strip() for p in str(key).split(",")]
+                        if tok in parts:
+                            to_delete.append((ns, key))
+                if to_delete:
+                    conn.executemany(
+                        "DELETE FROM kv_cache WHERE ns=? AND key=?",
+                        to_delete,
+                    )
+                    conn.commit()
+        except Exception as e:
+            logger.debug(f"Failed deleting split ZIP cache entries for {chat_val}:{msg_id}: {e}")
 
 
 def _neg_zip_get(cache_key: str, current_revs: list) -> bool:
@@ -262,7 +434,7 @@ def _neg_zip_get(cache_key: str, current_revs: list) -> bool:
     if cached is not None:
         if isinstance(cached, dict) and "revs" in cached:
             return _revs_match(cached["revs"], current_revs)
-        return bool(cached)
+        return False
     if hasattr(cache, "negative_cache_get"):
         return bool(cache.negative_cache_get("zip_neg", cache_key))
     return False
@@ -284,11 +456,11 @@ async def list_zip_files(client, messages: Union[Message, List[Message]]) -> lis
     current_revs = _msg_revs(msg_list)
     cached = cache.cache_get("zip", cache_key)
     if cached is not None:
-        if isinstance(cached, dict) and "entries" in cached:
+        if isinstance(cached, dict) and _valid_entry_dicts(cached.get("entries")):
             if _revs_match(cached.get("revs"), current_revs):
-                return [ZipEntryInfo(**item) for item in cached["entries"]]
-        elif isinstance(cached, list):
-            return [ZipEntryInfo(**item) for item in cached]
+                return [ZipEntryInfo(**{k: item[k] for k in _ENTRY_KEYS}) for item in cached["entries"]]
+        elif _valid_entry_dicts(cached) and all(r["s"] == 0 and not r["u"] for r in current_revs):
+            return [ZipEntryInfo(**{k: item[k] for k in _ENTRY_KEYS}) for item in cached]
     if _neg_zip_get(cache_key, current_revs):
         return []
 
@@ -305,7 +477,7 @@ async def list_zip_files(client, messages: Union[Message, List[Message]]) -> lis
         return []
 
     loop = asyncio.get_running_loop()
-    entries = await anyio.to_thread.run_sync(_list_zip_files_sync, reader, loop)
+    entries, is_definitive = await anyio.to_thread.run_sync(_list_zip_files_sync, reader, loop)
     if entries:
         cache.cache_set(
             "zip",
@@ -324,14 +496,14 @@ async def list_zip_files(client, messages: Union[Message, List[Message]]) -> lis
             },
             ttl=86400,
         )
-    else:
+    elif is_definitive and not reader.had_read_error:
         _neg_zip_set(cache_key, current_revs)
     return entries
 
 
 async def get_zip_entry_data_offset(reader: TelegramSeekableReader, header_offset: int) -> int:
     header = await reader.read_range(header_offset, header_offset + 29)
-    if len(header) < 30:
+    if len(header) < 30 or header[:4] != b"PK\x03\x04":
         raise ValueError("Invalid ZIP local header")
     filename_len = int.from_bytes(header[26:28], "little")
     extra_len = int.from_bytes(header[28:30], "little")
@@ -347,7 +519,7 @@ async def zip_compressed_generator(reader: TelegramSeekableReader, entry_name: s
         fut = asyncio.run_coroutine_threadsafe(send_stream.send(data), loop)
         while not stop_event.is_set():
             try:
-                fut.result(timeout=0.5)
+                fut.result(timeout=_SYNC_POLL_S)
                 return True
             except TimeoutError:
                 continue
@@ -357,19 +529,20 @@ async def zip_compressed_generator(reader: TelegramSeekableReader, entry_name: s
     def thread_worker():
         try:
             sync_file = SyncTelegramFile(reader, loop, stop_event=stop_event)
-            with zipfile.ZipFile(sync_file) as zf:
+            buffered = io.BufferedReader(sync_file, buffer_size=_BLOCK_SIZE)
+            with zipfile.ZipFile(buffered) as zf:
                 with zf.open(entry_name) as f:
                     if start > 0:
                         remaining = start
                         while remaining > 0 and not stop_event.is_set():
-                            data = f.read(min(remaining, 1024 * 1024))
+                            data = f.read(min(remaining, _BLOCK_SIZE))
                             if not data:
                                 break
                             remaining -= len(data)
 
                     bytes_to_read = end - start + 1
                     while bytes_to_read > 0 and not stop_event.is_set():
-                        data = f.read(min(bytes_to_read, 1024 * 1024))
+                        data = f.read(min(bytes_to_read, _BLOCK_SIZE))
                         if not data:
                             break
                         if not _send_chunk(data):

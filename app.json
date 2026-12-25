@@ -127,6 +127,10 @@
     "ENABLE_GAP_SYNC": {
       "description": "Run one-shot cooldown-gated gap catch-up sync when message ID gaps are detected (true/false, default: true)",
       "required": false
+    },
+    "MEMORY_MODE": {
+      "description": "Memory tuning profile: auto (detect low-memory hosts), low (512 MB containers), or standard (default: auto)",
+      "required": false
     }
   },
   "buildpacks": [

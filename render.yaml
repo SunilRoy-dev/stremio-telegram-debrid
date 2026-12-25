@@ -71,5 +71,7 @@ services:
         value: "0.75"
       - key: ENABLE_GAP_SYNC
         value: "true"
+      - key: MEMORY_MODE
+        value: "auto" # auto | low | standard (use "low" for 512 MB free tier)
       - key: DATA_DIR
         value: "/app/data"

@@ -6,6 +6,24 @@ logger = logging.getLogger("utils")
 
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts", ".m4v")
 SUBTITLE_EXTENSIONS = (".srt", ".vtt", ".ass", ".ssa", ".sub")
+SUBTITLE_EXTS = SUBTITLE_EXTENSIONS
+IMDB_ID_RE = re.compile(r"^tt\d{4,12}$", re.IGNORECASE)
+
+_NON_VIDEO_DOC_EXTENSIONS = (
+    ".nfo", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg",
+    ".txt", ".md", ".pdf", ".doc", ".docx", ".rar", ".7z", ".zip",
+    ".tar", ".gz", ".bz2", ".xz", ".iso", ".idx",
+) + SUBTITLE_EXTENSIONS
+
+_STRIP_EXT_RE = re.compile(
+    r"\.(?:mp4|mkv|avi|mov|wmv|flv|webm|ts|m2ts|m4v|mpg|mpeg|ogv|3gp|"
+    r"srt|vtt|ass|ssa|sub|idx|"
+    r"zip|rar|7z|tar|gz|bin|iso)(?:\.0\d{2,3})?$",
+    re.IGNORECASE,
+)
+
+_YEAR_RE = re.compile(r"(?<![A-Za-z0-9])(19\d{2}|20[0-3]\d)(?![A-Za-z0-9])")
+_ASPECT_RATIOS = {(4, 3), (16, 9), (16, 10), (21, 9), (3, 2), (5, 4)}
 
 _MIME_BY_EXT = {
     ".mp4": "video/mp4",
@@ -19,6 +37,43 @@ _MIME_BY_EXT = {
     ".ts": "video/mp2t",
     ".m2ts": "video/mp2t",
 }
+
+
+def to_int_chat(val):
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return val
+
+
+def is_ascii_digits(s) -> bool:
+    return isinstance(s, str) and bool(s) and s.isascii() and s.isdigit()
+
+
+def res_tag(res_str: str) -> str:
+    if not res_str or res_str == "Unknown":
+        return ""
+    return f" [{res_str}]"
+
+
+def behavior_hints(filename: str = "", video_size: int = 0, binge_group: str = None) -> dict:
+    hints = {"notWebReady": True}
+    if filename:
+        hints["filename"] = filename
+    try:
+        sz = int(video_size or 0)
+        if sz > 0:
+            hints["videoSize"] = sz
+    except (TypeError, ValueError):
+        pass
+    if binge_group:
+        hints["bingeGroup"] = binge_group
+    return hints
+
+
+def media_size(msg) -> int:
+    media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)
+    return int(getattr(media, "file_size", 0) or 0) if media else 0
 
 
 def format_size(bytes_size: int) -> str:
@@ -45,10 +100,27 @@ def is_subtitle_file(filename: str) -> bool:
     return bool(filename) and filename.strip().lower().endswith(SUBTITLE_EXTENSIONS)
 
 
+def is_video_media(msg, filename: str = "") -> bool:
+    """Return True when a Telegram message represents an actual video (or split video part)."""
+    if not msg or getattr(msg, "audio", None):
+        return False
+    media = getattr(msg, "video", None) or getattr(msg, "document", None)
+    if not media:
+        return False
+    fn = (filename if filename else get_message_filename(msg)).strip().lower()
+    fn_no_split = re.sub(r"\.0\d{2,3}$", "", fn)
+    if fn_no_split and fn_no_split.endswith(_NON_VIDEO_DOC_EXTENSIONS):
+        return False
+    if fn_no_split.endswith(VIDEO_EXTENSIONS):
+        return True
+    mime = (getattr(media, "mime_type", None) or "").strip().lower()
+    return bool(getattr(msg, "video", None)) or mime.startswith("video/")
+
+
 def infer_video_mime(filename: str, telegram_mime: str = None) -> str:
     """Prefer container extension over generic Telegram mime types like application/octet-stream."""
     if filename:
-        lower = filename.strip().lower()
+        lower = re.sub(r"\.0\d{2,3}$", "", filename.strip().lower())
         for ext, mime in _MIME_BY_EXT.items():
             if lower.endswith(ext):
                 return mime
@@ -114,7 +186,21 @@ def get_message_filename(msg) -> str:
     # Telegram often names forwarded/re-encoded videos "video.mp4" or omits file_name
     if not raw_name or raw_name.lower() in ("video.mp4", "video.mkv", "document", "file"):
         if first_cap_line:
-            return first_cap_line
+            safe_cap = first_cap_line.replace("/", "-").replace("\\", "-").strip()
+            if not safe_cap:
+                safe_cap = first_cap_line
+            if raw_name and "." in raw_name:
+                raw_ext = "." + raw_name.rsplit(".", 1)[1].lower()
+                # Preserve non-mp4 container extensions when falling back to caption
+                # (plain "video.mp4" keeps the bare caption expected by callers/tests).
+                if (
+                    raw_ext != ".mp4"
+                    and raw_ext in (VIDEO_EXTENSIONS + (".zip", ".rar", ".7z") + SUBTITLE_EXTENSIONS)
+                    and not safe_cap.lower().endswith(raw_ext)
+                    and not _STRIP_EXT_RE.search(safe_cap)
+                ):
+                    return f"{safe_cap}{raw_ext}"
+            return safe_cap
     return raw_name or first_cap_line or f"Telegram File {getattr(msg, 'id', 'unknown')}"
 
 
@@ -131,15 +217,19 @@ _NORM_MAP = {
 def _normalize_filename(text: str) -> str:
     if not text:
         return ""
-    t = re.sub(r"[._\-]", " ", re.sub(r"\.[a-z0-9]{2,5}$", "", text.lower()))
-    return " ".join(_NORM_MAP.get(w, w) for w in t.split())
+    stripped = _STRIP_EXT_RE.sub("", text.strip().lower())
+    stripped = re.sub(r"\.0\d{2,3}$", "", stripped)
+    # Preserve ASCII '-' so standalone "Show - 01" episode markers stay intact
+    t = re.sub(r"[._]", " ", stripped)
+    tokens = [_NORM_MAP.get(w, w) for w in t.split()]
+    return " ".join(tokens)
 
 
 _SEASON_EPISODE_PATTERNS = [
     re.compile(r"(?<![a-z0-9])s\s*(?P<s>\d{1,2})\s*[.\-_ ]?\s*e\s*(?P<e>\d{1,3})(?![a-z0-9])", re.IGNORECASE),
     re.compile(r"(?<![a-z0-9])season\s*(?P<s>\d{1,2})\D{0,10}?episode\s*(?P<e>\d{1,3})(?![a-z0-9])", re.IGNORECASE),
     re.compile(r"(?<![a-z0-9])t\s*(?P<s>\d{1,2})\s*[.\-_ ]?\s*c\s*(?P<e>\d{1,3})(?![a-z0-9])", re.IGNORECASE),
-    re.compile(r"(?<!\d)(?P<s>\d{1,2})\s*[xX]\s*(?P<e>\d{1,3})(?!\d)"),
+    re.compile(r"(?<!\d)(?P<s>\d{1,2})[xX](?P<e>\d{1,3})(?![a-z0-9])"),
 ]
 
 _EPISODE_SEASON_PATTERNS = [
@@ -151,9 +241,35 @@ _EPISODE_SEASON_PATTERNS = [
 _STANDALONE_EPISODE_PATTERNS = [
     re.compile(r"(?<![a-z0-9])ep(?:isode)?\s*[.\-_ ]?\s*(?P<e>\d{1,3})(?![a-z0-9])", re.IGNORECASE),
     re.compile(r"(?<![a-z0-9])cap(?:itulo|ítulo)?\s*[.\-_ ]?\s*(?P<e>\d{1,3})(?![a-z0-9])", re.IGNORECASE),
-    re.compile(r"\[(?P<e>\d{2,3})\]"),
-    re.compile(r"(?:^|[\s\-_])[-–]\s*(?P<e>\d{2,3})\s*(?:[-–]|$|\.)"),
+    re.compile(
+        r"(?:(?<![a-z0-9])(?:ep|episode|cap)\s*|[-–]\s*)\[(?P<e>\d{2,3})\]"
+        r"|\[(?P<e2>\d{2,3})\](?=\s*(?:\[|\(|\b(?:2160|1080|720|480|360)p\b|\b4k\b|\bhevc\b|\b[hx]26[45]\b|\bv\d\b))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|\s)[-–]\s*(?P<e>\d{2,3})"
+        r"(?=\s*(?:$|\.|\[|\(|\b(?:2160|1080|720|480|360)p\b|\b4k\b|\bhevc\b|\b[hx]26[45]\b))",
+        re.IGNORECASE,
+    ),
 ]
+
+
+def _is_false_x_pair(pat, match, fn: str) -> bool:
+    if "xX" not in pat.pattern or "s\\s*" in pat.pattern or "e\\s*" in pat.pattern:
+        return False
+    try:
+        s_raw = match.group("s")
+        e_raw = match.group("e")
+        s_int, e_int = int(s_raw), int(e_raw)
+    except (ValueError, IndexError):
+        return True
+    # Reject aspect ratios like 4x3 or 16x9 when unpadded
+    if (s_int, e_int) in _ASPECT_RATIOS and len(e_raw) == 1:
+        return True
+    # Reject NxN movie titles like 10x10 (2018) when unpadded and a standalone year is present
+    if s_int == e_int and _YEAR_RE.search(fn) and not (len(e_raw) >= 2 and e_raw.startswith("0")):
+        return True
+    return False
 
 
 def parse_season_episode(filename: str) -> tuple:
@@ -164,16 +280,26 @@ def parse_season_episode(filename: str) -> tuple:
     for pat in _SEASON_EPISODE_PATTERNS + _EPISODE_SEASON_PATTERNS:
         m = pat.search(fn)
         if m:
+            if _is_false_x_pair(pat, m, fn):
+                continue
             try:
                 return int(m.group("s")), int(m.group("e"))
             except (ValueError, KeyError, IndexError):
                 pass
 
+    # Standalone episode tokens (e.g. "Episode 3", "Cap 04", "Show - 01") should not turn
+    # movie titles containing a standalone year (e.g. "Demo.Episode.3.2005.mkv") into series.
+    if _YEAR_RE.search(fn):
+        return None, None
+
     for pat in _STANDALONE_EPISODE_PATTERNS:
         m = pat.search(fn)
         if m:
             try:
-                return 1, int(m.group("e"))
+                gd = m.groupdict()
+                ep_str = gd.get("e") or gd.get("e2")
+                if ep_str is not None:
+                    return 1, int(ep_str)
             except (ValueError, KeyError, IndexError):
                 pass
 
@@ -209,23 +335,23 @@ def matches_episode(filename: str, season: int, episode: int) -> bool:
 
     has_explicit_season = any(
         re.search(p, fn, re.IGNORECASE)
-        for p in (r"\bs\d", r"\bseason\s*\d", r"\bt\d", r"\d+[xX]")
+        for p in (r"\bs\d", r"\bseason\s*\d", r"\bt\d", r"\d+[xX]\d")
     )
-    if season == 1 and not has_explicit_season:
+    if season == 1 and not has_explicit_season and not _YEAR_RE.search(fn):
         patterns.extend([
             rf"\bepisode\s*0*{episode}\b",
             rf"\bcap\s*0*{episode}\b",
-            rf"\[0*{episode}\]",
-            rf"[-–]\s*0*{episode:02d}\s*(?:[-–]|$)",
+            rf"(?:ep|episode|cap|[-–])\s*\[0*{episode}\]",
+            rf"(?:^|\s)[-–]\s*0*{episode:02d}(?=\s*(?:$|\.|\[|\())",
         ])
 
     return any(re.search(pat, fn, re.IGNORECASE) for pat in patterns)
 
 
-_SUB_TAG_RE = re.compile(
+SUBTITLE_TAG_RE = re.compile(
     r"(?:[._\- ]+(?:eng|en|english|spa|es|spanish|fre|fr|french|hin|hi|hindi|"
     r"tam|tel|mal|kan|por|pt|ger|deu|de|ita|rus|jpn|kor|chi|zho|ara|dut|nld|pol|tur|ind|"
-    r"sdh|forced|cc|sub|subtitle|srt|vtt|ass))+$",
+    r"sdh|forced|cc|sub|subtitle|srt|vtt|ass|ssa))+$",
     re.IGNORECASE,
 )
 
@@ -234,45 +360,57 @@ def matches_subtitle(video_filename: str, sub_filename: str) -> bool:
     if not video_filename or not sub_filename:
         return False
 
-    v_base = video_filename.strip().lower()
-    v_base = re.sub(r"\.0\d{2,3}$", "", v_base)
-    v_base = v_base.rsplit(".", 1)[0]
-    s_base = sub_filename.strip().lower().rsplit(".", 1)[0]
-    s_base_clean = _SUB_TAG_RE.sub("", s_base).strip(" ._-")
+    v_raw = re.sub(r"\.0\d{2,3}$", "", video_filename.strip().lower())
+    v_base = _STRIP_EXT_RE.sub("", v_raw).strip(" ._-")
+    s_raw = sub_filename.strip().lower()
+    s_base = re.sub(r"\.(?:srt|vtt|ass|ssa|sub)$", "", s_raw, flags=re.IGNORECASE)
+    s_base_clean = SUBTITLE_TAG_RE.sub("", s_base).strip(" ._-")
     if not s_base_clean or not v_base:
         return False
     if s_base_clean == v_base:
         return True
+
+    v_se = parse_season_episode(v_base)
+    s_se = parse_season_episode(s_base_clean)
+    if v_se != (None, None) and s_se != (None, None) and v_se != s_se:
+        return False
+
     if len(s_base_clean) < 3:
         return False
 
     v_norm = re.sub(r"[._\-]+", " ", v_base).strip()
     s_norm = re.sub(r"[._\-]+", " ", s_base_clean).strip()
-    if len(s_norm) < 3:
+    if len(s_norm) < 4 or len(v_norm) < 4:
+        return False
+    min_len = min(len(s_norm), len(v_norm))
+    max_len = max(len(s_norm), len(v_norm))
+    if max_len > 0 and (min_len / max_len) < 0.4:
         return False
     return (
         f" {s_norm} " in f" {v_norm} "
-        or (len(v_norm) >= 3 and f" {v_norm} " in f" {s_norm} ")
+        or f" {v_norm} " in f" {s_norm} "
     )
 
 
 def get_search_query_from_filename(filename: str) -> str:
     if not filename:
         return ""
-    name = re.sub(r"[._\-]", " ", filename.lower().rsplit(".", 1)[0])
-    terms = r"\b(2160p|1080p|720p|480p|360p|4k|8k|10bit|h264|x264|h265|x265|hevc|bluray|hdrip)\b"
+    base = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    stripped = _STRIP_EXT_RE.sub("", base.strip().lower())
+    name = re.sub(r"[._\-]", " ", stripped)
+    terms = r"\b(2160p|1080p|720p|480p|360p|4k|8k|10bit|h264|x264|h265|x265|hevc|hdrip)\b"
     match = re.search(terms, name)
     if match:
         name = name[:match.start()]
     return re.sub(r"\s+", " ", name).strip()
 
 
-# Matches ".mkv.001", ".mp4.0001", ".zip.001", etc. (avoids years like ".2024" or ".1080")
+# Matches ".mkv.001", ".mp4.0001", ".zip.001", etc. (zero-prefixed only, avoids years like ".2024")
 _SPLIT_EXT_SUFFIX_RE = re.compile(
-    r"(\.(?:mp4|mkv|avi|mov|wmv|flv|webm|ts|m2ts|m4v|zip|rar|7z|bin|tar))\.(\d{3,4})$",
+    r"(\.(?:mp4|mkv|avi|mov|wmv|flv|webm|ts|m2ts|m4v|zip|rar|7z|bin|tar))\.(0\d{2,3})$",
     re.IGNORECASE,
 )
-# Matches generic ".001" .. ".099" / ".0001" .. ".0999" at end of filename (safe against .1080 / .2024)
+# Matches generic ".001" .. ".0999" at end of filename (safe against .1080 / .2024)
 _SPLIT_ZERO_SUFFIX_RE = re.compile(r"\.(0\d{2,3})$")
 # Matches ".001.mp4" / ".0001.mp4" style zero-padded index directly before extension
 _SPLIT_PRE_EXT_ZERO_RE = re.compile(
@@ -281,14 +419,18 @@ _SPLIT_PRE_EXT_ZERO_RE = re.compile(
 )
 # Matches Part / Pt / CD / Disc markers with strict trailing boundary so "Part.1080p" never matches
 _SPLIT_MARKER_RE = re.compile(
-    r"(?:[\(\[\s._\-]+)(?:part|pt|cd|dis[ck])[._\- ]*(\d{1,3})"
-    r"(?:[._\- ]*(?:of|/)[._\- ]*\d{1,3})?[\)\]]*(?=$|[\s._\-\)\]])",
+    r"(?:[\(\[\s._\-]+)(part|pt|cd|dis[ck])[._\- ]*(\d{1,3})"
+    r"(?:[._\- ]*(of|/)[._\- ]*\d{1,3})?[\)\]]*(?=$|[\s._\-\)\]])",
     re.IGNORECASE,
 )
 # Matches standalone "1of2", "1 of 2", "1_of_2" or bracketed "(1/2)" / "[1/2]"
 _SPLIT_OF_RE = re.compile(
     r"(?:[\s._\-]+(\d{1,2})[._\- ]*of[._\- ]*(\d{1,2})|[\(\[]\s*(\d{1,2})\s*(?:of|/)\s*(\d{1,2})\s*[\)\]])"
     r"(?=$|[\s._\-\)\]])",
+    re.IGNORECASE,
+)
+_EPISODE_AFTER_PART_RE = re.compile(
+    r"^[.\-_ ]*(?:e|ep|episode)\s*\d{1,3}(?![a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -320,7 +462,7 @@ def _strip_match_into_base(clean: str, m) -> str:
 def parse_split_info(filename: str) -> tuple:
     """
     Detect split/multi-part filenames and return (base_name, part_number),
-    or (None, None) for regular single files.
+    or (None, None) for regular single files and standalone sequels.
     """
     if not filename:
         return None, None
@@ -332,25 +474,43 @@ def parse_split_info(filename: str) -> tuple:
 
     m1 = _SPLIT_EXT_SUFFIX_RE.search(clean)
     if m1:
-        base = clean[:m1.start(2) - 1].strip()
-        return (base, int(m1.group(2))) if base else (None, None)
+        part = int(m1.group(2))
+        if part > 0:
+            base = clean[:m1.start(2) - 1].strip()
+            return (base, part) if base else (None, None)
 
     m_zero = _SPLIT_ZERO_SUFFIX_RE.search(clean)
     if m_zero:
-        base = clean[:m_zero.start()].strip()
-        return (base, int(m_zero.group(1))) if base else (None, None)
+        part = int(m_zero.group(1))
+        if part > 0:
+            base = clean[:m_zero.start()].strip()
+            return (base, part) if base else (None, None)
 
     m_pre = _SPLIT_PRE_EXT_ZERO_RE.search(clean)
     if m_pre:
-        base = (clean[:m_pre.start()] + m_pre.group(2)).strip()
-        if base and not base.startswith("."):
-            return base, int(m_pre.group(1))
+        part = int(m_pre.group(1))
+        if part > 0:
+            base = (clean[:m_pre.start()] + m_pre.group(2)).strip()
+            if base and not base.startswith("."):
+                return base, part
 
-    # Check part/pt/cd/disc markers (take the last match if there are multiple)
+    # Check part/pt/cd/disc markers (take the last valid match)
     matches = list(_SPLIT_MARKER_RE.finditer(clean))
-    if matches:
-        m = matches[-1]
-        part = int(m.group(1))
+    for m in reversed(matches):
+        marker_word = m.group(1).lower()
+        part = int(m.group(2))
+        has_total = bool(m.group(3))
+        if part <= 0:
+            continue
+        if marker_word in ("part", "pt") and not has_total:
+            before = clean[:m.start()]
+            after = clean[m.end():]
+            # Reject season split-part markers like "Show.S04.Part.1.E01.mkv"
+            if _EPISODE_AFTER_PART_RE.search(after):
+                continue
+            # Reject standalone sequel titles like "Demo.Part.2.2024.1080p.mkv"
+            if _YEAR_RE.search(after) and not _YEAR_RE.search(before):
+                continue
         base = _strip_match_into_base(clean, m)
         if base:
             return base, part
@@ -369,22 +529,11 @@ def parse_split_info(filename: str) -> tuple:
     return None, None
 
 
-# Kept for backwards compatibility; primary caching/rate-limiting lives in metadata.py
-_metadata_cache = {}
-_METADATA_CACHE_MAX = 256
-
-
 async def get_metadata_from_cinemeta(meta_type: str, imdb_id: str) -> dict:
     """Fetch Cinemeta metadata using the shared, rate-limited, cached HTTP helper."""
     import metadata as meta_enricher
 
-    result = await meta_enricher.get_cinemeta_meta(meta_type, imdb_id)
-    if result:
-        cache_key = f"{meta_type}:{imdb_id}"
-        if len(_metadata_cache) >= _METADATA_CACHE_MAX:
-            _metadata_cache.pop(next(iter(_metadata_cache)), None)
-        _metadata_cache[cache_key] = result
-    return result
+    return await meta_enricher.get_cinemeta_meta(meta_type, imdb_id)
 
 
 _ROMAN_NUMS = [
@@ -411,11 +560,18 @@ def clean_title_prefix(filename: str) -> str:
         return ""
     fn_lower = filename.lower()
     first_match_idx = len(filename)
+    has_year = bool(_PREFIX_YEAR_RE.search(filename))
 
-    for pat in _SEASON_EPISODE_PATTERNS + _EPISODE_SEASON_PATTERNS + _STANDALONE_EPISODE_PATTERNS:
+    for pat in _SEASON_EPISODE_PATTERNS + _EPISODE_SEASON_PATTERNS:
         m = pat.search(fn_lower)
-        if m and m.start() > 0:
+        if m and m.start() > 0 and not _is_false_x_pair(pat, m, fn_lower):
             first_match_idx = min(first_match_idx, m.start())
+
+    if not has_year:
+        for pat in _STANDALONE_EPISODE_PATTERNS:
+            m = pat.search(fn_lower)
+            if m and m.start() > 0:
+                first_match_idx = min(first_match_idx, m.start())
 
     # Skip a leading year token (e.g. "2025 Demo (2026).mkv")
     for ym in _PREFIX_YEAR_RE.finditer(filename):
@@ -424,10 +580,6 @@ def clean_title_prefix(filename: str) -> str:
             break
 
     return filename[:first_match_idx].strip()
-
-
-# Backwards-compatible alias
-_clean_title_prefix = clean_title_prefix
 
 
 def matches_title(filename: str, title: str) -> bool:

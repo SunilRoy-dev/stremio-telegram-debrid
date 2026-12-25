@@ -32,6 +32,7 @@ WIZARD_KEYS = [
     "TRUST_PROXY_HEADERS",
     "TG_MIN_RPC_GAP", "TG_MAX_CONCURRENT_MEDIA", "TG_SYNC_COOLDOWN",
     "FAST_SEARCH_BUDGET_S", "ENABLE_CHANNEL_CATALOGS", "ALBUM_DEBOUNCE_S", "ENABLE_GAP_SYNC",
+    "MEMORY_MODE",
     "WATCH_LOG_EVENTS", "CONFIG_PASSWORD",
 ]
 
@@ -54,8 +55,12 @@ EXPORTABLE_KEYS = (
     "ENABLE_CHANNEL_CATALOGS",
     "ALBUM_DEBOUNCE_S",
     "ENABLE_GAP_SYNC",
+    "MEMORY_MODE",
     "WATCH_LOG_EVENTS",
 )
+
+MEMORY_MODES = ("auto", "low", "standard")
+_MEMORY_MODE_SET = set(MEMORY_MODES)
 
 _INT_BOUNDS = {
     "CACHE_TTL": (60, 604_800),
@@ -171,18 +176,30 @@ def _verify_password(password: str, stored: str) -> bool:
 def _parse_strict_int(val):
     if isinstance(val, bool) or val is None:
         return None
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if isinstance(val, int):
+        return val
     if isinstance(val, str):
         val = val.strip()
         if not val:
             return None
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return None
+        try:
+            return int(val)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
 
 
 def _parse_strict_float(val):
     if isinstance(val, bool) or val is None:
+        return None
+    if not isinstance(val, (int, float, str)):
         return None
     if isinstance(val, str):
         val = val.strip()
@@ -191,7 +208,7 @@ def _parse_strict_float(val):
     try:
         num = float(val)
         return num if math.isfinite(num) else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -210,16 +227,17 @@ def _parse_strict_bool(val):
 
 
 def _config_file_state() -> str:
-    if not os.path.exists(CONFIG_FILE):
-        return "missing"
-    try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
+    with _file_lock:
+        if not os.path.exists(CONFIG_FILE):
+            return "missing"
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return "error"
+            return "populated" if data else "empty_dict"
+        except Exception:
             return "error"
-        return "populated" if data else "empty_dict"
-    except Exception:
-        return "error"
 
 
 def load_file_config() -> dict:
@@ -254,14 +272,24 @@ def sanitize_file_config(data: dict) -> dict:
                 continue
             v = parsed
         elif k in _BOOL_KEYS:
-            v = bool(v) if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
+            parsed = _parse_strict_bool(v)
+            if parsed is None:
+                continue
+            v = parsed
+        elif k == "MEMORY_MODE":
+            mode = str(v).strip().lower()
+            if mode not in _MEMORY_MODE_SET:
+                continue
+            v = mode
+        elif k == "CONFIG_PASSWORD":
+            # Preserve exact password characters (no silent .strip() lockout).
+            pw = v if isinstance(v, str) else str(v)
+            if not pw or not pw.strip():
+                continue
+            stripped = pw.strip()
+            v = stripped if _is_hashed_password(stripped) else _hash_password(pw)
         else:
             v = str(v).strip()
-            if k == "CONFIG_PASSWORD":
-                if not v:
-                    continue
-                if not _is_hashed_password(v):
-                    v = _hash_password(v)
         clean[k] = v
     return clean
 
@@ -313,8 +341,8 @@ def verify_wizard_password(password: str) -> bool:
     stored = file_cfg.get("CONFIG_PASSWORD")
     if stored:
         return _verify_password(password, str(stored))
-    env_pass = os.getenv("CONFIG_PASSWORD", "").strip()
-    if env_pass:
+    env_pass = os.getenv("CONFIG_PASSWORD", "")
+    if env_pass and env_pass.strip():
         return _safe_compare(password, env_pass)
     # Fail closed to env API_KEY only if config.json isn't corrupt/unreadable.
     if _config_file_state() != "error":
@@ -358,8 +386,15 @@ def _read_setup_token_file() -> str:
             tok = f.read().strip()
         if MIN_STORED_SETUP_TOKEN_LEN <= len(tok) <= MAX_SETUP_TOKEN_LEN and not _CTRL_RE.search(tok):
             return tok
-    except Exception:
-        pass
+    except Exception as e:
+        logger.error(
+            "Failed to read setup token file %s in DATA_DIR (%s): %s. "
+            "Check directory permissions (e.g. chown 1000:1000 for Docker) "
+            "or set CONFIG_PASSWORD in your environment variables.",
+            path,
+            DATA_DIR,
+            e,
+        )
     return ""
 
 
@@ -393,7 +428,14 @@ def _write_setup_token_file(token: str) -> bool:
             pass
         return True
     except Exception as e:
-        logger.error(f"Failed to save setup token file: {e}")
+        logger.error(
+            "DATA_DIR (%s) is not writable while saving %s: %s. "
+            "Fix volume ownership/permissions (e.g. chown 1000:1000 for Docker UID 1000) "
+            "or set CONFIG_PASSWORD in your environment variables.",
+            DATA_DIR,
+            path,
+            e,
+        )
         if tmp_path:
             try:
                 os.unlink(tmp_path)
@@ -473,10 +515,6 @@ def is_first_run() -> bool:
             if os.getenv(env_key, "").strip():
                 return False
         return True
-
-
-def wizard_locked() -> bool:
-    return not is_first_run()
 
 
 def claim_wizard(password: str, setup_token: str = "") -> tuple[bool, str]:
@@ -585,6 +623,12 @@ def validate_config_dict(data: dict) -> list:
     if tmdb_lang and (len(tmdb_lang) > 20 or _CTRL_OR_WS_RE.search(tmdb_lang)):
         errors.append("TMDB_LANGUAGE must be a valid short language tag (e.g. en-US).")
 
+    raw_mem = data.get("MEMORY_MODE")
+    if raw_mem not in (None, ""):
+        mem_mode = str(raw_mem).strip().lower()
+        if mem_mode not in _MEMORY_MODE_SET:
+            errors.append("MEMORY_MODE must be one of: auto, low, standard.")
+
     pw_raw = data.get("CONFIG_PASSWORD")
     if isinstance(pw_raw, str) and pw_raw != "" and not _is_hashed_password(pw_raw.strip()):
         if len(pw_raw.strip()) < MIN_PASSWORD_LEN:
@@ -631,6 +675,10 @@ def export_tuning_settings() -> dict:
             parsed = _parse_strict_bool(raw)
             if parsed is not None:
                 exported[key] = parsed
+        elif key == "MEMORY_MODE":
+            val = str(raw).strip().lower()
+            if val in _MEMORY_MODE_SET:
+                exported[key] = val
         else:
             val = str(raw).strip()
             if val:
@@ -673,6 +721,15 @@ def validate_import_settings(payload: dict) -> tuple[dict, dict]:
                 errors[key] = f"{key} must be a boolean."
             else:
                 clean[key] = parsed
+        elif key == "MEMORY_MODE":
+            if not isinstance(raw, str):
+                errors[key] = "MEMORY_MODE must be one of: auto, low, standard."
+                continue
+            val = raw.strip().lower()
+            if val not in _MEMORY_MODE_SET:
+                errors[key] = "MEMORY_MODE must be one of: auto, low, standard."
+            else:
+                clean[key] = val
         elif key == "TIMEZONE":
             if not isinstance(raw, str):
                 errors[key] = "TIMEZONE must be a valid short timezone name (e.g. UTC or Asia/Kolkata)."

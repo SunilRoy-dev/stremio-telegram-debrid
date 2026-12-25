@@ -171,10 +171,10 @@ def test_realtime_upload_channel_group_edit_replace_and_api_headers(isolated_cac
     monkeypatch.setattr(addon.meta_enricher, "enrich_batch_with_years", _noop_enrich_batch)
 
     async def _run():
-        # Seed 180 indexed filler items so TG search fallback + neg:search execute cleanly
+        # Seed 201 indexed filler items (> TG_INITIAL_SYNC_LIMIT=200) so TG search fallback + neg:search execute cleanly
         filler = [
             FakeMessage(1000 + i, CHAT_ID, f"Archive_Item_{i:03d}.mkv", raw_bytes=b"0" * 64)
-            for i in range(180)
+            for i in range(201)
         ]
         cache.channel_upsert_messages(filler)
 
@@ -330,7 +330,7 @@ def test_midflight_search_does_not_poison_negative_cache(isolated_cache, monkeyp
     async def _run():
         filler = [
             FakeMessage(2000 + i, CHAT_ID, f"Archive_Item_{i:03d}.mkv", raw_bytes=b"0" * 64)
-            for i in range(180)
+            for i in range(201)
         ]
         cache.channel_upsert_messages(filler)
 

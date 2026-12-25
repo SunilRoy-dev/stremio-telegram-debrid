@@ -10,6 +10,7 @@ services:
         required: false
     environment:
       - DATA_DIR=/app/data
+      - MEMORY_MODE=${MEMORY_MODE:-auto}
     volumes:
       # Persistent SQLite cache + wizard config (survives restarts; ensure UID 1000 can write)
       - ./data:/app/data

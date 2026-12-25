@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <title>${escaped_title} — Web Player</title>
+    <style>
+        :root {
+            --bg-dark: #09090b;
+            --bg-card: #18181b;
+            --bg-elevated: #202026;
+            --border-muted: #27272a;
+            --text-primary: #f4f4f5;
+            --text-secondary: #a1a1aa;
+            --text-muted: #71717a;
+            --color-primary: #2563eb;
+            --color-primary-hover: #1d4ed8;
+            --color-accent: #60a5fa;
+            --warn-bg: rgba(245, 158, 11, 0.14);
+            --warn-border: rgba(245, 158, 11, 0.45);
+            --warn-text: #fcd34d;
+            --err-bg: rgba(239, 68, 68, 0.14);
+            --err-border: rgba(239, 68, 68, 0.45);
+            --err-text: #fca5a5;
+            --ok-bg: rgba(34, 197, 94, 0.12);
+            --ok-border: rgba(34, 197, 94, 0.35);
+            --ok-text: #86efac;
+            --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: var(--font);
+            background: var(--bg-dark);
+            color: var(--text-primary);
+            min-height: 100vh;
+            padding: 24px 16px 40px;
+            display: flex;
+            justify-content: center;
+        }
+        .shell {
+            width: 100%;
+            max-width: 980px;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
+        .topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .brand {
+            font-weight: 700;
+            font-size: 0.95rem;
+            color: var(--text-primary);
+            text-decoration: none;
+            letter-spacing: -0.01em;
+        }
+        .brand span { color: var(--color-accent); }
+        .card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-muted);
+            border-radius: 12px;
+            padding: 18px;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
+        }
+        .title {
+            font-size: 1.25rem;
+            font-weight: 700;
+            line-height: 1.35;
+            word-break: break-word;
+        }
+        .subtitle {
+            color: var(--text-secondary);
+            font-size: 0.85rem;
+            margin-top: 4px;
+        }
+        .badges {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 12px;
+        }
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            background: var(--bg-elevated);
+            border: 1px solid var(--border-muted);
+            color: var(--text-primary);
+        }
+        .badge.ok {
+            background: var(--ok-bg);
+            border-color: var(--ok-border);
+            color: var(--ok-text);
+        }
+        .badge.warn {
+            background: var(--warn-bg);
+            border-color: var(--warn-border);
+            color: var(--warn-text);
+        }
+        .alert {
+            border-radius: 8px;
+            padding: 10px 14px;
+            font-size: 0.85rem;
+            line-height: 1.45;
+            border: 1px solid var(--warn-border);
+            background: var(--warn-bg);
+            color: var(--warn-text);
+            margin-top: 12px;
+        }
+        .alert.error {
+            border-color: var(--err-border);
+            background: var(--err-bg);
+            color: var(--err-text);
+        }
+        .alert[hidden] { display: none; }
+        .player-wrap {
+            position: relative;
+            background: #000000;
+            border-radius: 10px;
+            overflow: hidden;
+            border: 1px solid var(--border-muted);
+            aspect-ratio: 16 / 9;
+        }
+        video {
+            width: 100%;
+            height: 100%;
+            display: block;
+            background: #000000;
+        }
+        .status-line {
+            margin-top: 10px;
+            font-size: 0.82rem;
+            color: var(--text-secondary);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .controls-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 14px;
+        }
+        .section-label {
+            font-size: 0.78rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--text-muted);
+            margin-bottom: 8px;
+        }
+        .pill-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 8px 13px;
+            border-radius: 8px;
+            border: 1px solid var(--border-muted);
+            background: var(--bg-elevated);
+            color: var(--text-primary);
+            font-size: 0.83rem;
+            font-weight: 600;
+            cursor: pointer;
+            text-decoration: none;
+            transition: background 0.15s ease, border-color 0.15s ease;
+        }
+        .btn:hover {
+            background: #2a2a33;
+            border-color: #3f3f46;
+        }
+        .btn.primary {
+            background: var(--color-primary);
+            border-color: var(--color-primary);
+            color: #ffffff;
+        }
+        .btn.primary:hover {
+            background: var(--color-primary-hover);
+        }
+        .btn.active {
+            background: rgba(37, 99, 235, 0.22);
+            border-color: var(--color-accent);
+            color: #dbeafe;
+        }
+        .chapter-time {
+            font-variant-numeric: tabular-nums;
+            color: var(--color-accent);
+            font-size: 0.78rem;
+        }
+        .footer {
+            text-align: center;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+            margin-top: 4px;
+        }
+        @media (max-width: 640px) {
+            body { padding: 14px 10px 28px; }
+            .card { padding: 14px; }
+            .title { font-size: 1.05rem; }
+        }
+    </style>
+</head>
+<body>
+    <main class="shell">
+        <header class="topbar">
+            <a class="brand" href="/">Telegram Addon <span>Web Player</span></a>
+            <div class="pill-row">
+                <button class="btn" id="copyUrlBtn" type="button">Copy Stream URL</button>
+                <a class="btn primary" id="stremioLink" href="#">Open in Stremio</a>
+            </div>
+        </header>
+
+        <section class="card">
+            <h1 class="title" id="mediaTitle">${escaped_title}</h1>
+            <div class="subtitle" id="mediaSubtitle">${escaped_subtitle}</div>
+            <div class="badges" id="badgesRow">${badges_html}</div>
+            <div class="alert" id="warningBanner" ${warning_hidden}>${warning_html}</div>
+            <div class="alert error" id="errorBanner" hidden></div>
+        </section>
+
+        <section class="card">
+            <div class="player-wrap">
+                <video id="videoEl" controls playsinline preload="metadata"></video>
+            </div>
+            <div class="status-line">
+                <span id="playbackStatus">Initializing player...</span>
+                <span id="modeBadge"></span>
+            </div>
+        </section>
+
+        <section class="card controls-grid">
+            <div id="audioSection" hidden>
+                <div class="section-label">Audio Tracks</div>
+                <div class="pill-row" id="audioTracksRow"></div>
+            </div>
+
+            <div id="chaptersSection" hidden>
+                <div class="section-label">Chapters</div>
+                <div class="pill-row" id="chaptersRow"></div>
+            </div>
+
+            <div>
+                <div class="section-label">Direct Stream &amp; Download Links</div>
+                <div class="pill-row" id="directLinksRow">${direct_links_html}</div>
+            </div>
+        </section>
+
+        <footer class="footer">
+            Personal media preview player · No tracking · If browser codec playback fails, use a direct link in Stremio or VLC.
+        </footer>
+    </main>
+
+    <script>
+        (function () {
+            "use strict";
+            var cfg = ${config_json};
+            var video = document.getElementById("videoEl");
+            var statusEl = document.getElementById("playbackStatus");
+            var modeEl = document.getElementById("modeBadge");
+            var badgesRow = document.getElementById("badgesRow");
+            var warnEl = document.getElementById("warningBanner");
+            var errEl = document.getElementById("errorBanner");
+            var audioSection = document.getElementById("audioSection");
+            var audioRow = document.getElementById("audioTracksRow");
+            var chaptersSection = document.getElementById("chaptersSection");
+            var chaptersRow = document.getElementById("chaptersRow");
+            var copyBtn = document.getElementById("copyUrlBtn");
+            var stremioLink = document.getElementById("stremioLink");
+
+            var hlsInstance = null;
+            var currentAudioIdx = 0;
+            var currentStreamUrl = cfg.streamCopyUrl || cfg.hlsMasterUrl || cfg.hlsPlaylistUrl || "";
+
+            if (cfg.stremioUrl) {
+                stremioLink.href = cfg.stremioUrl;
+            } else {
+                stremioLink.style.display = "none";
+            }
+
+            copyBtn.addEventListener("click", function () {
+                if (!currentStreamUrl) return;
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(currentStreamUrl).then(function () {
+                        copyBtn.textContent = "Copied";
+                        setTimeout(function () { copyBtn.textContent = "Copy Stream URL"; }, 1600);
+                    }).catch(function () {});
+                }
+            });
+
+            function setStatus(msg, mode) {
+                statusEl.textContent = msg;
+                if (mode !== undefined) modeEl.textContent = mode;
+            }
+
+            function showError(msg) {
+                errEl.textContent = msg;
+                errEl.hidden = false;
+            }
+
+            function showWarning(msg) {
+                if (!msg) return;
+                warnEl.textContent = msg;
+                warnEl.hidden = false;
+            }
+
+            function formatTime(sec) {
+                var total = Math.max(0, Math.floor(Number(sec) || 0));
+                var h = Math.floor(total / 3600);
+                var m = Math.floor((total % 3600) / 60);
+                var s = total % 60;
+                var mm = m < 10 ? "0" + m : String(m);
+                var ss = s < 10 ? "0" + s : String(s);
+                return h > 0 ? h + ":" + mm + ":" + ss : m + ":" + ss;
+            }
+
+            function appendQueryParam(url, key, val) {
+                if (!url) return "";
+                try {
+                    var u = new URL(url, window.location.origin);
+                    u.searchParams.set(key, String(val));
+                    return u.pathname + u.search;
+                } catch (e) {
+                    return url + (url.indexOf("?") >= 0 ? "&" : "?") + encodeURIComponent(key) + "=" + encodeURIComponent(val);
+                }
+            }
+
+            function renderBadges(data) {
+                var items = [];
+                if (data.vcodec) items.push({ text: String(data.vcodec).toUpperCase(), cls: "badge" });
+                if (data.hdr) items.push({ text: String(data.hdr), cls: "badge ok" });
+                if (data.acodec) items.push({ text: String(data.acodec).toUpperCase(), cls: "badge" });
+                if (data.resolution && data.resolution !== "Unknown") items.push({ text: String(data.resolution), cls: "badge" });
+                if (data.sizeLabel) items.push({ text: String(data.sizeLabel), cls: "badge" });
+                if (data.durationLabel) items.push({ text: String(data.durationLabel), cls: "badge" });
+                if (data.partCount && data.partCount > 1) items.push({ text: data.partCount + " parts", cls: "badge" });
+                if (data.hlsSupported === false) items.push({ text: "Direct Recommended", cls: "badge warn" });
+                if (!items.length) return;
+                badgesRow.innerHTML = "";
+                items.forEach(function (it) {
+                    var span = document.createElement("span");
+                    span.className = it.cls;
+                    span.textContent = it.text;
+                    badgesRow.appendChild(span);
+                });
+            }
+
+            function renderAudioTracks(tracks) {
+                if (!Array.isArray(tracks) || tracks.length <= 1) {
+                    audioSection.hidden = true;
+                    return;
+                }
+                audioRow.innerHTML = "";
+                tracks.forEach(function (tr, i) {
+                    var idx = (tr && typeof tr.index === "number") ? tr.index : i;
+                    var lang = (tr && tr.language) ? String(tr.language).toUpperCase() : "UND";
+                    var title = (tr && tr.title) ? String(tr.title) : "";
+                    var codec = (tr && tr.codec) ? String(tr.codec).toUpperCase() : "";
+                    var label = title ? title : ("Track " + (idx + 1) + " · " + lang + (codec ? " (" + codec + ")" : ""));
+                    var btn = document.createElement("button");
+                    btn.type = "button";
+                    btn.className = "btn" + (idx === currentAudioIdx ? " active" : "");
+                    btn.textContent = label;
+                    btn.addEventListener("click", function () {
+                        if (idx === currentAudioIdx) return;
+                        currentAudioIdx = idx;
+                        var resumeAt = video.currentTime || 0;
+                        var wasPlaying = !video.paused;
+                        renderAudioTracks(tracks);
+                        var target = appendQueryParam(cfg.hlsPlaylistUrl, "a", idx);
+                        loadHlsSource(target, resumeAt, wasPlaying);
+                    });
+                    audioRow.appendChild(btn);
+                });
+                audioSection.hidden = false;
+            }
+
+            function renderChapters(chapters) {
+                if (!Array.isArray(chapters) || chapters.length === 0) {
+                    chaptersSection.hidden = true;
+                    return;
+                }
+                chaptersRow.innerHTML = "";
+                chapters.forEach(function (ch, idx) {
+                    var start = Number(ch && (ch.start !== undefined ? ch.start : ch.start_time)) || 0;
+                    var label = (ch && ch.title) ? String(ch.title) : ("Chapter " + (idx + 1));
+                    var btn = document.createElement("button");
+                    btn.type = "button";
+                    btn.className = "btn";
+                    var tSpan = document.createElement("span");
+                    tSpan.className = "chapter-time";
+                    tSpan.textContent = formatTime(start);
+                    var lSpan = document.createElement("span");
+                    lSpan.textContent = label;
+                    btn.appendChild(tSpan);
+                    btn.appendChild(lSpan);
+                    btn.addEventListener("click", function () {
+                        try {
+                            video.currentTime = start;
+                            video.play().catch(function () {});
+                        } catch (e) {}
+                    });
+                    chaptersRow.appendChild(btn);
+                });
+                chaptersSection.hidden = false;
+            }
+
+            function loadDirectFallback(reason) {
+                var firstDirect = (cfg.directUrls && cfg.directUrls.length > 0) ? cfg.directUrls[0].url : "";
+                if (!firstDirect) {
+                    setStatus("No browser-compatible stream available", "Unavailable");
+                    if (reason) showError(reason);
+                    return;
+                }
+                if (hlsInstance) {
+                    try { hlsInstance.destroy(); } catch (e) {}
+                    hlsInstance = null;
+                }
+                currentStreamUrl = new URL(firstDirect, window.location.origin).href;
+                video.src = firstDirect;
+                setStatus("Playing direct stream (browser codec support varies)", "Direct");
+                if (reason) showWarning(reason);
+            }
+
+            function attachHlsJs(url, resumeAt, autoplay) {
+                if (hlsInstance) {
+                    try { hlsInstance.destroy(); } catch (e) {}
+                    hlsInstance = null;
+                }
+                if (!window.Hls || !window.Hls.isSupported()) {
+                    loadDirectFallback("HLS playback helper could not load. Falling back to direct stream link (or open in Stremio / VLC).");
+                    return;
+                }
+                var hls = new window.Hls({ enableWorker: true });
+                hlsInstance = hls;
+                currentStreamUrl = new URL(url, window.location.origin).href;
+                hls.loadSource(url);
+                hls.attachMedia(video);
+                hls.on(window.Hls.Events.MANIFEST_PARSED, function () {
+                    setStatus("HLS ready", "HLS.js");
+                    if (resumeAt > 0) {
+                        try { video.currentTime = resumeAt; } catch (e) {}
+                    }
+                    if (autoplay) video.play().catch(function () {});
+                });
+                hls.on(window.Hls.Events.ERROR, function (_evt, data) {
+                    if (data && data.fatal) {
+                        setStatus("HLS playback error", "Error");
+                        showError("HLS stream failed to play in this browser. Try a direct play/download link below or open in Stremio.");
+                    }
+                });
+            }
+
+            function loadHlsSource(url, resumeAt, autoplay) {
+                if (!url) {
+                    loadDirectFallback("No HLS playlist configured.");
+                    return;
+                }
+                errEl.hidden = true;
+                if (video.canPlayType("application/vnd.apple.mpegurl")) {
+                    currentStreamUrl = new URL(url, window.location.origin).href;
+                    video.src = url;
+                    video.addEventListener("loadedmetadata", function onMeta() {
+                        video.removeEventListener("loadedmetadata", onMeta);
+                        if (resumeAt > 0) {
+                            try { video.currentTime = resumeAt; } catch (e) {}
+                        }
+                        if (autoplay) video.play().catch(function () {});
+                    });
+                    setStatus("Native HLS ready", "Native HLS");
+                    return;
+                }
+                if (window.Hls) {
+                    attachHlsJs(url, resumeAt, autoplay);
+                    return;
+                }
+                setStatus("Loading HLS playback library...", "HLS");
+                var s = document.createElement("script");
+                s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js";
+                s.crossOrigin = "anonymous";
+                s.onload = function () { attachHlsJs(url, resumeAt, autoplay); };
+                s.onerror = function () {
+                    loadDirectFallback("HLS.js could not be loaded (offline or blocked). Use the direct stream link below or open in Stremio / VLC.");
+                };
+                document.head.appendChild(s);
+            }
+
+            function startPlayback() {
+                if (cfg.hlsAvailable && cfg.hlsSupported && (cfg.hlsMasterUrl || cfg.hlsPlaylistUrl)) {
+                    var startUrl = (cfg.audioTracks && cfg.audioTracks.length > 1 && cfg.hlsMasterUrl)
+                        ? cfg.hlsMasterUrl
+                        : (cfg.hlsPlaylistUrl || cfg.hlsMasterUrl);
+                    loadHlsSource(startUrl, 0, false);
+                } else {
+                    var why = cfg.warning || (!cfg.hlsAvailable
+                        ? "ffmpeg HLS stitching is disabled; playing direct stream."
+                        : "HLS MPEG-TS is not recommended for this codec; playing direct stream.");
+                    loadDirectFallback(why);
+                }
+            }
+
+            renderBadges(cfg);
+            renderAudioTracks(cfg.audioTracks || []);
+            renderChapters(cfg.chapters || []);
+            startPlayback();
+
+            if (cfg.infoUrl) {
+                fetch(cfg.infoUrl, { credentials: "same-origin" })
+                    .then(function (r) { return r.ok ? r.json() : null; })
+                    .then(function (info) {
+                        if (!info || typeof info !== "object") return;
+                        var first = (Array.isArray(info.parts) && info.parts[0]) ? info.parts[0] : {};
+                        var merged = {
+                            vcodec: info.vcodec || first.vcodec || cfg.vcodec,
+                            acodec: info.acodec || first.acodec || cfg.acodec,
+                            hdr: info.hdr || first.hdr || cfg.hdr,
+                            resolution: cfg.resolution,
+                            sizeLabel: cfg.sizeLabel,
+                            durationLabel: cfg.durationLabel,
+                            partCount: cfg.partCount,
+                            hlsSupported: (info.hls_supported !== undefined) ? Boolean(info.hls_supported) : cfg.hlsSupported
+                        };
+                        renderBadges(merged);
+                        if (info.warning) showWarning(String(info.warning));
+                        if (Array.isArray(info.audio_tracks) && info.audio_tracks.length > 1) {
+                            cfg.audioTracks = info.audio_tracks;
+                            renderAudioTracks(info.audio_tracks);
+                        }
+                        if (Array.isArray(info.chapters) && info.chapters.length > 0) {
+                            renderChapters(info.chapters);
+                        }
+                    })
+                    .catch(function () {});
+            }
+
+            if (cfg.chaptersUrl && (!cfg.chapters || !cfg.chapters.length)) {
+                fetch(cfg.chaptersUrl, { credentials: "same-origin" })
+                    .then(function (r) { return r.ok ? r.json() : null; })
+                    .then(function (data) {
+                        if (data && Array.isArray(data.chapters) && data.chapters.length > 0) {
+                            renderChapters(data.chapters);
+                        }
+                    })
+                    .catch(function () {});
+            }
+        })();
+    </script>
+</body>
+</html>

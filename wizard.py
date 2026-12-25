@@ -24,6 +24,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 import cache
 import config_store
 from config import Config
+from ratelimit import _client_ip
+from utils import format_size
 
 logger = logging.getLogger("wizard")
 
@@ -34,30 +36,57 @@ SESSION_TTL = 12 * 3600
 MAX_SESSIONS = 50
 LOGIN_WINDOW_SEC = 300
 LOGIN_MAX_PER_IP = 5
-LOGIN_MAX_GLOBAL = 25
+LOGIN_MAX_GLOBAL = 50
+LOGIN_MAX_GLOBAL_LOGIN = 100
 MAX_FAILED_IPS = 1024
 TEST_COOLDOWN_SEC = 5.0
-MAX_IMPORT_BYTES = 65_536
+SAVE_RESTART_COOLDOWN_SEC = 5.0
+MAX_SMALL_BODY_BYTES = 65_536
+MAX_SAVE_BODY_BYTES = 131_072
+MAX_IMPORT_BYTES = MAX_SMALL_BODY_BYTES
+MAX_RESTORE_BYTES = 2 * 1024 * 1024
 _FORM_CONTENT_TYPES = (
     "application/x-www-form-urlencoded",
     "multipart/form-data",
     "text/plain",
 )
+_ENV_SECRET_KEYS = frozenset({
+    "API_ID",
+    "API_HASH",
+    "BOT_TOKEN",
+    "USER_SESSION_STRING",
+    "API_KEY",
+    "TMDB_API_KEY",
+    "CONFIG_PASSWORD",
+})
+_TG_RECONFIGURE_KEYS = (
+    "API_ID",
+    "API_HASH",
+    "BOT_TOKEN",
+    "USER_SESSION_STRING",
+    "TELEGRAM_CHANNEL_ID",
+    "LOG_CHANNEL_ID",
+)
 
 # Maps sha256(token) -> expiry epoch seconds (never stores raw session tokens).
 _sessions: dict[str, float] = {}
+# Per-IP failed attempts keyed by ip (login) or "claim:<ip>" (claim).
 _failed_logins: dict[str, list[float]] = {}
+# Global claim failures (kept separate from login global failures so bad traffic on one
+# endpoint cannot lock out the other).
 _global_failed_logins: list[float] = []
+_global_login_failures: list[float] = []
 _on_reconfigure: Optional[Callable] = None
 _save_lock = asyncio.Lock()
 _test_lock = asyncio.Lock()
 _resync_lock = asyncio.Lock()
 _last_test_at = 0.0
+_last_reconfigure_at = 0.0
 _setup_token_log_lock = threading.Lock()
 _logged_setup_token_id: Optional[tuple[str, str]] = None
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_OVERRIDE_IMDB_RE = re.compile(r"^tt\d{4,12}$")
+_OVERRIDE_IMDB_RE = re.compile(r"^tt\d{4,12}$", re.IGNORECASE)
 
 
 def set_on_reconfigure(cb: Callable):
@@ -72,6 +101,11 @@ def log_setup_token_if_needed() -> bool:
         return False
     token = config_store.get_or_create_setup_token()
     if not token:
+        logger.error(
+            "Unable to create or read first-run Setup Token in DATA_DIR (%s). "
+            "Check directory permissions (e.g. UID 1000 in Docker) or set CONFIG_PASSWORD.",
+            config_store.DATA_DIR,
+        )
         return False
     token_id = (config_store.DATA_DIR, _hash_token(token))
     with _setup_token_log_lock:
@@ -117,69 +151,60 @@ def _set_wizard_cookie(resp: JSONResponse, request: Request, token: str):
     )
 
 
-def _client_ip(request: Request) -> str:
-    if getattr(Config, "TRUST_PROXY_HEADERS", False):
-        xff = request.headers.get("x-forwarded-for", "")
-        if xff:
-            parts = [p.strip() for p in xff.split(",") if p.strip()]
-            if parts:
-                try:
-                    hops = max(1, int(getattr(Config, "TRUST_PROXY_HOPS", 1)))
-                except (TypeError, ValueError):
-                    hops = 1
-                idx = max(0, len(parts) - hops)
-                ip = _CTRL_RE.sub("", parts[idx])[:64]
-                if ip:
-                    return ip
-    if request.client and request.client.host:
-        return _CTRL_RE.sub("", request.client.host)[:64]
-    return "?"
+def _ip_bucket_key(ip: str, scope: str) -> str:
+    return f"claim:{ip}" if scope == "claim" else ip
 
 
 def _prune_failed_logins(now: float):
-    global _global_failed_logins
+    global _global_failed_logins, _global_login_failures
     cutoff = now - LOGIN_WINDOW_SEC
     _global_failed_logins = [t for t in _global_failed_logins if t > cutoff]
+    _global_login_failures = [t for t in _global_login_failures if t > cutoff]
     stale = []
-    for ip, attempts in _failed_logins.items():
+    for key, attempts in _failed_logins.items():
         kept = [t for t in attempts if t > cutoff]
         if kept:
-            _failed_logins[ip] = kept
+            _failed_logins[key] = kept
         else:
-            stale.append(ip)
-    for ip in stale:
-        _failed_logins.pop(ip, None)
+            stale.append(key)
+    for key in stale:
+        _failed_logins.pop(key, None)
     if len(_failed_logins) > MAX_FAILED_IPS:
         overflow = len(_failed_logins) - MAX_FAILED_IPS
         oldest = sorted(_failed_logins.items(), key=lambda kv: kv[1][-1])[:overflow]
-        for ip, _ in oldest:
-            _failed_logins.pop(ip, None)
+        for key, _ in oldest:
+            _failed_logins.pop(key, None)
 
 
-def _login_retry_after(ip: str) -> int:
+def _login_retry_after(ip: str, scope: str = "login") -> int:
     now = time.time()
     _prune_failed_logins(now)
-    ip_attempts = _failed_logins.get(ip, [])
+    bucket_key = _ip_bucket_key(ip, scope)
+    ip_attempts = _failed_logins.get(bucket_key, [])
     if len(ip_attempts) >= LOGIN_MAX_PER_IP:
         return max(1, int(ip_attempts[0] + LOGIN_WINDOW_SEC - now) + 1)
-    if len(_global_failed_logins) >= LOGIN_MAX_GLOBAL:
-        return max(1, int(_global_failed_logins[0] + LOGIN_WINDOW_SEC - now) + 1)
+    if scope == "claim":
+        if len(_global_failed_logins) >= LOGIN_MAX_GLOBAL:
+            return max(1, int(_global_failed_logins[0] + LOGIN_WINDOW_SEC - now) + 1)
+    else:
+        if len(_global_login_failures) >= LOGIN_MAX_GLOBAL_LOGIN:
+            return max(1, int(_global_login_failures[0] + LOGIN_WINDOW_SEC - now) + 1)
     return 0
 
 
-def _is_login_throttled(ip: str) -> bool:
-    return _login_retry_after(ip) > 0
-
-
-def _record_failed_login(ip: str):
+def _record_failed_login(ip: str, scope: str = "login"):
     now = time.time()
     _prune_failed_logins(now)
-    _failed_logins.setdefault(ip, []).append(now)
-    _global_failed_logins.append(now)
+    bucket_key = _ip_bucket_key(ip, scope)
+    _failed_logins.setdefault(bucket_key, []).append(now)
+    if scope == "claim":
+        _global_failed_logins.append(now)
+    else:
+        _global_login_failures.append(now)
 
 
-def _clear_failed_logins(ip: str):
-    _failed_logins.pop(ip, None)
+def _clear_failed_logins(ip: str, scope: str = "login"):
+    _failed_logins.pop(_ip_bucket_key(ip, scope), None)
 
 
 def _hash_token(token: str) -> str:
@@ -197,15 +222,36 @@ def _prune_sessions(now: float):
             _sessions.pop(h, None)
 
 
+def _prune_sqlite_sessions(now: float):
+    try:
+        if getattr(cache, "conn", None) is not None:
+            with cache._db_lock:
+                cache.conn.execute(
+                    "DELETE FROM kv_cache WHERE ns='wizard_session' AND expires > 0 AND expires <= ?",
+                    (now,),
+                )
+                cache.conn.execute(
+                    "DELETE FROM kv_cache WHERE ns='wizard_session' AND key NOT IN ("
+                    "SELECT key FROM kv_cache WHERE ns='wizard_session' ORDER BY expires DESC LIMIT ?"
+                    ")",
+                    (MAX_SESSIONS,),
+                )
+                cache.conn.commit()
+    except Exception:
+        pass
+
+
 def _issue_session() -> str:
     now = time.time()
+    exp = now + SESSION_TTL
     _prune_sessions(now)
     token = secrets.token_urlsafe(32)
     tok_hash = _hash_token(token)
-    _sessions[tok_hash] = now + SESSION_TTL
+    _sessions[tok_hash] = exp
     _prune_sessions(now)
     try:
-        cache.cache_set("wizard_session", tok_hash, True, ttl=SESSION_TTL)
+        cache.cache_set("wizard_session", tok_hash, {"exp": exp}, ttl=SESSION_TTL)
+        _prune_sqlite_sessions(now)
     except Exception:
         pass
     return token
@@ -226,10 +272,45 @@ def _is_valid_token(token: str) -> bool:
         _sessions.pop(tok_hash, None)
         return False
     try:
-        if cache.cache_get("wizard_session", tok_hash):
-            _prune_sessions(now)
-            _sessions[tok_hash] = now + SESSION_TTL
-            return True
+        stored_exp = None
+        if getattr(cache, "conn", None) is not None:
+            with cache._db_lock:
+                row = cache.conn.execute(
+                    "SELECT value, expires FROM kv_cache WHERE ns='wizard_session' AND key=?",
+                    (tok_hash,),
+                ).fetchone()
+            if not row:
+                return False
+            raw_val, row_expires = row[0], row[1]
+            try:
+                parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and "exp" in parsed:
+                stored_exp = _safe_float(parsed.get("exp"), 0.0)
+            elif isinstance(parsed, (int, float)) and not isinstance(parsed, bool):
+                stored_exp = _safe_float(parsed, 0.0)
+            else:
+                stored_exp = _safe_float(row_expires, 0.0)
+            if stored_exp <= now:
+                _revoke_token(tok)
+                return False
+        else:
+            cached = cache.cache_get("wizard_session", tok_hash)
+            if not cached:
+                return False
+            if isinstance(cached, dict) and "exp" in cached:
+                stored_exp = _safe_float(cached.get("exp"), 0.0)
+            elif isinstance(cached, (int, float)) and not isinstance(cached, bool):
+                stored_exp = _safe_float(cached, 0.0)
+            else:
+                stored_exp = now + SESSION_TTL
+            if stored_exp <= now:
+                return False
+        _prune_sessions(now)
+        _sessions[tok_hash] = stored_exp
+        _prune_sessions(now)
+        return True
     except Exception:
         pass
     return False
@@ -326,6 +407,51 @@ def _is_form_content_type(request: Request) -> bool:
     return ctype in _FORM_CONTENT_TYPES
 
 
+async def _read_json_limited(
+    request: Request,
+    max_bytes: int,
+    allow_empty: bool = False,
+) -> tuple[Optional[object], Optional[JSONResponse]]:
+    """Read and decode a JSON request body while strictly enforcing max_bytes."""
+    cl_raw = request.headers.get("content-length")
+    if cl_raw is not None:
+        try:
+            if int(cl_raw.strip()) > max_bytes:
+                return None, _apply_security_headers(
+                    JSONResponse({"ok": False, "detail": "Request payload is too large."}, status_code=413)
+                )
+        except (TypeError, ValueError):
+            pass
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            return None, _apply_security_headers(
+                JSONResponse({"ok": False, "detail": "Request payload is too large."}, status_code=413)
+            )
+
+    if not buf or not buf.strip():
+        if allow_empty:
+            return {}, None
+        return None, _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Invalid JSON body"}, status_code=400)
+        )
+
+    def _reject_constant(val: str):
+        raise ValueError(f"Unsupported JSON constant: {val}")
+
+    try:
+        parsed = json.loads(buf.decode("utf-8"), parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError):
+        return None, _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Invalid JSON body"}, status_code=400)
+        )
+    return parsed, None
+
+
 def _sanitize_error(err: Exception, secrets_list: list[str] = ()) -> str:
     msg = str(err) or type(err).__name__
     for s in secrets_list:
@@ -345,20 +471,6 @@ def _safe_stats() -> dict:
         return {}
 
 
-def _format_bytes(num_bytes: int) -> str:
-    try:
-        n = max(0, int(num_bytes or 0))
-    except (TypeError, ValueError):
-        n = 0
-    if n < 1024:
-        return f"{n} B"
-    if n < 1024 * 1024:
-        return f"{n / 1024:.1f} KB"
-    if n < 1024 * 1024 * 1024:
-        return f"{n / (1024 * 1024):.1f} MB"
-    return f"{n / (1024 * 1024 * 1024):.2f} GB"
-
-
 def _build_manifest_url(request: Optional[Request] = None) -> str:
     base = str(getattr(Config, "ADDON_URL", "") or "").strip().rstrip("/")
     if not base and request is not None:
@@ -375,20 +487,18 @@ def _build_manifest_url(request: Optional[Request] = None) -> str:
 
 
 def _safe_float(val, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
     try:
         n = float(val)
         return n if math.isfinite(n) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _safe_int(val, default: int = 0) -> int:
-    if isinstance(val, bool):
-        return default
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return default
+    parsed = config_store._parse_strict_int(val)
+    return default if parsed is None else parsed
 
 
 def _collect_health_snapshot() -> dict:
@@ -420,19 +530,16 @@ def _collect_health_snapshot() -> dict:
 
     raw_bw = tg_raw.get("backoff_warning")
     raw_bm = tg_raw.get("backoff_message")
-    if isinstance(raw_bw, str) and raw_bw.strip():
-        backoff_warning = True
-        backoff_warning_msg = _CTRL_RE.sub(" ", raw_bw.strip())[:160]
+    backoff_warning = bool(raw_bw) or flood_streak >= 2 or eff_gap > base_gap * 1.05
+    msg_src = raw_bw if isinstance(raw_bw, str) and raw_bw.strip() else raw_bm
+    if isinstance(msg_src, str) and msg_src.strip():
+        backoff_warning_msg = _CTRL_RE.sub(" ", msg_src.strip())[:160]
+    elif backoff_warning:
+        backoff_warning_msg = (
+            f"Adaptive backoff active (effective RPC gap {round(eff_gap, 2)}s vs base {round(base_gap, 2)}s)."
+        )
     else:
-        backoff_warning = bool(raw_bw) or flood_streak >= 2 or eff_gap > base_gap * 1.05
-        if isinstance(raw_bm, str) and raw_bm.strip():
-            backoff_warning_msg = _CTRL_RE.sub(" ", raw_bm.strip())[:160]
-        else:
-            backoff_warning_msg = (
-                f"Adaptive backoff active (effective RPC gap {round(eff_gap, 2)}s vs base {round(base_gap, 2)}s)."
-                if backoff_warning
-                else ""
-            )
+        backoff_warning_msg = ""
 
     fatal_raw = tg_raw.get("fatal_error")
     fatal_safe = None
@@ -612,7 +719,7 @@ def _validate_override_payload(body: dict) -> tuple[Optional[dict], list[str]]:
         errors.append("imdb_id must be a string.")
         imdb_id = ""
     else:
-        imdb_id = raw_imdb.strip()
+        imdb_id = raw_imdb.strip().lower()
         if imdb_id and not _OVERRIDE_IMDB_RE.match(imdb_id):
             errors.append("imdb_id must match tt followed by 4 to 12 digits.")
 
@@ -673,6 +780,7 @@ _TUNING_DEFAULTS = {
     "ENABLE_CHANNEL_CATALOGS": "true",
     "ALBUM_DEBOUNCE_S": "0.75",
     "ENABLE_GAP_SYNC": "true",
+    "MEMORY_MODE": "auto",
 }
 
 
@@ -790,28 +898,47 @@ def _render_password_page(error: str = "", first_run: bool = False) -> str:
 
 def _render_wizard(
     values: dict,
-    stats: dict,
-    rate_enabled: bool,
-    watch_logs: bool,
-    trust_proxy: bool,
+    stats: Optional[dict] = None,
+    rate_enabled: bool = False,
+    watch_logs: bool = True,
+    trust_proxy: bool = False,
     enable_channel_catalogs: bool = True,
     enable_gap_sync: bool = True,
     health: Optional[dict] = None,
     manifest_url: str = "",
 ) -> str:
+    cur_lang = str(values.get("TMDB_LANGUAGE") or "en-US").strip() or "en-US"
+    lang_choices = list(LANGUAGES)
+    if cur_lang not in {code for code, _ in lang_choices}:
+        lang_choices.append((cur_lang, f"{cur_lang} (custom)"))
     lang_options = "".join(
-        f'<option value="{markupsafe.escape(code)}" {"selected" if values.get("TMDB_LANGUAGE", "en-US") == code else ""}>{markupsafe.escape(name)}</option>'
-        for code, name in LANGUAGES
+        f'<option value="{markupsafe.escape(code)}" {"selected" if cur_lang == code else ""}>{markupsafe.escape(name)}</option>'
+        for code, name in lang_choices
     )
+
+    cur_mem = str(values.get("MEMORY_MODE") or "auto").strip().lower()
+    if cur_mem not in config_store._MEMORY_MODE_SET:
+        cur_mem = "auto"
+    mem_choices = (
+        ("auto", "Auto (detect low-memory hosts)"),
+        ("low", "Low (512 MB hosts, e.g. Render free tier)"),
+        ("standard", "Standard (1 GB+ RAM)"),
+    )
+    mem_options = "".join(
+        f'<option value="{code}" {"selected" if cur_mem == code else ""}>{markupsafe.escape(label)}</option>'
+        for code, label in mem_choices
+    )
+
     h = health if isinstance(health, dict) else _collect_health_snapshot()
     c_info = h.get("cache", {}) if isinstance(h.get("cache"), dict) else {}
     t_info = h.get("telegram", {}) if isinstance(h.get("telegram"), dict) else {}
     hl_info = h.get("hls", {}) if isinstance(h.get("hls"), dict) else {}
     st_info = h.get("streaming", {}) if isinstance(h.get("streaming"), dict) else {}
+    s_info = stats if isinstance(stats, dict) else c_info
 
-    cached_entries = int(stats.get("cached_entries", c_info.get("cached_entries", 0)) or 0)
-    watch_sessions = int(stats.get("watch_sessions", c_info.get("watch_sessions", 0)) or 0)
-    tracked_shows = int(stats.get("tracked_shows", c_info.get("tracked_shows", 0)) or 0)
+    cached_entries = int(s_info.get("cached_entries", c_info.get("cached_entries", 0)) or 0)
+    watch_sessions = int(s_info.get("watch_sessions", c_info.get("watch_sessions", 0)) or 0)
+    tracked_shows = int(s_info.get("tracked_shows", c_info.get("tracked_shows", 0)) or 0)
     indexed_msgs = int(c_info.get("indexed_messages", 0) or 0)
     fts_label = "Yes" if c_info.get("fts_enabled") else "No"
     overrides_count = int(c_info.get("overrides_count", 0) or 0)
@@ -870,7 +997,7 @@ def _render_wizard(
             <div class="h-item"><span class="h-label">Manual overrides</span><span class="h-val" id="hOverrides">{overrides_count}</span></div>
             <div class="h-item"><span class="h-label">Effective RPC gap</span><span class="h-val" id="hRpcGap">{eff_gap:.2f}s</span></div>
             <div class="h-item"><span class="h-label">Active HLS sessions</span><span class="h-val" id="hHlsSessions">{active_hls}</span></div>
-            <div class="h-item"><span class="h-label">Cache / Temp bytes</span><span class="h-val" id="hBytes">{markupsafe.escape(_format_bytes(cache_bytes))} / {markupsafe.escape(_format_bytes(temp_bytes))}</span></div>
+            <div class="h-item"><span class="h-label">Cache / Temp bytes</span><span class="h-val" id="hBytes">{markupsafe.escape(format_size(cache_bytes))} / {markupsafe.escape(format_size(temp_bytes))}</span></div>
             <div class="h-item"><span class="h-label">ffmpeg</span><span class="h-val" id="hFfmpeg">{ffmpeg_label}</span></div>
         </div>
         <div id="hChannels" class="h-channels"></div>
@@ -960,7 +1087,7 @@ def _render_wizard(
             {_field("TG_MIN_RPC_GAP", "Min gap between Telegram RPCs (seconds)", values, "1.0", input_type="number", min_val="0.25", max_val="30", step="0.05",
                     hint="Minimum pacing delay between Telegram API requests (0.25–30.0)")}
             {_field("TG_MAX_CONCURRENT_MEDIA", "Max concurrent media streams", values, "2", input_type="number", min_val="1", max_val="4",
-                    hint="Hard cap on simultaneous Telegram DC media downloads (1–4)")}
+                    hint="Hard cap on simultaneous Telegram DC media downloads (1–4; applies on restart/reconnect)")}
         </div>
         <div class="grid">
             {_field("TG_SYNC_COOLDOWN", "Channel sync cooldown (seconds)", values, "120", input_type="number", min_val="30", max_val="86400",
@@ -973,6 +1100,13 @@ def _render_wizard(
                     hint="Time cap for cold TMDB/Cinemeta lookups during catalog search (0.2–15.0)")}
             {_field("ALBUM_DEBOUNCE_S", "Album indexing debounce (seconds)", values, "0.75", input_type="number", min_val="0.0", max_val="5.0", step="0.05",
                     hint="Coalesce media_group_id burst writes before updating search index (0.0–5.0)")}
+        </div>
+        <div class="grid">
+            <div class="field">
+                <label for="f_MEMORY_MODE">Memory mode</label>
+                <select id="f_MEMORY_MODE" data-key="MEMORY_MODE">{mem_options}</select>
+                <div class="hint">Tunes in-memory cache and buffer sizes for small 512 MB containers vs standard servers (auto / low / standard)</div>
+            </div>
         </div>
         <label class="toggle">
             <input type="checkbox" id="f_ENABLE_CHANNEL_CATALOGS" data-key="ENABLE_CHANNEL_CATALOGS" {"checked" if enable_channel_catalogs else ""}>
@@ -1046,6 +1180,33 @@ def _render_wizard(
         </div>
         <div class="actions" style="margin-top:10px;">
             <button type="button" class="btn secondary" id="btnImportSettings">Validate &amp; import JSON</button>
+        </div>
+    </details>
+
+    <details class="sec">
+        <summary>9. Duplicate uploads finder</summary>
+        <p class="hint" style="margin-top:10px;">Checks your local search index for duplicate files with matching name and size (zero Telegram API calls).</p>
+        <div class="actions" style="margin-top:12px;">
+            <button type="button" class="btn secondary" id="btnScanDuplicates">Scan duplicates</button>
+        </div>
+        <div id="dupSummary" class="hint"></div>
+        <div id="duplicatesList" class="overrides-list"></div>
+    </details>
+
+    <details class="sec">
+        <summary>10. Backup &amp; restore overrides / watch history</summary>
+        <p class="hint" style="margin-top:10px;">Downloads or restores your manual title overrides, watch progress, and series mapping as JSON (no credentials, tokens, or passwords are included).</p>
+        <div class="actions" style="margin-top:12px;">
+            <button type="button" class="btn secondary" id="btnDownloadBackup">Download backup JSON</button>
+            <label class="btn secondary file-btn" for="backupFileInput">Choose backup file</label>
+            <input type="file" id="backupFileInput" accept="application/json,.json" style="display:none;">
+        </div>
+        <div class="field" style="margin-top:8px;">
+            <label for="backupJsonText">Or paste backup JSON (max 2 MB)</label>
+            <textarea id="backupJsonText" rows="4" placeholder='{{"media_overrides": [], "watch_sessions": [], "show_map": []}}'></textarea>
+        </div>
+        <div class="actions" style="margin-top:10px;">
+            <button type="button" class="btn secondary" id="btnRestoreBackup">Restore backup</button>
         </div>
     </details>
 
@@ -1287,23 +1448,121 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             renderOverrides(j.overrides || []);
         } catch (e) {}
     }
+    function renderDuplicates(data) {
+        const sumEl = document.getElementById('dupSummary');
+        const listEl = document.getElementById('duplicatesList');
+        if (!listEl) return;
+        listEl.innerHTML = '';
+        const groups = Array.isArray(data?.groups) ? data.groups : [];
+        const dupCount = Number(data?.duplicate_count || 0);
+        const reclaimBytes = Number(data?.reclaimable_bytes || 0);
+        if (sumEl) {
+            sumEl.textContent = groups.length === 0
+                ? 'No duplicate uploads found in the local index.'
+                : ('Found ' + groups.length + ' duplicate group(s), ' + dupCount + ' extra copy/copies, approx. ' + fmtBytes(reclaimBytes) + ' reclaimable.');
+        }
+        if (groups.length === 0) return;
+        const tbl = document.createElement('table');
+        tbl.className = 'mini-table';
+        const thead = document.createElement('thead');
+        const hr = document.createElement('tr');
+        ['File Name', 'Size', 'Copies', 'Reclaimable', 'Locations'].forEach(lbl => {
+            const th = document.createElement('th');
+            th.textContent = lbl;
+            hr.appendChild(th);
+        });
+        thead.appendChild(hr);
+        tbl.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        groups.forEach(g => {
+            const tr = document.createElement('tr');
+            const copies = Array.isArray(g.copies) ? g.copies : [];
+            const locText = copies.map(c => {
+                const ch = c.chat_label ? String(c.chat_label) : ('Channel ' + (c.channel_index || '?'));
+                return c.msg_id ? (ch + ' #' + String(c.msg_id)) : ch;
+            }).join(', ');
+            [
+                String(g.file_name || ''),
+                fmtBytes(g.file_size || 0),
+                String(g.count || copies.length || 0),
+                fmtBytes(g.reclaimable_bytes || 0),
+                locText || '-',
+            ].forEach(val => {
+                const td = document.createElement('td');
+                td.textContent = val;
+                tr.appendChild(td);
+            });
+            tbody.appendChild(tr);
+        });
+        tbl.appendChild(tbody);
+        listEl.appendChild(tbl);
+    }
+    function applyImportedValues(values) {
+        if (!values || typeof values !== 'object') return;
+        Object.keys(values).forEach(k => {
+            const el = document.querySelector('[data-key="' + k + '"]');
+            if (!el) return;
+            const v = values[k];
+            if (el.type === 'checkbox') {
+                el.checked = Boolean(v);
+                return;
+            }
+            const strVal = v === null || v === undefined ? '' : String(v);
+            if (el.tagName === 'SELECT' && strVal !== '') {
+                const hasOpt = Array.from(el.options).some(opt => opt.value === strVal);
+                if (!hasOpt) {
+                    const opt = document.createElement('option');
+                    opt.value = strVal;
+                    opt.textContent = strVal + ' (custom)';
+                    el.appendChild(opt);
+                }
+            }
+            el.value = strVal;
+            el.dataset.hadValue = strVal !== '' ? '1' : '0';
+        });
+    }
+    function downloadJsonText(txt, filename) {
+        const blob = new Blob([txt], {type: 'application/json'});
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
+    }
     function collect() {
         const data = {};
         document.querySelectorAll('[data-key]').forEach(el => {
             const k = el.dataset.key;
             if (!k || !el.tagName || (el.tagName !== 'INPUT' && el.tagName !== 'SELECT')) return;
             if (el.type === 'checkbox') { data[k] = el.checked; return; }
-            const v = el.value.trim();
-            if (v.includes('••••')) return;
-            if (v === '') {
+            const rawVal = k === 'CONFIG_PASSWORD' ? el.value : el.value.trim();
+            if (rawVal.includes('••••')) return;
+            if (rawVal === '') {
                 if (k !== 'CONFIG_PASSWORD' && el.dataset.hadValue === '1') {
                     data[k] = '';
                 }
                 return;
             }
-            data[k] = v;
+            data[k] = rawVal;
         });
         return data;
+    }
+    function updateHadValueFlags() {
+        document.querySelectorAll('[data-key]').forEach(el => {
+            const k = el.dataset.key;
+            if (!k || el.type === 'checkbox' || (el.tagName !== 'INPUT' && el.tagName !== 'SELECT')) return;
+            if (k === 'CONFIG_PASSWORD') {
+                if (el.value !== '' && !el.value.includes('••••')) {
+                    el.dataset.hadValue = '1';
+                    el.value = '';
+                }
+                return;
+            }
+            const v = el.value.trim();
+            if (v.includes('••••')) return;
+            el.dataset.hadValue = v !== '' ? '1' : '0';
+        });
     }
     async function loadWizardWithToken(tok) {
         const headers = tok ? {'x-wizard-token': tok} : {};
@@ -1342,6 +1601,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 const j = await res.json().catch(() => ({}));
                 if (res.ok && j.ok) {
                     if (j.token) setTok(j.token);
+                    updateHadValueFlags();
                     if (j.manifest_url) showManifestUrl(j.manifest_url);
                     alertBox('Saved & applied! ' + (j.note || ''), true);
                     refreshHealth();
@@ -1387,7 +1647,8 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         document.getElementById('btnClearCache')?.addEventListener('click', async () => {
             if (!confirm('Delete all cached search results, watch history, and indexed messages?')) return;
             const res = await fetch('/configure/clear-cache', {method:'POST', headers: authHeaders(), body: '{}'});
-            alertBox(res.ok ? 'Persistent cache cleared.' : 'Failed to clear cache.', res.ok);
+            const j = await res.json().catch(() => ({}));
+            alertBox(res.ok ? 'Persistent cache cleared.' : (j.detail || 'Failed to clear cache.'), res.ok);
             if (res.ok) refreshHealth();
         });
         document.getElementById('btnAddOverride')?.addEventListener('click', async () => {
@@ -1419,13 +1680,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 const res = await fetch('/configure/export', {headers: authOnlyHeaders(), cache: 'no-store'});
                 if (!res.ok) { alertBox('Failed to export settings.', false); return; }
                 const txt = await res.text();
-                const blob = new Blob([txt], {type: 'application/json'});
-                const a = document.createElement('a');
-                a.href = URL.createObjectURL(blob);
-                a.download = 'addon-tuning-settings.json';
-                document.body.appendChild(a);
-                a.click();
-                setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 200);
+                downloadJsonText(txt, 'addon-tuning-settings.json');
                 alertBox('Exported secret-free tuning JSON.', true);
             } catch (err) { alertBox('Export failed: ' + err, false); }
         });
@@ -1447,13 +1702,76 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             const res = await fetch('/configure/import', {method:'POST', headers: authHeaders(), body: JSON.stringify(parsed)});
             const j = await res.json().catch(() => ({}));
             if (res.ok && j.ok) {
-                alertBox('Imported ' + (j.count || 0) + ' tuning setting(s).', true);
-                const ok = await loadWizardWithToken(getTok());
-                if (!ok) refreshHealth();
+                applyImportedValues(j.values || {});
+                alertBox('Imported ' + (j.count || 0) + ' tuning setting(s).' + (j.ignored_count ? ' (' + j.ignored_count + ' unknown/secret key(s) ignored.)' : ''), true);
+                refreshHealth();
             } else {
                 const msg = j.errors ? Object.values(j.errors).join(' | ') : (j.detail || 'Import failed');
                 alertBox('Import error: ' + msg, false);
             }
+        });
+        document.getElementById('btnScanDuplicates')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnScanDuplicates');
+            if (btn) { btn.disabled = true; btn.textContent = 'Scanning...'; }
+            try {
+                const res = await fetch('/configure/duplicates', {headers: authOnlyHeaders(), cache: 'no-store'});
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.ok) {
+                    renderDuplicates(j);
+                } else {
+                    alertBox('Duplicate scan failed: ' + (j.detail || ('HTTP ' + res.status)), false);
+                }
+            } catch (err) { alertBox('Duplicate scan failed: ' + err, false); }
+            if (btn) { btn.disabled = false; btn.textContent = 'Scan duplicates'; }
+        });
+        document.getElementById('btnDownloadBackup')?.addEventListener('click', async () => {
+            try {
+                const res = await fetch('/configure/backup', {headers: authOnlyHeaders(), cache: 'no-store'});
+                if (!res.ok) { alertBox('Failed to download backup.', false); return; }
+                const txt = await res.text();
+                downloadJsonText(txt, 'addon-user-backup.json');
+                alertBox('Downloaded overrides & watch-history backup JSON.', true);
+            } catch (err) { alertBox('Backup download failed: ' + err, false); }
+        });
+        document.getElementById('backupFileInput')?.addEventListener('change', async (e) => {
+            const file = e.target?.files?.[0];
+            if (!file) return;
+            if (file.size > 2 * 1024 * 1024) {
+                alertBox('Backup file exceeds 2 MB limit.', false);
+                e.target.value = '';
+                return;
+            }
+            try {
+                const text = await file.text();
+                const ta = document.getElementById('backupJsonText');
+                if (ta) ta.value = text;
+            } catch (err) { alertBox('Could not read backup file: ' + err, false); }
+            e.target.value = '';
+        });
+        document.getElementById('btnRestoreBackup')?.addEventListener('click', async () => {
+            const raw = (document.getElementById('backupJsonText')?.value || '').trim();
+            if (!raw) { alertBox('Paste or choose a backup JSON file first.', false); return; }
+            if (new Blob([raw]).size > 2 * 1024 * 1024) {
+                alertBox('Backup JSON exceeds 2 MB limit.', false);
+                return;
+            }
+            let parsed;
+            try { parsed = JSON.parse(raw); } catch (err) { alertBox('Invalid JSON: ' + err.message, false); return; }
+            const btn = document.getElementById('btnRestoreBackup');
+            if (btn) { btn.disabled = true; btn.textContent = 'Restoring...'; }
+            try {
+                const res = await fetch('/configure/restore', {method:'POST', headers: authHeaders(), body: JSON.stringify(parsed)});
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.ok) {
+                    const summary = j.restored ? JSON.stringify(j.restored) : 'done';
+                    alertBox('Backup restored: ' + summary, true);
+                    loadOverrides();
+                    refreshHealth();
+                } else {
+                    alertBox('Restore error: ' + (j.detail || 'Restore failed'), false);
+                }
+            } catch (err) { alertBox('Restore failed: ' + err, false); }
+            if (btn) { btn.disabled = false; btn.textContent = 'Restore backup'; }
         });
         document.getElementById('btnLogout')?.addEventListener('click', async () => {
             try {
@@ -1635,21 +1953,375 @@ def _check_wizard_enabled():
         raise HTTPException(status_code=404, detail="Not Found")
 
 
+def _tg_reconfigure_snapshot() -> dict:
+    snap = {}
+    for k in _TG_RECONFIGURE_KEYS:
+        val = getattr(Config, k, None)
+        if val is None:
+            snap[k] = ""
+        elif k == "API_ID":
+            parsed = config_store._parse_strict_int(val)
+            snap[k] = str(parsed) if parsed is not None else str(val).strip()
+        else:
+            snap[k] = str(val).strip()
+    return snap
+
+
+def _restore_config_file(had_file: bool, prev_bytes: Optional[bytes]) -> None:
+    import tempfile
+    with config_store._file_lock:
+        if not had_file:
+            try:
+                os.unlink(config_store.CONFIG_FILE)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                logger.error(f"Rollback failed to remove config file: {e}")
+            return
+        if prev_bytes is None:
+            return
+        tmp_path = None
+        try:
+            os.makedirs(config_store.DATA_DIR, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=config_store.DATA_DIR, prefix=".config.", suffix=".tmp")
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "wb") as f:
+                f.write(prev_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, config_store.CONFIG_FILE)
+            tmp_path = None
+            try:
+                os.chmod(config_store.CONFIG_FILE, 0o600)
+            except OSError:
+                pass
+        except Exception as e:
+            logger.error(f"Rollback failed to restore config file: {e}")
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+
+def _channel_label_map() -> dict[str, str]:
+    labels: dict[str, str] = {}
+    raw = str(getattr(Config, "TELEGRAM_CHANNEL_ID", "") or "")
+    for idx, part in enumerate((p.strip() for p in raw.split(",") if p.strip()), start=1):
+        labels[part] = f"Channel {idx}"
+    return labels
+
+
+def _normalize_duplicates_result(raw) -> dict:
+    label_map = _channel_label_map()
+    next_idx = len(label_map) + 1
+
+    def _label_for(chat_id_val, ch_idx_val=None) -> tuple[str, int]:
+        nonlocal next_idx
+        if ch_idx_val is not None:
+            idx = max(1, _safe_int(ch_idx_val, 1))
+            return f"Channel {idx}", idx
+        key = str(chat_id_val or "").strip()
+        if not key:
+            return "Channel ?", 0
+        if key not in label_map:
+            label_map[key] = f"Channel {next_idx}"
+            next_idx += 1
+        lbl = label_map[key]
+        try:
+            idx = int(lbl.split()[-1])
+        except (ValueError, IndexError):
+            idx = 0
+        return lbl, idx
+
+    if isinstance(raw, dict):
+        raw_groups = raw.get("groups", [])
+        dup_count = raw.get("duplicate_count")
+        if dup_count is None:
+            dup_count = raw.get("total_duplicate_files")
+        reclaim_total = raw.get("reclaimable_bytes")
+    elif isinstance(raw, list):
+        raw_groups = raw
+        dup_count = None
+        reclaim_total = None
+    else:
+        raw_groups = []
+        dup_count = 0
+        reclaim_total = 0
+
+    groups = []
+    calc_dups = 0
+    calc_reclaim = 0
+    for g in raw_groups if isinstance(raw_groups, list) else []:
+        if not isinstance(g, dict):
+            continue
+        raw_copies = g.get("copies") or g.get("items") or g.get("messages") or []
+        first_item_name = ""
+        copies = []
+        for c in raw_copies if isinstance(raw_copies, list) else []:
+            if not isinstance(c, dict):
+                continue
+            if not first_item_name and c.get("file_name"):
+                first_item_name = str(c.get("file_name"))
+            lbl, cidx = _label_for(c.get("chat_id"), c.get("channel_index"))
+            copies.append({
+                "chat_label": lbl,
+                "channel_index": cidx,
+                "msg_id": max(0, _safe_int(c.get("msg_id"), 0)),
+                "date": max(0.0, _safe_float(c.get("date"), 0.0)),
+            })
+        raw_name = g.get("file_name") or first_item_name or g.get("key") or ""
+        file_name = _CTRL_RE.sub(" ", str(raw_name)).strip()[:240]
+        file_size = max(0, _safe_int(g.get("file_size"), 0))
+        count = max(len(copies), _safe_int(g.get("count"), 0))
+        extra = max(0, count - 1)
+        rec = max(0, _safe_int(g.get("reclaimable_bytes"), file_size * extra))
+        calc_dups += extra
+        calc_reclaim += rec
+        groups.append({
+            "file_name": file_name,
+            "file_size": file_size,
+            "count": count,
+            "reason": _CTRL_RE.sub(" ", str(g.get("reason") or "")).strip()[:40],
+            "reclaimable_bytes": rec,
+            "copies": copies[:25],
+        })
+
+    return {
+        "ok": True,
+        "group_count": len(groups),
+        "duplicate_count": calc_dups if dup_count is None else max(0, _safe_int(dup_count, calc_dups)),
+        "reclaimable_bytes": calc_reclaim if reclaim_total is None else max(0, _safe_int(reclaim_total, calc_reclaim)),
+        "groups": groups,
+    }
+
+
+def _find_duplicates_fallback() -> dict:
+    if getattr(cache, "conn", None) is None:
+        return {"ok": True, "group_count": 0, "duplicate_count": 0, "reclaimable_bytes": 0, "groups": []}
+    with cache._db_lock:
+        dup_keys = cache.conn.execute(
+            """
+            SELECT LOWER(TRIM(file_name)) AS norm_name, file_size, COUNT(*) AS cnt
+            FROM channel_messages
+            WHERE file_name IS NOT NULL AND TRIM(file_name) != ''
+              AND file_size IS NOT NULL AND file_size > 0
+            GROUP BY norm_name, file_size
+            HAVING cnt > 1
+            ORDER BY (file_size * (cnt - 1)) DESC, norm_name ASC
+            LIMIT 100
+            """
+        ).fetchall()
+        groups = []
+        for norm_name, file_size, cnt in dup_keys:
+            rows = cache.conn.execute(
+                """
+                SELECT chat_id, msg_id, file_name, file_size, date
+                FROM channel_messages
+                WHERE LOWER(TRIM(file_name)) = ? AND file_size = ?
+                ORDER BY date ASC, msg_id ASC
+                LIMIT 25
+                """,
+                (norm_name, int(file_size or 0)),
+            ).fetchall()
+            if not rows:
+                continue
+            groups.append({
+                "file_name": rows[0][2] or norm_name,
+                "file_size": int(file_size or 0),
+                "count": int(cnt or len(rows)),
+                "reclaimable_bytes": int(file_size or 0) * max(0, int(cnt or len(rows)) - 1),
+                "copies": [
+                    {"chat_id": str(r[0] or ""), "msg_id": int(r[1] or 0), "date": float(r[4] or 0.0)}
+                    for r in rows
+                ],
+            })
+    return _normalize_duplicates_result({"groups": groups})
+
+
+def _export_user_data_fallback() -> dict:
+    if getattr(cache, "conn", None) is None:
+        return {"version": 1, "exported_at": time.time(), "media_overrides": [], "watch_sessions": [], "show_map": []}
+    with cache._db_lock:
+        ov_rows = cache.conn.execute(
+            "SELECT match_key, title, imdb_id, year, media_type, notes, updated_at FROM media_overrides ORDER BY match_key ASC"
+        ).fetchall()
+        ws_rows = cache.conn.execute(
+            """
+            SELECT file_key, meta_id, display_name, poster, kind, show_meta_id, show_name,
+                   show_poster, total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed
+            FROM watch_sessions ORDER BY last_seen DESC
+            """
+        ).fetchall()
+        sm_rows = cache.conn.execute(
+            "SELECT chat_id, msg_id, show_meta_id, show_name FROM show_map ORDER BY chat_id ASC, msg_id ASC"
+        ).fetchall()
+    return {
+        "version": 1,
+        "exported_at": time.time(),
+        "media_overrides": [
+            {
+                "match_key": r[0], "title": r[1], "imdb_id": r[2],
+                "year": r[3], "media_type": r[4], "notes": r[5], "updated_at": r[6],
+            }
+            for r in ov_rows
+        ],
+        "watch_sessions": [
+            {
+                "file_key": r[0], "meta_id": r[1], "display_name": r[2], "poster": r[3],
+                "kind": r[4], "show_meta_id": r[5], "show_name": r[6], "show_poster": r[7],
+                "total_bytes": r[8], "max_pos": r[9], "last_pos": r[10], "play_count": r[11],
+                "started_at": r[12], "last_seen": r[13], "completed": bool(r[14]),
+            }
+            for r in ws_rows
+        ],
+        "show_map": [
+            {"chat_id": r[0], "msg_id": r[1], "show_meta_id": r[2], "show_name": r[3]}
+            for r in sm_rows
+        ],
+    }
+
+
+def _clean_backup_str(val, max_len: int = 300) -> str:
+    if val is None:
+        return ""
+    return _CTRL_RE.sub("", str(val)).strip()[:max_len]
+
+
+def _import_user_data_fallback(body: dict) -> tuple[Optional[dict], Optional[str]]:
+    if not isinstance(body, dict):
+        return None, "Backup payload must be a JSON object."
+    if not any(k in body for k in ("media_overrides", "overrides", "watch_sessions", "show_map")):
+        return None, "Backup payload must contain at least one of: media_overrides, watch_sessions, show_map."
+    if getattr(cache, "conn", None) is None:
+        return None, "Database unavailable."
+
+    ov_raw = body.get("media_overrides", body.get("overrides"))
+    ws_raw = body.get("watch_sessions")
+    sm_raw = body.get("show_map")
+
+    overrides_to_save = []
+    if ov_raw is not None:
+        if not isinstance(ov_raw, list) or len(ov_raw) > 5000:
+            return None, "media_overrides must be a list of at most 5000 items."
+        for item in ov_raw:
+            cleaned, errs = _validate_override_payload(item)
+            if errs or cleaned is None:
+                return None, f"Invalid override entry: {errs[0] if errs else 'invalid'}"
+            overrides_to_save.append((cleaned, max(0.0, _safe_float(item.get("updated_at"), time.time()))))
+
+    sessions_to_save = []
+    if ws_raw is not None:
+        if not isinstance(ws_raw, list) or len(ws_raw) > 5000:
+            return None, "watch_sessions must be a list of at most 5000 items."
+        for item in ws_raw:
+            if not isinstance(item, dict):
+                return None, "Each watch_sessions entry must be an object."
+            file_key = _clean_backup_str(item.get("file_key"), 300)
+            if not file_key:
+                return None, "Each watch_sessions entry requires file_key."
+            sessions_to_save.append((
+                file_key,
+                _clean_backup_str(item.get("meta_id"), 160),
+                _clean_backup_str(item.get("display_name"), 260),
+                _clean_backup_str(item.get("poster"), 500),
+                _clean_backup_str(item.get("kind"), 32) or "movie",
+                _clean_backup_str(item.get("show_meta_id"), 160),
+                _clean_backup_str(item.get("show_name"), 260),
+                _clean_backup_str(item.get("show_poster"), 500),
+                max(0, _safe_int(item.get("total_bytes"), 0)),
+                max(0, _safe_int(item.get("max_pos"), 0)),
+                max(0, _safe_int(item.get("last_pos"), 0)),
+                max(0, _safe_int(item.get("play_count"), 0)),
+                max(0.0, _safe_float(item.get("started_at"), 0.0)),
+                max(0.0, _safe_float(item.get("last_seen"), 0.0)),
+                1 if item.get("completed") else 0,
+            ))
+
+    shows_to_save = []
+    if sm_raw is not None:
+        if not isinstance(sm_raw, list) or len(sm_raw) > 10000:
+            return None, "show_map must be a list of at most 10000 items."
+        for item in sm_raw:
+            if not isinstance(item, dict):
+                return None, "Each show_map entry must be an object."
+            chat_id = _clean_backup_str(item.get("chat_id"), 64)
+            msg_id = config_store._parse_strict_int(item.get("msg_id"))
+            show_meta_id = _clean_backup_str(item.get("show_meta_id"), 160)
+            show_name = _clean_backup_str(item.get("show_name"), 260)
+            if not chat_id or msg_id is None or msg_id <= 0 or not show_meta_id:
+                return None, "Invalid show_map entry (requires chat_id, positive msg_id, show_meta_id)."
+            shows_to_save.append((chat_id, msg_id, show_meta_id, show_name))
+
+    with cache._db_lock:
+        for cleaned, updated_at in overrides_to_save:
+            cache.conn.execute(
+                """
+                INSERT INTO media_overrides (match_key, title, imdb_id, year, media_type, notes, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(match_key) DO UPDATE SET
+                    title=excluded.title, imdb_id=excluded.imdb_id, year=excluded.year,
+                    media_type=excluded.media_type, notes=excluded.notes, updated_at=excluded.updated_at
+                """,
+                (
+                    cleaned["match_key"], cleaned["title"], cleaned["imdb_id"],
+                    cleaned["year"], cleaned["media_type"], cleaned["notes"], updated_at,
+                ),
+            )
+        for row in sessions_to_save:
+            cache.conn.execute(
+                """
+                INSERT INTO watch_sessions (
+                    file_key, meta_id, display_name, poster, kind, show_meta_id, show_name,
+                    show_poster, total_bytes, max_pos, last_pos, play_count, started_at, last_seen, completed
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_key) DO UPDATE SET
+                    meta_id=excluded.meta_id, display_name=excluded.display_name, poster=excluded.poster,
+                    kind=excluded.kind, show_meta_id=excluded.show_meta_id, show_name=excluded.show_name,
+                    show_poster=excluded.show_poster, total_bytes=excluded.total_bytes,
+                    max_pos=excluded.max_pos, last_pos=excluded.last_pos, play_count=excluded.play_count,
+                    started_at=excluded.started_at, last_seen=excluded.last_seen, completed=excluded.completed
+                """,
+                row,
+            )
+        for row in shows_to_save:
+            cache.conn.execute(
+                """
+                INSERT INTO show_map (chat_id, msg_id, show_meta_id, show_name)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(chat_id, msg_id) DO UPDATE SET
+                    show_meta_id=excluded.show_meta_id, show_name=excluded.show_name
+                """,
+                row,
+            )
+        cache.conn.commit()
+
+    return {
+        "media_overrides": len(overrides_to_save),
+        "watch_sessions": len(sessions_to_save),
+        "show_map": len(shows_to_save),
+    }, None
+
+
 def _render_wizard_for_request(values: dict, request: Request) -> str:
     has_creds = bool(
         (values.get("API_ID") and values.get("API_HASH"))
         and (values.get("BOT_TOKEN") or values.get("USER_SESSION_STRING"))
         and values.get("TELEGRAM_CHANNEL_ID")
     )
+    health = _collect_health_snapshot()
     return _render_wizard(
         values,
-        _safe_stats(),
+        stats=health.get("cache", {}),
         rate_enabled=bool(getattr(Config, "RATE_LIMIT_ENABLED", False)),
         watch_logs=bool(getattr(Config, "WATCH_LOG_EVENTS", True)),
         trust_proxy=bool(getattr(Config, "TRUST_PROXY_HEADERS", False)),
         enable_channel_catalogs=bool(getattr(Config, "ENABLE_CHANNEL_CATALOGS", True)),
         enable_gap_sync=bool(getattr(Config, "ENABLE_GAP_SYNC", True)),
-        health=_collect_health_snapshot(),
+        health=health,
         manifest_url=_build_manifest_url(request) if has_creds else "",
     )
 
@@ -1675,7 +2347,7 @@ async def configure_login(request: Request):
     if _is_form_content_type(request):
         return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
     client_ip = _client_ip(request)
-    retry_after = _login_retry_after(client_ip)
+    retry_after = _login_retry_after(client_ip, scope="login")
     if retry_after > 0:
         return _apply_security_headers(
             JSONResponse(
@@ -1684,21 +2356,21 @@ async def configure_login(request: Request):
                 headers={"Retry-After": str(retry_after)},
             )
         )
-    try:
-        body = await request.json()
-    except Exception:
-        return _apply_security_headers(JSONResponse({"detail": "Invalid request"}, status_code=400))
+    body, err_resp = await _read_json_limited(request, MAX_SMALL_BODY_BYTES)
+    if err_resp is not None:
+        return err_resp
     if not isinstance(body, dict):
         return _apply_security_headers(JSONResponse({"detail": "Invalid request"}, status_code=400))
     raw_pw = body.get("password", "")
     if not isinstance(raw_pw, str) or len(raw_pw) > config_store.MAX_PASSWORD_LEN:
-        _record_failed_login(client_ip)
+        _record_failed_login(client_ip, scope="login")
         return _apply_security_headers(JSONResponse({"detail": "Wrong password"}, status_code=403))
-    if not config_store.verify_wizard_password(raw_pw):
-        _record_failed_login(client_ip)
+    verified = await asyncio.to_thread(config_store.verify_wizard_password, raw_pw)
+    if not verified:
+        _record_failed_login(client_ip, scope="login")
         logger.warning(f"Failed wizard login attempt from {client_ip}")
         return _apply_security_headers(JSONResponse({"detail": "Wrong password"}, status_code=403))
-    _clear_failed_logins(client_ip)
+    _clear_failed_logins(client_ip, scope="login")
     token = _issue_session()
     resp = _apply_security_headers(JSONResponse({"ok": True, "token": token}))
     _set_wizard_cookie(resp, request, token)
@@ -1711,7 +2383,7 @@ async def configure_claim(request: Request):
     if _is_form_content_type(request):
         return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
     client_ip = _client_ip(request)
-    retry_after = _login_retry_after(client_ip)
+    retry_after = _login_retry_after(client_ip, scope="claim")
     if retry_after > 0:
         return _apply_security_headers(
             JSONResponse(
@@ -1720,10 +2392,9 @@ async def configure_claim(request: Request):
                 headers={"Retry-After": str(retry_after)},
             )
         )
-    try:
-        body = await request.json()
-    except Exception:
-        return _apply_security_headers(JSONResponse({"detail": "Invalid request"}, status_code=400))
+    body, err_resp = await _read_json_limited(request, MAX_SMALL_BODY_BYTES)
+    if err_resp is not None:
+        return err_resp
     if not isinstance(body, dict):
         return _apply_security_headers(JSONResponse({"detail": "Invalid request"}, status_code=400))
     raw_setup_token = body.get("setup_token", "")
@@ -1733,14 +2404,14 @@ async def configure_claim(request: Request):
     if not isinstance(password, str):
         password = ""
 
-    ok, reason = config_store.claim_wizard(password, setup_token=raw_setup_token)
+    ok, reason = await asyncio.to_thread(config_store.claim_wizard, password, raw_setup_token)
     if not ok:
         if reason == "already_claimed":
-            _record_failed_login(client_ip)
+            _record_failed_login(client_ip, scope="claim")
             logger.warning(f"Rejected wizard claim on already-claimed instance from {client_ip}")
             return _apply_security_headers(JSONResponse({"detail": "Already claimed"}, status_code=403))
         if reason == "invalid_setup_token":
-            _record_failed_login(client_ip)
+            _record_failed_login(client_ip, scope="claim")
             logger.warning(f"Failed wizard claim attempt from {client_ip}")
             return _apply_security_headers(
                 JSONResponse(
@@ -1757,7 +2428,7 @@ async def configure_claim(request: Request):
             return _apply_security_headers(JSONResponse({"detail": "Failed to persist config"}, status_code=500))
         return _apply_security_headers(JSONResponse({"detail": reason}, status_code=400))
 
-    _clear_failed_logins(client_ip)
+    _clear_failed_logins(client_ip, scope="claim")
     Config.apply_file_overrides()
     token = _issue_session()
     resp = _apply_security_headers(JSONResponse({"ok": True, "token": token}))
@@ -1783,6 +2454,7 @@ async def configure_logout(request: Request):
 
 @router.post("/configure/save")
 async def configure_save(request: Request):
+    global _last_reconfigure_at
     _check_wizard_enabled()
     if _is_form_content_type(request):
         return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
@@ -1793,47 +2465,76 @@ async def configure_save(request: Request):
     csrf_err = _check_csrf(request)
     if csrf_err is not None:
         return csrf_err
-    try:
-        body = await request.json()
-    except Exception:
-        return _apply_security_headers(JSONResponse({"detail": "Invalid request"}, status_code=400))
+    body, err_resp = await _read_json_limited(request, MAX_SAVE_BODY_BYTES)
+    if err_resp is not None:
+        return err_resp
     if not isinstance(body, dict):
         return _apply_security_headers(JSONResponse({"detail": "Invalid payload"}, status_code=400))
 
     async with _save_lock:
         existing = config_store.load_file_config()
-        candidate = dict(existing)
+        file_candidate = dict(existing)
+        effective = dict(existing)
+
         for k, v in body.items():
-            if k in config_store.WIZARD_KEYS:
-                if isinstance(v, str) and "••••" in v:
-                    continue
-                candidate[k] = v
+            if k not in config_store.WIZARD_KEYS or k == "CONFIG_PASSWORD":
+                continue
+            if isinstance(v, str) and "••••" in v:
+                continue
+            # Do not copy untouched env-only secrets into data/config.json.
+            if k in _ENV_SECRET_KEYS and k not in existing:
+                env_raw = os.getenv(k)
+                if k == "API_ID":
+                    env_int = config_store._parse_strict_int(env_raw)
+                    val_int = config_store._parse_strict_int(v)
+                    if env_int is not None and val_int == env_int:
+                        effective[k] = env_int
+                        continue
+                elif isinstance(v, str) and env_raw is not None:
+                    if v.strip() and v.strip() == env_raw.strip():
+                        effective[k] = v.strip()
+                        continue
+            file_candidate[k] = v
+            effective[k] = v
 
         for k in config_store.WIZARD_KEYS:
             if k == "CONFIG_PASSWORD":
                 continue
-            if k not in body and candidate.get(k) in (None, ""):
+            if k not in body and k not in file_candidate:
                 env_val = getattr(Config, k, None)
                 if env_val is None:
                     env_val = os.getenv(k, None)
-                if env_val is not None and env_val != "":
-                    candidate[k] = env_val
+                if env_val not in (None, ""):
+                    effective[k] = env_val
 
-        pw = body.get("CONFIG_PASSWORD", "")
-        pw_str = pw.strip() if isinstance(pw, str) else ""
-        pw_changed = bool(pw_str) and "••••" not in pw_str
-        if not pw_changed:
-            candidate["CONFIG_PASSWORD"] = (
-                existing.get("CONFIG_PASSWORD", "") or getattr(Config, "CONFIG_PASSWORD", "")
-            )
+        pw = body.get("CONFIG_PASSWORD")
+        pw_changed = isinstance(pw, str) and pw != "" and "••••" not in pw
+        if pw_changed:
+            file_candidate["CONFIG_PASSWORD"] = pw
+            effective["CONFIG_PASSWORD"] = pw
         else:
-            candidate["CONFIG_PASSWORD"] = pw
+            # Never copy or let an unchanged env CONFIG_PASSWORD block saving other settings.
+            effective.pop("CONFIG_PASSWORD", None)
 
-        errors = config_store.validate_config_dict(candidate)
+        errors = config_store.validate_config_dict(effective)
         if errors:
             return _apply_security_headers(JSONResponse({"ok": False, "errors": errors}, status_code=400))
 
-        if not config_store.save_file_config(candidate):
+        # Snapshot disk & in-memory state so failed/cooldown restarts roll back cleanly.
+        with config_store._file_lock:
+            had_cfg_file = os.path.exists(config_store.CONFIG_FILE)
+            prev_cfg_bytes = None
+            if had_cfg_file:
+                try:
+                    with open(config_store.CONFIG_FILE, "rb") as f:
+                        prev_cfg_bytes = f.read()
+                except OSError:
+                    prev_cfg_bytes = None
+        prev_config_attrs = {k: getattr(Config, k) for k in config_store.WIZARD_KEYS if hasattr(Config, k)}
+        old_tg_state = _tg_reconfigure_snapshot()
+
+        saved_ok = await asyncio.to_thread(config_store.save_file_config, file_candidate)
+        if not saved_ok:
             return _apply_security_headers(
                 JSONResponse(
                     {"ok": False, "errors": ["Failed to write config file (check data/ permissions)"]},
@@ -1842,29 +2543,67 @@ async def configure_save(request: Request):
             )
 
         Config.apply_file_overrides()
+        new_tg_state = _tg_reconfigure_snapshot()
+        needs_restart = new_tg_state != old_tg_state
 
         secret_vals = [
-            str(candidate.get(k) or "") for k in config_store._SECRET_KEYS if candidate.get(k)
+            str(effective.get(k) or "") for k in config_store._SECRET_KEYS if effective.get(k)
         ]
-        note = "Config saved."
-        try:
-            from tg_client import tg_client_manager
-            await tg_client_manager.reconfigure()
-            if _on_reconfigure:
-                _on_reconfigure()
-            note += " Telegram client restarted with the new credentials."
-        except Exception as e:
-            safe_err = _sanitize_error(e, secret_vals)
-            note += f" Warning: client restart failed ({safe_err}) - check your credentials."
-            logger.error(f"Client reconfigure failed after wizard save: {safe_err}")
+
+        if needs_restart:
+            now_mono = time.monotonic()
+            elapsed = now_mono - _last_reconfigure_at
+            if _last_reconfigure_at > 0 and elapsed < SAVE_RESTART_COOLDOWN_SEC:
+                wait_s = max(1, int(math.ceil(SAVE_RESTART_COOLDOWN_SEC - elapsed)))
+                await asyncio.to_thread(_restore_config_file, had_cfg_file, prev_cfg_bytes)
+                for k, v in prev_config_attrs.items():
+                    setattr(Config, k, v)
+                return _apply_security_headers(
+                    JSONResponse(
+                        {
+                            "ok": False,
+                            "errors": [f"Telegram restart cooldown active. Wait {wait_s}s and retry."],
+                            "detail": f"Telegram restart cooldown active. Wait {wait_s}s and retry.",
+                        },
+                        status_code=503,
+                        headers={"Retry-After": str(wait_s)},
+                    )
+                )
+
+            try:
+                from tg_client import tg_client_manager
+                await tg_client_manager.reconfigure()
+                _last_reconfigure_at = time.monotonic()
+                if _on_reconfigure:
+                    _on_reconfigure()
+                note = "Config saved. Telegram client restarted with the new settings."
+            except Exception as e:
+                safe_err = _sanitize_error(e, secret_vals)
+                logger.error(f"Client reconfigure failed after wizard save (rolling back): {safe_err}")
+                await asyncio.to_thread(_restore_config_file, had_cfg_file, prev_cfg_bytes)
+                for k, v in prev_config_attrs.items():
+                    setattr(Config, k, v)
+                return _apply_security_headers(
+                    JSONResponse(
+                        {
+                            "ok": False,
+                            "errors": [f"Client restart failed ({safe_err}); previous config restored."],
+                            "detail": f"Client restart failed ({safe_err}); previous config restored.",
+                        },
+                        status_code=502,
+                    )
+                )
+        else:
+            note = "Config saved and applied immediately (Telegram client restart not needed)."
 
         payload = {"ok": True, "note": note, "manifest_url": _build_manifest_url(request)}
-        resp = JSONResponse(payload)
+        new_token = None
         if pw_changed:
             _clear_all_sessions()
             new_token = _issue_session()
             payload["token"] = new_token
-            resp = JSONResponse(payload)
+        resp = JSONResponse(payload)
+        if new_token:
             _set_wizard_cookie(resp, request, new_token)
         return _apply_security_headers(resp)
 
@@ -1881,10 +2620,9 @@ async def configure_test(request: Request):
     if csrf_err is not None:
         return csrf_err
 
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
+    body, err_resp = await _read_json_limited(request, MAX_SAVE_BODY_BYTES, allow_empty=True)
+    if err_resp is not None:
+        return err_resp
     if not isinstance(body, dict):
         body = {}
 
@@ -1896,6 +2634,40 @@ async def configure_test(request: Request):
                 headers={"Retry-After": "5"},
             )
         )
+
+    tg_mgr = None
+    try:
+        from tg_client import tg_client_manager as _tg_mgr
+        tg_mgr = _tg_mgr
+    except Exception:
+        tg_mgr = None
+
+    if tg_mgr is not None:
+        cd_rem = 0.0
+        cd_fn = getattr(tg_mgr, "cooldown_remaining", None)
+        if callable(cd_fn):
+            try:
+                cd_rem = max(cd_rem, _safe_float(cd_fn(), 0.0))
+            except Exception:
+                pass
+        if cd_rem <= 0:
+            get_st = getattr(tg_mgr, "get_status", None)
+            if callable(get_st):
+                try:
+                    st = get_st()
+                    if isinstance(st, dict):
+                        cd_rem = max(cd_rem, _safe_float(st.get("flood_wait_remaining_s"), 0.0))
+                except Exception:
+                    pass
+        if cd_rem > 0:
+            wait_s = max(1, int(math.ceil(cd_rem)))
+            return _apply_security_headers(
+                JSONResponse(
+                    {"ok": False, "detail": f"Telegram cooldown active. Wait {wait_s}s before testing."},
+                    status_code=429,
+                    headers={"Retry-After": str(wait_s)},
+                )
+            )
 
     now = time.monotonic()
     elapsed = now - _last_test_at
@@ -1910,10 +2682,17 @@ async def configure_test(request: Request):
         )
 
     def _pick(key: str):
+        if key not in body:
+            return getattr(Config, key, "")
         val = body.get(key)
-        if isinstance(val, str) and "••••" in val:
-            val = None
-        return val if val not in (None, "") else getattr(Config, key, "")
+        if isinstance(val, str):
+            if "••••" in val:
+                return getattr(Config, key, "")
+            # Respect explicit "" clear from UI (e.g. switching from session string to bot token).
+            return val
+        if val is None:
+            return getattr(Config, key, "")
+        return val
 
     api_id_raw = _pick("API_ID")
     api_hash = str(_pick("API_HASH") or "").strip()
@@ -1930,6 +2709,15 @@ async def configure_test(request: Request):
             JSONResponse({"ok": False, "detail": "API_ID, API_HASH and (session string or bot token) are required"})
         )
 
+    def _record_test_wait(exc: BaseException):
+        if tg_mgr is not None:
+            rec_fn = getattr(tg_mgr, "record_rpc_error", None)
+            if callable(rec_fn):
+                try:
+                    rec_fn(exc, api_id=api_id)
+                except Exception:
+                    pass
+
     async with _test_lock:
         _last_test_at = time.monotonic()
         from pyrogram import Client
@@ -1937,27 +2725,40 @@ async def configure_test(request: Request):
             from pyrogram.errors import FloodWait
         except Exception:
             FloodWait = None
+        try:
+            from pyrogram.errors import SlowmodeWait
+        except Exception:
+            SlowmodeWait = None
+        wait_types = tuple(t for t in (FloodWait, SlowmodeWait) if t is not None)
+
+        auth_cache = None
+        before_auth_keys = set()
+        live_api_id = config_store._parse_strict_int(getattr(Config, "API_ID", None))
+        live_running = bool(getattr(tg_mgr, "is_running", False)) if tg_mgr is not None else False
+        try:
+            import tg_client as _tg_mod
+            maybe_cache = getattr(_tg_mod, "_auth_key_cache", None)
+            if isinstance(maybe_cache, dict):
+                auth_cache = maybe_cache
+                before_auth_keys = set(maybe_cache.keys())
+        except Exception:
+            auth_cache = None
 
         temp = None
         try:
+            client_kwargs = {
+                "name": f"wizard_test_{secrets.token_hex(4)}",
+                "api_id": api_id,
+                "api_hash": api_hash,
+                "in_memory": True,
+                "no_updates": True,
+                "sleep_threshold": 0,
+            }
             if session:
-                temp = Client(
-                    name=f"wizard_test_{secrets.token_hex(4)}",
-                    api_id=api_id,
-                    api_hash=api_hash,
-                    session_string=session,
-                    in_memory=True,
-                    no_updates=True,
-                )
+                client_kwargs["session_string"] = session
             else:
-                temp = Client(
-                    name=f"wizard_test_{secrets.token_hex(4)}",
-                    api_id=api_id,
-                    api_hash=api_hash,
-                    bot_token=bot_token,
-                    in_memory=True,
-                    no_updates=True,
-                )
+                client_kwargs["bot_token"] = bot_token
+            temp = Client(**client_kwargs)
             await asyncio.wait_for(temp.start(), timeout=20)
             me = temp.me
             user = getattr(me, "username", None) or getattr(me, "first_name", None) or "connected"
@@ -1974,7 +2775,8 @@ async def configure_test(request: Request):
                     chat = await asyncio.wait_for(temp.get_chat(target), timeout=10)
                     user += f" · channel OK ({getattr(chat, 'title', first)})"
                 except Exception as ce:
-                    if FloodWait is not None and isinstance(ce, FloodWait):
+                    if wait_types and isinstance(ce, wait_types):
+                        _record_test_wait(ce)
                         wait_s = max(1, int(getattr(ce, "value", 30)))
                         return _apply_security_headers(
                             JSONResponse(
@@ -1996,7 +2798,8 @@ async def configure_test(request: Request):
                 JSONResponse({"ok": False, "detail": "Timed out connecting to Telegram (check credentials/internet)"})
             )
         except Exception as e:
-            if FloodWait is not None and isinstance(e, FloodWait):
+            if wait_types and isinstance(e, wait_types):
+                _record_test_wait(e)
                 wait_s = max(1, int(getattr(e, "value", 30)))
                 return _apply_security_headers(
                     JSONResponse(
@@ -2018,6 +2821,13 @@ async def configure_test(request: Request):
                             await asyncio.wait_for(temp.disconnect(), timeout=3)
                         except Exception:
                             pass
+            if auth_cache is not None:
+                for ck in list(auth_cache.keys()):
+                    if ck in before_auth_keys:
+                        continue
+                    k_api = ck[0] if isinstance(ck, tuple) and ck else None
+                    if not live_running or k_api != live_api_id:
+                        auth_cache.pop(ck, None)
 
 
 @router.post("/configure/clear-cache")
@@ -2033,23 +2843,63 @@ async def configure_clear_cache(request: Request):
     try:
         if getattr(cache, "conn", None) is not None:
             with cache._db_lock:
-                # Preserve active wizard login sessions so clearing cache doesn't desync DB state.
+                # Preserve active wizard login sessions so clearing cache doesn't log out the owner.
                 cache.conn.execute("DELETE FROM kv_cache WHERE ns != 'wizard_session'")
                 cache.conn.execute("DELETE FROM watch_sessions")
                 cache.conn.execute("DELETE FROM show_map")
-                cache.conn.execute("DELETE FROM channel_messages")
                 cache.conn.commit()
+        clear_idx_fn = getattr(cache, "clear_channel_messages_and_fts", None)
+        if callable(clear_idx_fn):
+            clear_idx_fn()
+        elif getattr(cache, "conn", None) is not None:
+            with cache._db_lock:
+                cache.conn.execute("DELETE FROM channel_messages")
+                has_fts = cache.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_messages_fts'"
+                ).fetchone()
+                if has_fts is not None:
+                    cache.conn.execute("DELETE FROM channel_messages_fts")
+                has_cursors = cache.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_cursors'"
+                ).fetchone()
+                if has_cursors is not None:
+                    cache.conn.execute("DELETE FROM channel_cursors")
+                cache.conn.commit()
+
         from tg_client import tg_client_manager
-        clear_fn = getattr(tg_client_manager, "clear_caches", None)
-        if callable(clear_fn):
-            clear_fn()
+        reset_fn = getattr(tg_client_manager, "reset_index_state", None)
+        if callable(reset_fn):
+            reset_fn()
         else:
-            for attr in ("_search_cache", "_message_cache", "_live_msg_cache"):
+            tasks = getattr(tg_client_manager, "_album_flush_tasks", None)
+            if isinstance(tasks, dict):
+                for task in list(tasks.values()):
+                    cancel = getattr(task, "cancel", None)
+                    if callable(cancel):
+                        try:
+                            cancel()
+                        except Exception:
+                            pass
+                tasks.clear()
+            for attr in ("_pending_albums", "_channel_last_msg_id", "_indexed_sigs"):
                 d = getattr(tg_client_manager, attr, None)
                 if hasattr(d, "clear"):
                     d.clear()
-            if hasattr(tg_client_manager, "_last_sync_at"):
-                tg_client_manager._last_sync_at = 0.0
+            if hasattr(tg_client_manager, "_index_version"):
+                try:
+                    tg_client_manager._index_version += 1
+                except Exception:
+                    pass
+            clear_fn = getattr(tg_client_manager, "clear_caches", None)
+            if callable(clear_fn):
+                clear_fn()
+            else:
+                for attr in ("_search_cache", "_message_cache", "_live_msg_cache", "_missing_msg_cache", "_log_cache", "_last_refresh_at"):
+                    d = getattr(tg_client_manager, attr, None)
+                    if hasattr(d, "clear"):
+                        d.clear()
+                if hasattr(tg_client_manager, "_last_sync_at"):
+                    tg_client_manager._last_sync_at = 0.0
         return _apply_security_headers(JSONResponse({"ok": True}))
     except Exception as e:
         logger.error(f"Failed to clear cache: {_sanitize_error(e)}")
@@ -2064,6 +2914,99 @@ async def configure_health(request: Request):
     if not _authorized(request):
         return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
     return _apply_security_headers(JSONResponse(_collect_health_snapshot()))
+
+
+@router.get("/configure/duplicates")
+async def configure_duplicates(request: Request):
+    _check_wizard_enabled()
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    try:
+        dup_fn = getattr(cache, "find_duplicate_messages", None)
+        if callable(dup_fn):
+            raw = await asyncio.to_thread(dup_fn)
+            return _apply_security_headers(JSONResponse(_normalize_duplicates_result(raw)))
+        return _apply_security_headers(JSONResponse(await asyncio.to_thread(_find_duplicates_fallback)))
+    except Exception as e:
+        logger.error(f"Failed to scan duplicate uploads: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to scan duplicate uploads"}, status_code=500)
+        )
+
+
+@router.get("/configure/backup")
+async def configure_backup(request: Request):
+    _check_wizard_enabled()
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    try:
+        exp_fn = getattr(cache, "export_user_data", None)
+        data = await asyncio.to_thread(exp_fn) if callable(exp_fn) else await asyncio.to_thread(_export_user_data_fallback)
+        resp = JSONResponse(
+            data if isinstance(data, dict) else {},
+            headers={"Content-Disposition": 'attachment; filename="addon-user-backup.json"'},
+        )
+        return _apply_security_headers(resp)
+    except Exception as e:
+        logger.error(f"Failed to export backup: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to export backup"}, status_code=500)
+        )
+
+
+@router.post("/configure/restore")
+async def configure_restore(request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+
+    body, err_resp = await _read_json_limited(request, MAX_RESTORE_BYTES)
+    if err_resp is not None:
+        return err_resp
+    if not isinstance(body, dict):
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Backup payload must be a JSON object."}, status_code=400)
+        )
+
+    try:
+        imp_fn = getattr(cache, "import_user_data", None)
+        if callable(imp_fn):
+            res = await asyncio.to_thread(imp_fn, body)
+            if isinstance(res, tuple) and len(res) == 2:
+                ok_flag, detail = res
+                if not ok_flag:
+                    return _apply_security_headers(
+                        JSONResponse({"ok": False, "detail": str(detail or "Invalid backup payload.")}, status_code=400)
+                    )
+                restored = detail if isinstance(detail, dict) else {}
+            elif isinstance(res, dict):
+                if res.get("ok") is False:
+                    return _apply_security_headers(
+                        JSONResponse({"ok": False, "detail": str(res.get("detail") or "Invalid backup payload.")}, status_code=400)
+                    )
+                restored = res.get("restored") if isinstance(res.get("restored"), dict) else res
+            else:
+                restored = {}
+            return _apply_security_headers(JSONResponse({"ok": True, "restored": restored}))
+
+        restored, err_msg = await asyncio.to_thread(_import_user_data_fallback, body)
+        if err_msg:
+            return _apply_security_headers(JSONResponse({"ok": False, "detail": err_msg}, status_code=400))
+        return _apply_security_headers(JSONResponse({"ok": True, "restored": restored}))
+    except ValueError as ve:
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": _sanitize_error(ve)}, status_code=400)
+        )
+    except Exception as e:
+        logger.error(f"Failed to restore backup: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to restore backup"}, status_code=500)
+        )
 
 
 @router.post("/configure/clear-search-cache")
@@ -2270,10 +3213,9 @@ async def configure_upsert_override(request: Request):
     csrf_err = _check_csrf(request)
     if csrf_err is not None:
         return csrf_err
-    try:
-        body = await request.json()
-    except Exception:
-        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid JSON body"}, status_code=400))
+    body, err_resp = await _read_json_limited(request, MAX_SMALL_BODY_BYTES)
+    if err_resp is not None:
+        return err_resp
 
     cleaned, errors = _validate_override_payload(body)
     if errors or cleaned is None:
@@ -2363,17 +3305,13 @@ async def configure_import(request: Request):
     if csrf_err is not None:
         return csrf_err
 
-    raw_bytes = await request.body()
-    if len(raw_bytes) > MAX_IMPORT_BYTES:
-        return _apply_security_headers(
-            JSONResponse({"ok": False, "detail": "Import payload is too large."}, status_code=413)
-        )
-    try:
-        body = json.loads(raw_bytes.decode("utf-8"))
-    except Exception:
-        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid JSON body"}, status_code=400))
+    body, err_resp = await _read_json_limited(request, MAX_IMPORT_BYTES)
+    if err_resp is not None:
+        return err_resp
     if not isinstance(body, dict):
-        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Import payload must be a JSON object."}, status_code=400))
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Import payload must be a JSON object."}, status_code=400)
+        )
 
     valid, errors = config_store.validate_import_settings(body)
     if errors:
@@ -2392,7 +3330,8 @@ async def configure_import(request: Request):
         existing = config_store.load_file_config()
         merged = dict(existing)
         merged.update(valid)
-        if not config_store.save_file_config(merged):
+        saved_ok = await asyncio.to_thread(config_store.save_file_config, merged)
+        if not saved_ok:
             return _apply_security_headers(
                 JSONResponse({"ok": False, "detail": "Failed to write config file"}, status_code=500)
             )
@@ -2402,7 +3341,9 @@ async def configure_import(request: Request):
         JSONResponse({
             "ok": True,
             "applied": sorted(valid.keys()),
+            "values": valid,
             "count": len(valid),
             "ignored_count": ignored_count,
         })
     )
+

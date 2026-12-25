@@ -14,13 +14,15 @@ Optional per-IP (and optional global) rate limiting for the Telegram Stremio add
   Config.TRUST_PROXY_HEADERS is explicitly enabled.
 """
 
+from array import array
+from bisect import bisect_right
 import ipaddress
 import logging
 import math
 import re
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
 
 from config import Config
 
@@ -31,17 +33,42 @@ _global_hits: dict = {}
 _last_cleanup = time.monotonic()
 _lock = threading.Lock()
 _CLEANUP_INTERVAL = 30.0
+_MIN_FORCED_CLEANUP_GAP = 1.0
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
-def _safe_ip_str(value: str) -> str:
+def _parse_ip_candidate(value: str) -> str:
     cleaned = _CTRL_RE.sub("", (value or "").strip())
     if not cleaned:
         return ""
     try:
         return str(ipaddress.ip_address(cleaned))
     except ValueError:
-        return cleaned[:64]
+        pass
+    # Handle bracketed IPv6 "[::1]:8080" and IPv4 "203.0.113.1:8080"
+    if cleaned.startswith("[") and "]:" in cleaned:
+        host, port = cleaned[1:].rsplit("]:", 1)
+        if port.isdigit():
+            try:
+                return str(ipaddress.ip_address(host))
+            except ValueError:
+                return ""
+    if cleaned.count(":") == 1:
+        host, port = cleaned.split(":", 1)
+        if port.isdigit():
+            try:
+                return str(ipaddress.ip_address(host))
+            except ValueError:
+                return ""
+    return ""
+
+
+def _safe_ip_str(value: str) -> str:
+    parsed = _parse_ip_candidate(value)
+    if parsed:
+        return parsed
+    cleaned = _CTRL_RE.sub("", (value or "").strip())
+    return cleaned[:64] if cleaned else ""
 
 
 def _client_ip(request) -> str:
@@ -50,26 +77,32 @@ def _client_ip(request) -> str:
         if xff:
             parts = [p.strip() for p in xff.split(",") if p.strip()]
             if parts:
-                hops = max(1, int(getattr(Config, "TRUST_PROXY_HOPS", 1) or 1))
+                try:
+                    hops = max(1, int(getattr(Config, "TRUST_PROXY_HOPS", 1) or 1))
+                except (TypeError, ValueError):
+                    hops = 1
                 # Pick from the right so client-prepended entries cannot spoof the IP
                 idx = max(0, len(parts) - hops)
-                candidate = parts[idx]
-                try:
-                    return str(ipaddress.ip_address(candidate))
-                except ValueError:
-                    pass
+                parsed = _parse_ip_candidate(parts[idx])
+                if parsed:
+                    return parsed
         real_ip = request.headers.get("x-real-ip")
         if real_ip:
-            try:
-                return str(ipaddress.ip_address(real_ip.strip()))
-            except ValueError:
-                pass
+            parsed = _parse_ip_candidate(real_ip)
+            if parsed:
+                return parsed
     client = getattr(request, "client", None)
     host = getattr(client, "host", None) if client else None
     return _safe_ip_str(host) or "unknown"
 
 
 def _max_tracked_keys() -> int:
+    fn = getattr(Config, "effective_rate_limit_max_keys", None)
+    if callable(fn):
+        try:
+            return max(100, int(fn()))
+        except (TypeError, ValueError):
+            pass
     try:
         return max(100, int(getattr(Config, "RATE_LIMIT_MAX_KEYS", 10000) or 10000))
     except (TypeError, ValueError):
@@ -103,32 +136,41 @@ def _window_seconds() -> int:
         return 60
 
 
+def _prune_array(arr: array, cutoff: float):
+    if arr and arr[0] <= cutoff:
+        cut = bisect_right(arr, cutoff)
+        if cut:
+            del arr[:cut]
+
+
 def _cleanup(now: float, window: int, force: bool = False):
     global _last_cleanup
-    if not force and (now - _last_cleanup) < _CLEANUP_INTERVAL:
+    elapsed = now - _last_cleanup
+    if force:
+        if elapsed < _MIN_FORCED_CLEANUP_GAP:
+            return
+    elif elapsed < _CLEANUP_INTERVAL:
         return
     _last_cleanup = now
     cutoff = now - window
     stale = []
-    for key, dq in _hits.items():
-        while dq and dq[0] <= cutoff:
-            dq.popleft()
-        if not dq:
+    for key, arr in _hits.items():
+        _prune_array(arr, cutoff)
+        if not arr:
             stale.append(key)
     for key in stale:
         _hits.pop(key, None)
 
 
-def _check_deque(dq: deque, now: float, window: int, limit: int) -> tuple:
-    cutoff = now - window
-    while dq and dq[0] <= cutoff:
-        dq.popleft()
-    if len(dq) >= limit:
-        retry_after = max(1, int(math.ceil(dq[0] + window - now)))
+def _check_window(arr: array, now: float, window: int, limit: int, record: bool = True) -> tuple:
+    _prune_array(arr, now - window)
+    if len(arr) >= limit:
+        retry_after = max(1, int(math.ceil(arr[0] + window - now)))
         return False, retry_after, 0, retry_after
-    dq.append(now)
-    reset_in = max(1, int(math.ceil(dq[0] + window - now)))
-    return True, 0, max(0, limit - len(dq)), reset_in
+    if record:
+        arr.append(now)
+    reset_in = max(1, int(math.ceil((arr[0] + window - now) if arr else window)))
+    return True, 0, max(0, limit - len(arr)), reset_in
 
 
 def _limit_status(ip: str, bucket: str) -> tuple:
@@ -142,34 +184,32 @@ def _limit_status(ip: str, bucket: str) -> tuple:
 
     # Optional global ceiling protects Telegram even across many distributed IPs
     g_limit = _global_limit(norm_bucket)
+    g_arr = None
     if g_limit > 0:
-        gdq = _global_hits.get(norm_bucket)
-        if gdq is None:
-            gdq = deque()
-            _global_hits[norm_bucket] = gdq
-        cutoff = now - window
-        while gdq and gdq[0] <= cutoff:
-            gdq.popleft()
-        if len(gdq) >= g_limit:
-            retry_after = max(1, int(math.ceil(gdq[0] + window - now)))
-            return False, retry_after, 0, retry_after, g_limit, "global"
+        g_arr = _global_hits.get(norm_bucket)
+        if g_arr is None:
+            g_arr = array("d")
+            _global_hits[norm_bucket] = g_arr
+        g_ok, g_retry, _, _ = _check_window(g_arr, now, window, g_limit, record=False)
+        if not g_ok:
+            return False, g_retry, 0, g_retry, g_limit, "global"
 
     key = (ip, norm_bucket)
-    dq = _hits.get(key)
-    if dq is None:
+    arr = _hits.get(key)
+    if arr is None:
         max_keys = _max_tracked_keys()
         if len(_hits) >= max_keys:
             _cleanup(now, window, force=True)
         while len(_hits) >= max_keys:
             _hits.popitem(last=False)
-        dq = deque()
-        _hits[key] = dq
+        arr = array("d")
+        _hits[key] = arr
     else:
         _hits.move_to_end(key)
 
-    allowed, retry_after, remaining, reset_in = _check_deque(dq, now, window, limit)
-    if allowed and g_limit > 0:
-        _global_hits[norm_bucket].append(now)
+    allowed, retry_after, remaining, reset_in = _check_window(arr, now, window, limit, record=True)
+    if allowed and g_arr is not None:
+        g_arr.append(now)
     return allowed, retry_after, remaining, reset_in, limit, "ip"
 
 
@@ -206,7 +246,4 @@ def reset():
         _global_hits.clear()
         _last_cleanup = time.monotonic()
 
-
-def enabled() -> bool:
-    return bool(Config.RATE_LIMIT_ENABLED)
 

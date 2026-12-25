@@ -71,6 +71,38 @@ def _env_float(name: str, default: float, min_val: float = None, max_val: float 
     return _to_float(os.getenv(name), default, min_val=min_val, max_val=max_val)
 
 
+_ALLOWED_MEMORY_MODES = frozenset({"auto", "low", "standard"})
+_LOW_MEMORY_THRESHOLD_BYTES = 768 * 1024 * 1024
+_HUGE_CGROUP_LIMIT_SENTINEL = 1 << 50
+_CGROUP_MEMORY_PATHS = (
+    "/sys/fs/cgroup/memory.max",
+    "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+)
+_UNSET = object()
+_cgroup_limit_cache = _UNSET
+
+
+def _detect_cgroup_memory_limit_bytes(paths=None):
+    """Return container memory limit in bytes from cgroup v2/v1, or None if unbounded/unavailable."""
+    target_paths = paths if paths is not None else _CGROUP_MEMORY_PATHS
+    limits = []
+    for path in target_paths:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = fh.read().strip().lower()
+        except OSError:
+            continue
+        if not raw or raw == "max":
+            continue
+        try:
+            val = int(raw)
+        except ValueError:
+            continue
+        if 0 < val < _HUGE_CGROUP_LIMIT_SENTINEL:
+            limits.append(val)
+    return min(limits) if limits else None
+
+
 class Config:
     PORT = _env_int("PORT", 7860, min_val=1, max_val=65535)
     ADDON_URL = (os.getenv("ADDON_URL") or f"http://localhost:{PORT}").strip().rstrip("/")
@@ -79,6 +111,7 @@ class Config:
     NEGATIVE_CACHE_TTL = _env_int("NEGATIVE_CACHE_TTL", 300, min_val=15, max_val=86400)
     CACHE_MAX_ENTRIES = _env_int("CACHE_MAX_ENTRIES", 5000, min_val=200, max_val=200000)
     TIMEZONE = (os.getenv("TIMEZONE") or "UTC").strip() or "UTC"
+    MEMORY_MODE = (os.getenv("MEMORY_MODE") or "auto").strip().lower()
 
     API_ID = os.getenv("API_ID")
     API_HASH = (os.getenv("API_HASH") or "").strip() or None
@@ -108,6 +141,7 @@ class Config:
     TG_MIN_CHUNK_GAP = _env_float("TG_MIN_CHUNK_GAP", 0.05, min_val=0.0, max_val=5.0)
     TG_MAX_STREAM_MBPS = _env_float("TG_MAX_STREAM_MBPS", 0.0, min_val=0.0, max_val=1000.0)
     TG_FILE_REF_REFRESH_COOLDOWN = _env_int("TG_FILE_REF_REFRESH_COOLDOWN", 30, min_val=5, max_val=3600)
+    # Retained for env/README compatibility; FloodWait waits are coordinated by the circuit breaker
     TG_MAX_FLOOD_WAIT_SLEEP = _env_int("TG_MAX_FLOOD_WAIT_SLEEP", 60, min_val=5, max_val=300)
     TG_SYNC_COOLDOWN = _env_int("TG_SYNC_COOLDOWN", 120, min_val=30, max_val=86400)
     TG_INITIAL_SYNC_LIMIT = _env_int("TG_INITIAL_SYNC_LIMIT", 200, min_val=1, max_val=500)
@@ -121,6 +155,48 @@ class Config:
 
     CONFIG_PASSWORD = os.getenv("CONFIG_PASSWORD", "")
     DISABLE_WIZARD = _env_bool("DISABLE_WIZARD", "false")
+
+    @classmethod
+    def is_low_memory(cls) -> bool:
+        """Return True when MEMORY_MODE is 'low' or auto-detected cgroup limit <= 768 MB."""
+        global _cgroup_limit_cache
+        mode = str(cls.MEMORY_MODE or "auto").strip().lower()
+        if mode == "low":
+            return True
+        if mode == "standard":
+            return False
+        if _cgroup_limit_cache is _UNSET:
+            _cgroup_limit_cache = _detect_cgroup_memory_limit_bytes()
+        return _cgroup_limit_cache is not None and _cgroup_limit_cache <= _LOW_MEMORY_THRESHOLD_BYTES
+
+    @classmethod
+    def block_cache_max_bytes(cls) -> int:
+        return (16 if cls.is_low_memory() else 32) * 1024 * 1024
+
+    @classmethod
+    def seg_cache_max_bytes(cls) -> int:
+        return (12 if cls.is_low_memory() else 32) * 1024 * 1024
+
+    @classmethod
+    def sub_cache_max_bytes(cls) -> int:
+        return (4 if cls.is_low_memory() else 8) * 1024 * 1024
+
+    @classmethod
+    def hls_session_disk_bytes(cls) -> int:
+        return (48 if cls.is_low_memory() else 128) * 1024 * 1024
+
+    @classmethod
+    def hls_max_sessions(cls) -> int:
+        return 1 if cls.is_low_memory() else 2
+
+    @classmethod
+    def hls_idle_ttl_s(cls) -> float:
+        return 15.0 if cls.is_low_memory() else 25.0
+
+    @classmethod
+    def effective_rate_limit_max_keys(cls) -> int:
+        base = _to_int(cls.RATE_LIMIT_MAX_KEYS, 10000, min_val=100, max_val=500000)
+        return min(base, 2000) if cls.is_low_memory() else base
 
     @classmethod
     def apply_file_overrides(cls):
@@ -141,6 +217,8 @@ class Config:
         cls.CACHE_TTL = _to_int(cls.CACHE_TTL, 1800, min_val=60, max_val=7 * 86400)
         cls.NEGATIVE_CACHE_TTL = _to_int(cls.NEGATIVE_CACHE_TTL, 300, min_val=15, max_val=86400)
         cls.CACHE_MAX_ENTRIES = _to_int(cls.CACHE_MAX_ENTRIES, 5000, min_val=200, max_val=200000)
+        mode = str(cls.MEMORY_MODE or "auto").strip().lower()
+        cls.MEMORY_MODE = mode if mode in _ALLOWED_MEMORY_MODES else "auto"
 
         cls.RATE_LIMIT_REQUESTS = _to_int(cls.RATE_LIMIT_REQUESTS, 120, min_val=1, max_val=100000)
         cls.RATE_LIMIT_WINDOW = _to_int(cls.RATE_LIMIT_WINDOW, 60, min_val=1, max_val=86400)
@@ -228,4 +306,5 @@ class Config:
             raise ValueError("API_ID must be a positive integer.")
 
         cls.normalize()
+
 

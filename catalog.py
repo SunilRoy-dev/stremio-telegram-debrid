@@ -1,24 +1,32 @@
 import re
 import logging
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 
 import cache
 from config import Config
+import metadata as meta_enricher
 from metadata import SMART_FILTER_OPTIONS
 from tg_client import tg_client_manager
 from utils import (
+    SUBTITLE_EXTS,
+    behavior_hints,
+    clean_title_prefix,
     format_size,
     get_container_badge,
     get_message_filename,
     get_search_query_from_filename,
+    is_ascii_digits,
     is_subtitle_file,
     is_video_file,
+    is_video_media,
     matches_subtitle,
+    media_size,
     normalize_title,
     parse_season_episode,
     parse_split_info,
-    clean_title_prefix,
+    res_tag,
+    to_int_chat,
 )
 from zip_helper import list_zip_files
 from streaming import is_standalone_container_parts
@@ -52,13 +60,12 @@ _CONTAINER_FILTER_MAP = {
 
 _MEDIA_ID_RE = re.compile(r"^tgfile_(?:(splitzip|split|zip)_)?(.+)_(\d+(?:,\d+)*)$")
 _SHOW_ID_RE = re.compile(r"^tgshow_(.+)_(\d+(?:,\d+)*)$")
+_YEAR_HINT_RE = re.compile(r"(?<![A-Za-z0-9])(19\d{2}|20[0-3]\d)(?![A-Za-z0-9])")
+_UNSUPPORTED_HLS_VCODECS = {"av1", "vp9", "av01", "vp09"}
 
-
-def to_int_chat(chat_id):
-    try:
-        return int(chat_id)
-    except (ValueError, TypeError):
-        return chat_id
+# Backwards-compatible aliases
+_res_tag = res_tag
+_behavior_hints = behavior_hints
 
 
 def msg_date_epoch(msg) -> float:
@@ -71,6 +78,16 @@ def msg_date_epoch(msg) -> float:
     if isinstance(date, (int, float)):
         return float(date)
     return 0.0
+
+
+def epoch_to_iso(epoch: float) -> str:
+    try:
+        val = float(epoch or 0.0)
+        if val <= 0:
+            return ""
+        return datetime.fromtimestamp(val, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError, TypeError):
+        return ""
 
 
 def coerce_to_message(item):
@@ -186,10 +203,9 @@ def _is_tg_circuit_error(exc: Exception) -> bool:
 
 
 async def fetch_messages_by_ids(chat_id, msg_ids_str: str) -> list:
-    raw_ids = [int(x.strip()) for x in msg_ids_str.split(",") if x.strip().isdigit()]
+    raw_ids = [int(x.strip()) for x in msg_ids_str.split(",") if is_ascii_digits(x.strip())]
     if not raw_ids:
         return []
-    # Deduplicate while preserving order
     msg_id_list = list(dict.fromkeys(raw_ids))
     chat_val = to_int_chat(chat_id)
 
@@ -241,24 +257,38 @@ def stream_qs(actual_key: str, type_str: str = "") -> str:
     return ("?" + "&".join(params)) if params else ""
 
 
+def build_preview_url(chat_id, msg_ids_str: str, actual_key: str = "") -> str:
+    base = (getattr(Config, "ADDON_URL", "") or "").strip().rstrip("/")
+    if not base:
+        return ""
+    qs = f"?api_key={urllib.parse.quote(actual_key, safe='')}" if actual_key else ""
+    return f"{base}/preview/{urllib.parse.quote(str(chat_id), safe='')}/{urllib.parse.quote(str(msg_ids_str), safe=',')}{qs}"
+
+
 def parse_catalog_extra(extra: str) -> dict:
+    """Split on literal '&' and '=' before percent-decoding so %26/%3F/%2B survive intact."""
     out = {}
     if not extra:
         return out
-    decoded = urllib.parse.unquote(extra)
-    if "?" in decoded:
-        decoded = decoded.split("?", 1)[0]
-    try:
-        params = urllib.parse.parse_qs(decoded)
-    except Exception:
-        return out
+    raw = str(extra).split("?", 1)[0]
+    params = {}
+    for pair in raw.split("&"):
+        if not pair:
+            continue
+        if "=" not in pair:
+            continue
+        k_raw, v_raw = pair.split("=", 1)
+        key = urllib.parse.unquote(k_raw.replace("+", " ")).strip().lower()
+        val = urllib.parse.unquote(v_raw.replace("+", " "))
+        if key and key not in params:
+            params[key] = val
     if "search" in params:
-        out["search"] = params["search"][0].strip()[:200]
+        out["search"] = params["search"].strip()[:200]
     if "genre" in params:
-        out["genre"] = params["genre"][0].strip()[:80]
+        out["genre"] = params["genre"].strip()[:80]
     if "skip" in params:
         try:
-            out["skip"] = max(0, int(params["skip"][0]))
+            out["skip"] = max(0, int(params["skip"].strip()))
         except ValueError:
             out["skip"] = 0
     return out
@@ -289,17 +319,36 @@ def _msg_resolution_hint(msg, fn: str) -> str:
     return "" if res == "Unknown" else res
 
 
-def _split_conflicts(parts_dict: dict) -> list:
+def _msg_year_hint(fn: str) -> int:
+    if not fn:
+        return 0
+    matches = list(_YEAR_HINT_RE.finditer(fn))
+    if not matches:
+        return 0
+    try:
+        return int(matches[-1].group(1))
+    except ValueError:
+        return 0
+
+
+def _split_conflicts(parts_input) -> list:
     """
     Guard against accidentally merging parts that carry conflicting explicit
-    resolutions (e.g. 1080p vs 720p in captions) or distinct video MIME types.
-    Returns list of compatible parts dicts (usually length 1).
+    resolutions, distinct video MIME types, conflicting years, conflicting episode
+    tags, or duplicate part numbers. Accepts a dict or list of (part_num, msg).
     """
+    if isinstance(parts_input, dict):
+        items = sorted(parts_input.items(), key=lambda kv: (kv[0], getattr(kv[1], "id", 0) or 0))
+    else:
+        items = sorted(parts_input, key=lambda kv: (kv[0], getattr(kv[1], "id", 0) or 0))
+
     buckets = []
-    for part_num, msg in sorted(parts_dict.items(), key=lambda kv: (kv[0], kv[1].id)):
+    for part_num, msg in items:
         fn = get_message_filename(msg)
         res = _msg_resolution_hint(msg, fn)
         mime = _explicit_video_mime(msg)
+        year = _msg_year_hint(fn)
+        se = parse_season_episode(fn)
 
         placed = False
         for bucket in buckets:
@@ -309,15 +358,29 @@ def _split_conflicts(parts_dict: dict) -> list:
                 continue
             if mime and bucket["mime"] and mime != bucket["mime"]:
                 continue
+            if year and bucket["year"] and year != bucket["year"]:
+                continue
+            if se != (None, None) and bucket["se"] != (None, None) and se != bucket["se"]:
+                continue
             bucket["parts"][part_num] = msg
             if not bucket["res"] and res:
                 bucket["res"] = res
             if not bucket["mime"] and mime:
                 bucket["mime"] = mime
+            if not bucket["year"] and year:
+                bucket["year"] = year
+            if bucket["se"] == (None, None) and se != (None, None):
+                bucket["se"] = se
             placed = True
             break
         if not placed:
-            buckets.append({"res": res, "mime": mime, "parts": {part_num: msg}})
+            buckets.append({
+                "res": res,
+                "mime": mime,
+                "year": year,
+                "se": se,
+                "parts": {part_num: msg},
+            })
     return [b["parts"] for b in buckets]
 
 
@@ -348,32 +411,27 @@ def group_tg_messages(messages: list) -> list:
         base, part = parse_split_info(fn)
         if base and part is not None:
             key = (str(chat.id), base.lower())
-            entry = grouped.setdefault(key, {"base_name": base, "parts": {}, "extras": []})
-            if part not in entry["parts"]:
-                entry["parts"][part] = msg
-            else:
-                entry["extras"].append(msg)
+            entry = grouped.setdefault(key, {"base_name": base, "items": []})
+            entry["items"].append((part, msg))
         else:
             standalone.append(msg)
 
     results = []
     for data in grouped.values():
-        compatible_groups = _split_conflicts(data["parts"])
+        compatible_groups = _split_conflicts(data["items"])
         for g_parts in compatible_groups:
             if len(g_parts) == 1:
                 results.append(next(iter(g_parts.values())))
             else:
                 sorted_parts = [msg for _, msg in sorted(g_parts.items(), key=lambda kv: (kv[0], kv[1].id))]
                 results.append((data["base_name"], sorted_parts))
-        for extra_msg in data["extras"]:
-            standalone.append(extra_msg)
 
     results.extend(standalone)
     return results
 
 
 def build_show_groups(messages: list) -> list:
-    """Group episode messages into series entries with split parts ordered numerically."""
+    """Group video episode messages into series entries with split parts ordered numerically."""
     shows = {}
     seen_msg_keys = set()
 
@@ -387,11 +445,8 @@ def build_show_groups(messages: list) -> list:
             continue
         seen_msg_keys.add(msg_key)
 
-        media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)
-        if not media or getattr(msg, "audio", None):
-            continue
         fn = get_message_filename(msg)
-        if not fn or is_subtitle_file(fn):
+        if not fn or not is_video_media(msg, fn):
             continue
         season, episode = parse_season_episode(fn)
         if season is None or episode is None:
@@ -408,12 +463,16 @@ def build_show_groups(messages: list) -> list:
             continue
 
         key = (str(chat.id), norm)
-        show = shows.setdefault(key, {"name": title, "chat_id": chat.id, "episodes": []})
+        show = shows.setdefault(
+            key,
+            {"name": title, "norm": norm, "chat_id": chat.id, "episodes": [], "split_index": {}},
+        )
         base, part = parse_split_info(fn)
         ep_base = (base or fn).lower()
-        size = getattr(media, "file_size", 0) or 0
+        size = media_size(msg)
         res = _msg_resolution_hint(msg, fn)
         mime = _explicit_video_mime(msg)
+        year = _msg_year_hint(fn)
 
         if part is None:
             show["episodes"].append({
@@ -423,21 +482,21 @@ def build_show_groups(messages: list) -> list:
                 "name": base or fn,
                 "res": res,
                 "mime": mime,
+                "year": year,
                 "parts_map": {0: msg},
                 "is_split": False,
                 "size": size,
             })
         else:
+            idx_key = (season, episode, ep_base)
+            candidates = show["split_index"].setdefault(idx_key, [])
             target = None
-            for cand in show["episodes"]:
+            for cand in candidates:
                 if (
-                    cand["is_split"]
-                    and cand["season"] == season
-                    and cand["episode"] == episode
-                    and cand["base_lower"] == ep_base
-                    and part not in cand["parts_map"]
+                    part not in cand["parts_map"]
                     and not (res and cand["res"] and res != cand["res"])
                     and not (mime and cand["mime"] and mime != cand["mime"])
+                    and not (year and cand["year"] and year != cand["year"])
                 ):
                     target = cand
                     break
@@ -448,21 +507,27 @@ def build_show_groups(messages: list) -> list:
                     target["res"] = res
                 if not target["mime"] and mime:
                     target["mime"] = mime
+                if not target["year"] and year:
+                    target["year"] = year
             else:
-                show["episodes"].append({
+                bucket = {
                     "season": season,
                     "episode": episode,
                     "base_lower": ep_base,
                     "name": base or fn,
                     "res": res,
                     "mime": mime,
+                    "year": year,
                     "parts_map": {part: msg},
                     "is_split": True,
                     "size": size,
-                })
+                }
+                candidates.append(bucket)
+                show["episodes"].append(bucket)
 
     out = []
     for show in shows.values():
+        show.pop("split_index", None)
         best_by_se = {}
         for ep in show["episodes"]:
             se = (ep["season"], ep["episode"])
@@ -476,6 +541,7 @@ def build_show_groups(messages: list) -> list:
         total_size = 0
         newest_date = 0.0
         max_msg_id = 0
+        binge_group = f"tg-series-{show['chat_id']}-{show['norm']}"
         for _, ep in sorted(best_by_se.items()):
             parts_sorted = [m for _, m in sorted(ep["parts_map"].items(), key=lambda item: (item[0], item[1].id))]
             ids = ",".join(str(m.id) for m in parts_sorted)
@@ -488,17 +554,25 @@ def build_show_groups(messages: list) -> list:
             if cbadge:
                 container_set.add(cbadge)
             total_size += int(ep.get("size") or 0)
+            ep_date = 0.0
             for pm in parts_sorted:
-                newest_date = max(newest_date, msg_date_epoch(pm))
+                dt = msg_date_epoch(pm)
+                ep_date = max(ep_date, dt)
+                newest_date = max(newest_date, dt)
                 max_msg_id = max(max_msg_id, int(getattr(pm, "id", 0) or 0))
             vid = f"tgfile_split_{show['chat_id']}_{ids}" if is_ep_split else f"tgfile_{show['chat_id']}_{ids}"
-            eps.append({
+            ep_item = {
                 "season": ep["season"],
                 "episode": ep["episode"],
                 "id": vid,
                 "filename": ep["name"],
                 "msg_ids": ids,
-            })
+                "bingeGroup": binge_group,
+            }
+            released = epoch_to_iso(ep_date)
+            if released:
+                ep_item["released"] = released
+            eps.append(ep_item)
 
         if not eps:
             continue
@@ -519,6 +593,43 @@ def build_show_groups(messages: list) -> list:
     return out
 
 
+def _cached_poster_for_title(title: str, kind: str) -> str:
+    if not title or kind not in ("movie", "series"):
+        return ""
+    try:
+        lang = getattr(Config, "TMDB_LANGUAGE", "en-US") or "en-US"
+        clean_title, yr = meta_enricher.derive_title_year(title)
+        for cand_title, cand_year in ((title.strip(), None), (clean_title, yr), (clean_title, None)):
+            if not cand_title:
+                continue
+            hit, info = meta_enricher._get_cached_meta(cand_title, kind, cand_year, lang)
+            if hit and isinstance(info, dict) and info.get("poster"):
+                return info["poster"]
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_latest_show_meta(meta_id: str, fallback_show_id: str, fallback_show_name: str) -> tuple:
+    """Resolve rotated/stale tgshow_* IDs via show_map using the episode's message ID."""
+    show_id = fallback_show_id
+    show_name = fallback_show_name
+    if not meta_id or not meta_id.startswith("tgfile_"):
+        return show_id, show_name
+    try:
+        cid, msg_ids_str, _ = parse_media_id(meta_id.split("//", 1)[0])
+        first_mid = next((int(x) for x in msg_ids_str.split(",") if is_ascii_digits(x)), None)
+        if first_mid is not None:
+            mapped_id, mapped_name = cache.show_map_get(to_int_chat(cid), first_mid)
+            if mapped_id:
+                show_id = mapped_id
+            if mapped_name:
+                show_name = mapped_name
+    except Exception:
+        pass
+    return show_id, show_name
+
+
 def build_continue_metas(kind: str, logo_url: str) -> list:
     metas = []
     seen_ids = set()
@@ -529,25 +640,53 @@ def build_continue_metas(kind: str, logo_url: str) -> list:
         items = []
 
     for it in items:
-        if kind == "series" and it.get("show_meta_id"):
-            meta_id = it["show_meta_id"]
-            name = it.get("show_name") or it.get("display_name") or "Unknown show"
-            show_norm = normalize_title(name)
-            # Deduplicate shows when newly uploaded episodes rotate tgshow_<ids>
-            if show_norm and show_norm in seen_show_names:
-                continue
-            if show_norm:
-                seen_show_names.add(show_norm)
-            poster = it.get("show_poster") or it.get("poster") or logo_url
-            desc = (
-                f"▶ Last watched: {it.get('display_name', '')} · "
-                f"{it.get('progress_pct', 0)}% · played {it.get('play_count', 1)}x"
+        try:
+            pct = float(it.get("progress_pct", 0) or 0)
+        except (TypeError, ValueError):
+            pct = 0.0
+        if pct <= 0:
+            continue
+
+        play_count = int(it.get("play_count", 1) or 1)
+        if kind == "series":
+            raw_meta_id = it.get("meta_id") or ""
+            show_meta_id, show_name = _resolve_latest_show_meta(
+                raw_meta_id,
+                it.get("show_meta_id") or "",
+                it.get("show_name") or "",
             )
+            if show_meta_id:
+                meta_id = show_meta_id
+                name = show_name or it.get("display_name") or "Unknown show"
+                show_norm = normalize_title(name)
+                if show_norm and show_norm in seen_show_names:
+                    continue
+                if show_norm:
+                    seen_show_names.add(show_norm)
+                poster = (
+                    it.get("show_poster")
+                    or it.get("poster")
+                    or _cached_poster_for_title(name, "series")
+                    or logo_url
+                )
+                ep_disp = it.get("display_name", "")
+                ep_s, ep_e = parse_season_episode(ep_disp)
+                ep_label = f"S{ep_s:02d}E{ep_e:02d}" if (ep_s is not None and ep_e is not None) else ep_disp
+                if pct >= 85 and ep_s is not None and ep_e is not None:
+                    desc = f"▶ Finished {ep_label} ({pct:.0f}%) · Up next: S{ep_s:02d}E{ep_e + 1:02d} · played {play_count}x"
+                else:
+                    desc = f"▶ Last watched: {ep_label} · {pct:.0f}% · played {play_count}x"
+            else:
+                meta_id = raw_meta_id
+                name = it.get("display_name") or "Unknown file"
+                poster = it.get("poster") or _cached_poster_for_title(name, "series") or logo_url
+                desc = f"▶ {pct:.0f}% watched · played {play_count}x"
         else:
             meta_id = it.get("meta_id")
             name = it.get("display_name") or "Unknown file"
-            poster = it.get("poster") or logo_url
-            desc = f"▶ {it.get('progress_pct', 0)}% watched · played {it.get('play_count', 1)}x"
+            poster = it.get("poster") or _cached_poster_for_title(name, "movie") or logo_url
+            desc = f"▶ {pct:.0f}% watched · played {play_count}x"
+
         if not meta_id or meta_id in seen_ids:
             continue
         seen_ids.add(meta_id)
@@ -646,15 +785,19 @@ async def find_subtitles_for_video(video_filename: str, api_key: str = "", cache
     def _add_sub(cid, mid, sub_fn: str):
         if cid is None or mid is None or not sub_fn:
             return
-        if not sub_fn.lower().endswith((".srt", ".vtt", ".ass")):
+        if not sub_fn.lower().endswith(SUBTITLE_EXTS):
             return
-        key = (str(cid), int(mid))
+        try:
+            mid_int = int(mid)
+        except (TypeError, ValueError):
+            return
+        key = (str(cid), mid_int)
         if key in seen_msg_ids:
             return
         seen_msg_ids.add(key)
         subtitles.append({
-            "id": f"tgsub_{cid}_{mid}",
-            "url": f"{Config.ADDON_URL}/stream/subtitle/{cid}/{mid}/{urllib.parse.quote(sub_fn, safe='')}{query_param}",
+            "id": f"tgsub_{cid}_{mid_int}",
+            "url": f"{Config.ADDON_URL}/stream/subtitle/{cid}/{mid_int}/{urllib.parse.quote(sub_fn, safe='')}{query_param}",
             "lang": _detect_subtitle_lang(sub_fn),
         })
 
@@ -670,50 +813,34 @@ async def find_subtitles_for_video(video_filename: str, api_key: str = "", cache
                 companion_rows = []
             for row in companion_rows:
                 cid, mid, sub_fn = _extract_sub_entry(row)
-                if cid is not None and mid is not None and sub_fn.lower().endswith((".srt", ".vtt", ".ass")):
+                if cid is not None and mid is not None and sub_fn.lower().endswith(SUBTITLE_EXTS):
                     before = len(seen_msg_ids)
                     _add_sub(cid, mid, sub_fn)
                     if len(seen_msg_ids) > before:
                         companion_found = True
 
-    search_results = [] if cached_messages is None else cached_messages
-    if cached_messages is None and not companion_found:
-        query = get_search_query_from_filename(video_filename)
-        if query:
-            try:
-                search_results = await tg_client_manager.search_messages(query=query, limit=20)
-            except Exception as e:
-                if _is_tg_circuit_error(e):
-                    raise
-                logger.error(f"Subtitle search failed for '{query}': {e}")
+    search_results = []
+    if cached_messages is None:
+        if not companion_found:
+            query = get_search_query_from_filename(video_filename)
+            if query:
+                try:
+                    search_results = await tg_client_manager.search_messages(query=query, limit=20)
+                except Exception as e:
+                    if _is_tg_circuit_error(e):
+                        raise
+                    logger.error(f"Subtitle search failed for '{query}': {e}")
+    else:
+        search_results = list(cached_messages)
 
     for msg in search_results:
+        if msg is None:
+            continue
         cid, mid, sub_fn = _extract_sub_entry(msg)
-        if sub_fn and matches_subtitle(video_filename, sub_fn):
+        if sub_fn and sub_fn.lower().endswith(SUBTITLE_EXTS) and matches_subtitle(video_filename, sub_fn):
             _add_sub(cid, mid, sub_fn)
 
     return subtitles
-
-
-def _res_tag(res_label: str) -> str:
-    if not res_label or res_label == "Unknown":
-        return ""
-    return f" [{res_label}]"
-
-
-def _behavior_hints(filename: str = "", video_size: int = 0, binge_group: str = None) -> dict:
-    hints = {"notWebReady": True}
-    if filename:
-        hints["filename"] = filename
-    try:
-        sz = int(video_size or 0)
-        if sz > 0:
-            hints["videoSize"] = sz
-    except (TypeError, ValueError):
-        pass
-    if binge_group:
-        hints["bingeGroup"] = binge_group
-    return hints
 
 
 def _format_duration_short(seconds: float) -> str:
@@ -741,39 +868,77 @@ def get_cached_hls_plan(chat_id, msg_ids_str: str) -> dict:
         return {}
 
 
+def extract_hls_diagnostics(plan: dict) -> dict:
+    """Extract normalized codec, HDR, track counts, compatibility flag, and warnings from an hls_plan."""
+    if not plan or not isinstance(plan, dict):
+        return {
+            "vcodec": "",
+            "acodec": "",
+            "hdr": "",
+            "audio_count": 0,
+            "sub_count": 0,
+            "chapter_count": 0,
+            "hls_supported": True,
+            "warning": "",
+        }
+    parts = plan.get("parts") or []
+    first = parts[0] if parts and isinstance(parts[0], dict) else {}
+    vcodec = str(plan.get("vcodec") or first.get("vcodec") or "").strip().lower()
+    acodec = str(plan.get("acodec") or first.get("acodec") or "").strip().lower()
+    hdr = str(plan.get("hdr") or first.get("hdr") or "").strip()
+    audio_tracks = plan.get("audio_tracks") or []
+    subtitle_tracks = plan.get("subtitle_tracks") or []
+    chapters = plan.get("chapters") or []
+
+    raw_supported = plan.get("hls_supported")
+    if raw_supported is None:
+        hls_supported = vcodec not in _UNSUPPORTED_HLS_VCODECS
+    else:
+        hls_supported = bool(raw_supported)
+
+    warning = str(plan.get("warning") or "").strip()
+    if not warning and not hls_supported:
+        codec_label = vcodec.upper() if vcodec else "This video codec"
+        warning = f"MPEG-TS HLS unsupported for {codec_label} — prefer Direct Part stream"
+
+    return {
+        "vcodec": vcodec,
+        "acodec": acodec,
+        "hdr": hdr,
+        "audio_count": len(audio_tracks) if isinstance(audio_tracks, list) else 0,
+        "sub_count": len(subtitle_tracks) if isinstance(subtitle_tracks, list) else 0,
+        "chapter_count": len(chapters) if isinstance(chapters, list) else 0,
+        "hls_supported": hls_supported,
+        "warning": warning,
+    }
+
+
 def format_hls_plan_summary(plan: dict) -> str:
-    """Format duration, codecs, multi-audio track count, subtitles, and chapters from a cached plan."""
+    """Format duration, codecs, HDR, multi-audio track count, subtitles, chapters, and warnings."""
     if not plan or not isinstance(plan, dict):
         return ""
+    diag = extract_hls_diagnostics(plan)
     bits = []
     dur = _format_duration_short(plan.get("total_duration"))
     if dur:
         bits.append(dur)
-    first = (plan.get("parts") or [{}])[0]
-    if isinstance(first, dict):
-        vcodec = (first.get("vcodec") or "").upper()
-        acodec = (first.get("acodec") or "").upper()
-        if vcodec:
-            bits.append(vcodec)
-        if acodec:
-            bits.append(acodec)
-    audio_tracks = plan.get("audio_tracks") or []
-    if isinstance(audio_tracks, list) and len(audio_tracks) > 1:
-        bits.append(f"{len(audio_tracks)} audio")
-    subtitle_tracks = plan.get("subtitle_tracks") or []
-    if isinstance(subtitle_tracks, list) and len(subtitle_tracks) > 0:
-        n_sub = len(subtitle_tracks)
+    if diag["vcodec"]:
+        bits.append(diag["vcodec"].upper())
+    if diag["hdr"]:
+        bits.append(diag["hdr"])
+    if diag["acodec"]:
+        bits.append(diag["acodec"].upper())
+    if diag["audio_count"] > 1:
+        bits.append(f"{diag['audio_count']} audio")
+    if diag["sub_count"] > 0:
+        n_sub = diag["sub_count"]
         bits.append(f"{n_sub} sub" if n_sub == 1 else f"{n_sub} subs")
-    chapters = plan.get("chapters") or []
-    if isinstance(chapters, list) and len(chapters) > 0:
-        n_ch = len(chapters)
+    if diag["chapter_count"] > 0:
+        n_ch = diag["chapter_count"]
         bits.append(f"{n_ch} chapter" if n_ch == 1 else f"{n_ch} chapters")
+    if not diag["hls_supported"]:
+        bits.append("⚠ Direct recommended")
     return " · ".join(bits)
-
-
-def _cached_hls_summary(chat_id, msg_ids_str: str) -> str:
-    """Read already-cached HLS plan metadata without triggering probes or Telegram RPCs."""
-    return format_hls_plan_summary(get_cached_hls_plan(chat_id, msg_ids_str))
 
 
 def _order_split_parts(parts: list) -> list:
@@ -792,7 +957,7 @@ def _order_split_parts(parts: list) -> list:
     part_nums = set()
     for m in deduped:
         fn = get_message_filename(m)
-        base, pnum = parse_split_info(fn)
+        _, pnum = parse_split_info(fn)
         if pnum is None or pnum in part_nums:
             return deduped
         part_nums.add(pnum)
@@ -812,12 +977,14 @@ async def build_streams_for_split(
     actual_key: str,
     res_label: str = "",
     cached_messages=None,
+    entry_filter=None,
 ) -> list:
     """
     Build Stremio stream entries for a multi-part file.
     Raw binary splits (.001/.002, raw chunks, .ts) stitch into one continuous /stream/split/ URL;
     standalone muxed containers (e.g. separate MP4/MKV parts) expose both one combined HLS
-    playlist and every individual part in strict numeric order.
+    playlist and every individual part in strict numeric order (placing Direct Part streams first
+    when cached diagnostics report MPEG-TS incompatibility such as AV1/VP9).
     """
     if not parts:
         return []
@@ -825,10 +992,11 @@ async def build_streams_for_split(
     parts = _order_split_parts(parts)
     qs = stream_qs(actual_key, type_str)
     msg_ids = ",".join(str(m.id) for m in parts)
-    res_tag = _res_tag(res_label)
+    rtag = res_tag(res_label)
     res_score = get_resolution_score(res_label) if res_label else 0
     container_badge = get_container_badge(base_name, _explicit_video_mime(parts[0]))
     container_suffix = f" · {container_badge}" if container_badge else ""
+    preview_url = build_preview_url(chat_id, msg_ids, actual_key)
 
     if base_name.lower().endswith(".zip"):
         try:
@@ -836,24 +1004,31 @@ async def build_streams_for_split(
             video_entries = [e for e in entries if is_video_file(e.filename)]
             out = []
             for entry in video_entries:
+                if entry_filter is not None and not entry_filter(entry.filename):
+                    continue
                 entry_res = parse_video_resolution(entry.filename)
-                entry_tag = _res_tag(entry_res)
+                entry_tag = res_tag(entry_res)
                 entry_cbadge = get_container_badge(entry.filename)
                 entry_csuf = f" · {entry_cbadge}" if entry_cbadge else ""
                 url = f"{Config.ADDON_URL}/stream/zip/{chat_id}/{msg_ids}/{urllib.parse.quote(entry.filename, safe='')}{qs}"
                 subs = await find_subtitles_for_video(entry.filename, api_key=actual_key, cached_messages=cached_messages)
                 sz = int(getattr(entry, "file_size", 0) or 0)
-                out.append({
+                stream_item = {
                     "name": f"▶ TG ZIP Play{entry_tag}",
-                    "title": f"{entry.filename}\n💾 Stream ZIP entry{entry_csuf} | 📦 {format_size(sz)}",
+                    "title": (
+                        f"{entry.filename}\n"
+                        f"💾 Stream ZIP entry{entry_csuf} | 📦 {format_size(sz)}\n"
+                        f"⚠ Non-seekable ZIP stream"
+                    ),
                     "url": url,
                     "subtitles": subs,
-                    "behaviorHints": _behavior_hints(entry.filename, sz),
+                    "behaviorHints": behavior_hints(entry.filename, sz),
                     "_res_score": get_resolution_score(entry_res),
                     "_file_size": sz,
                     "_group_size": sz,
                     "_part_idx": 0,
-                })
+                }
+                out.append(stream_item)
             return out
         except Exception as e:
             if _is_tg_circuit_error(e):
@@ -861,91 +1036,112 @@ async def build_streams_for_split(
             logger.error(f"Failed inspecting split ZIP {base_name}: {e}")
             return []
 
-    total_size = sum(
-        (getattr(m.video or m.document or m.audio, "file_size", 0) or 0)
-        for m in parts
-        if (m.video or m.document or m.audio)
-    )
+    total_size = sum(media_size(m) for m in parts)
     subs = await find_subtitles_for_video(base_name, api_key=actual_key, cached_messages=cached_messages)
 
     if len(parts) > 1 and await is_standalone_container_parts(chat_id, parts):
-        # Each part is its own MP4/MKV container: stitch them via HLS so Stremio
-        # plays the full combined duration continuously with full seeking, and keep
-        # individual parts below as fallback.
         out = []
         total_parts = len(parts)
         hls_plan = get_cached_hls_plan(chat_id, msg_ids)
+        hls_diag = extract_hls_diagnostics(hls_plan)
         hls_meta = format_hls_plan_summary(hls_plan)
-        audio_tracks = hls_plan.get("audio_tracks") or []
+        hls_ok = hls_diag["hls_supported"]
+        warn_line = f"\n⚠ {hls_diag['warning']}" if hls_diag["warning"] else ""
 
+        hls_entries = []
         if hls.is_available():
             hls_url = f"{Config.ADDON_URL}/stream/hls/{chat_id}/{msg_ids}/playlist.m3u8{qs}"
             title_meta = f"🎬 HLS combined ({total_parts} parts){container_suffix}"
             if hls_meta:
                 title_meta += f" · {hls_meta}"
-            out.append({
-                "name": f"▶ TG Play [HLS · {total_parts} Parts]{res_tag}",
-                "title": f"{base_name}\n{title_meta} | 📦 {format_size(total_size)}",
+            warn_tag = " ⚠" if not hls_ok else ""
+            item = {
+                "name": f"▶ TG Play [HLS · {total_parts} Parts]{rtag}{warn_tag}",
+                "title": f"{base_name}\n{title_meta} | 📦 {format_size(total_size)}{warn_line}",
                 "url": hls_url,
                 "subtitles": subs,
-                "behaviorHints": _behavior_hints(base_name, total_size),
+                "behaviorHints": behavior_hints(base_name, total_size),
                 "_res_score": res_score,
                 "_file_size": total_size,
                 "_group_size": total_size,
-                "_part_idx": 0,
-            })
+                "_part_idx": 0 if hls_ok else 900,
+            }
+            if preview_url:
+                item["previewUrl"] = preview_url
+            hls_entries.append(item)
 
-            if isinstance(audio_tracks, list) and len(audio_tracks) > 1:
+            if hls_diag["audio_count"] > 1:
                 master_url = f"{Config.ADDON_URL}/stream/hls/{chat_id}/{msg_ids}/master.m3u8{qs}"
-                master_meta = f"🎧 Multi-Audio HLS ({len(audio_tracks)} tracks · {total_parts} parts){container_suffix}"
+                master_meta = f"🎧 Multi-Audio HLS ({hls_diag['audio_count']} tracks · {total_parts} parts){container_suffix}"
                 if hls_meta:
                     master_meta += f" · {hls_meta}"
-                out.append({
-                    "name": f"▶ TG Play [Multi-Audio HLS · {len(audio_tracks)} Tracks]{res_tag}",
-                    "title": f"{base_name}\n{master_meta} | 📦 {format_size(total_size)}",
+                m_item = {
+                    "name": f"▶ TG Play [Multi-Audio HLS · {hls_diag['audio_count']} Tracks]{rtag}{warn_tag}",
+                    "title": f"{base_name}\n{master_meta} | 📦 {format_size(total_size)}{warn_line}",
                     "url": master_url,
                     "subtitles": subs,
-                    "behaviorHints": _behavior_hints(base_name, total_size),
+                    "behaviorHints": behavior_hints(base_name, total_size),
                     "_res_score": res_score,
                     "_file_size": total_size,
                     "_group_size": total_size,
-                    "_part_idx": 0.5,
-                })
+                    "_part_idx": 0.5 if hls_ok else 901,
+                }
+                if preview_url:
+                    m_item["previewUrl"] = preview_url
+                hls_entries.append(m_item)
 
+        part_entries = []
         binge_group = f"tg-parts-{chat_id}-{msg_ids}"
         hls_note = "" if hls.is_available() else " · Install ffmpeg for combined HLS"
+        rec_note = " · Recommended" if (hls.is_available() and not hls_ok) else ""
         for idx, part_msg in enumerate(parts, start=1):
-            media = part_msg.video or part_msg.document or part_msg.audio
             part_fn = get_message_filename(part_msg)
-            part_size = getattr(media, "file_size", 0) or 0
+            part_size = media_size(part_msg)
             part_cbadge = get_container_badge(part_fn, _explicit_video_mime(part_msg))
             part_csuf = f" · {part_cbadge}" if part_cbadge else ""
             url = f"{Config.ADDON_URL}/stream/file/{chat_id}/{part_msg.id}/{urllib.parse.quote(part_fn, safe='')}{qs}"
-            out.append({
-                "name": f"▶ TG Play (Part {idx}/{total_parts}){res_tag}",
+            p_item = {
+                "name": f"▶ TG Play (Part {idx}/{total_parts}){rtag}",
                 "title": (
-                    f"{part_fn}\n💾 Part {idx} of {total_parts}{part_csuf}{hls_note} | "
+                    f"{part_fn}\n💾 Part {idx} of {total_parts}{part_csuf}{hls_note}{rec_note} | "
                     f"📦 {format_size(part_size)} (total {format_size(total_size)})"
                 ),
                 "url": url,
                 "subtitles": subs,
-                "behaviorHints": _behavior_hints(part_fn, part_size, binge_group=binge_group),
+                "behaviorHints": behavior_hints(part_fn, part_size, binge_group=binge_group),
                 "_res_score": res_score,
                 "_file_size": part_size,
                 "_group_size": total_size,
-                "_part_idx": idx,
-            })
+                "_part_idx": idx if hls_ok else idx * 0.01,
+            }
+            if preview_url:
+                p_item["previewUrl"] = preview_url
+            part_entries.append(p_item)
+
+        if hls_ok:
+            out.extend(hls_entries)
+            out.extend(part_entries)
+        else:
+            out.extend(part_entries)
+            out.extend(hls_entries)
         return out
 
     stream_url = f"{Config.ADDON_URL}/stream/split/{chat_id}/{msg_ids}/{urllib.parse.quote(base_name, safe='')}{qs}"
-    return [{
-        "name": f"▶ TG Play (Split · {len(parts)} Parts){res_tag}",
-        "title": f"{base_name}\n💾 Raw concat ({len(parts)} parts){container_suffix} | 📦 {format_size(total_size)}",
+    raw_item = {
+        "name": f"▶ TG Play (Split · {len(parts)} Parts){rtag}",
+        "title": (
+            f"{base_name}\n"
+            f"💾 Raw binary concat ({len(parts)} parts){container_suffix} | 📦 {format_size(total_size)}\n"
+            f"⚠ Raw concat split · seeking depends on container"
+        ),
         "url": stream_url,
         "subtitles": subs,
-        "behaviorHints": _behavior_hints(base_name, total_size),
+        "behaviorHints": behavior_hints(base_name, total_size),
         "_res_score": res_score,
         "_file_size": total_size,
         "_group_size": total_size,
         "_part_idx": 0,
-    }]
+    }
+    if preview_url:
+        raw_item["previewUrl"] = preview_url
+    return [raw_item]

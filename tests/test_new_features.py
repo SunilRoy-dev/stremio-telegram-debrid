@@ -928,15 +928,21 @@ def test_hls_master_multiaudio_subtitles_chapters_and_stats(tmp_path, isolated_c
                 assert "#EXT-X-MEDIA:TYPE=AUDIO" in mtxt
                 assert "#EXT-X-MEDIA:TYPE=SUBTITLES" in mtxt
                 assert "#EXT-X-STREAM-INF" in mtxt
-                assert "playlist.m3u8?a=" in mtxt
+                audio_lines = [ln for ln in mtxt.splitlines() if ln.startswith("#EXT-X-MEDIA:TYPE=AUDIO")]
+                assert len(audio_lines) == 2
+                def_audio = next(ln for ln in audio_lines if "DEFAULT=YES" in ln)
+                alt_audio = next(ln for ln in audio_lines if "DEFAULT=NO" in ln)
+                assert "URI=" not in def_audio, f"Default audio track must omit URI=: {def_audio}"
+                assert 'URI="audio/1.m3u8' in alt_audio, f"Alt audio track must point to audio/1.m3u8: {alt_audio}"
+                assert "playlist.m3u8?a=0" in mtxt
                 assert "api_key=hls_secret_key" in mtxt
                 assert "no-cache" in r_master.headers.get("cache-control", "").lower()
                 assert r_master.headers.get("x-content-type-options") == "nosniff"
                 assert r_master.headers.get("access-control-allow-origin")
 
-                # Verify v2 plan was replaced with v3
+                # Verify stale v2 plan was replaced with v4
                 stored_plan = cache.cache_get("hls_plan", f"{CHAT_ID}:901,902")
-                assert stored_plan is not None and stored_plan.get("version") == 3
+                assert stored_plan is not None and stored_plan.get("version") == 4
 
                 # ?a=0 vs ?a=1 playlists & segments stay distinct
                 rp0 = await ac.get(f"{base}/playlist.m3u8?a=0&api_key=hls_secret_key")
