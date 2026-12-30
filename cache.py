@@ -193,9 +193,9 @@ _RELEASE_TAG_TOKENS = frozenset({
     "rus", "por", "chi", "ara", "proper", "repack", "extended", "uncut", "unrated",
 })
 _COMPANION_SUB_TAG_RE = re.compile(
-    r"(?:(?:[._\- ]+|\s*[\(\[])(?:eng|en|en-us|en-gb|english|spa|es|es-419|es-es|spanish|fre|fr|fra|fr-fr|french|"
-    r"hin|hi|hi-in|hindi|tam|ta|tel|te|mal|ml|kan|kn|por|pt|pt-br|ger|deu|de|de-de|ita|it|rus|ru|jpn|ja|kor|ko|"
-    r"chi|zho|zh-cn|zh-tw|ara|ar|dut|nld|nl|pol|pl|tur|tr|ind|id|sdh|forced|cc|sub|subtitle|srt|vtt|ass|ssa)[\)\]]?)+$",
+    r"(?<![._\- ])(?:(?:[._\- ]{1,8}[\(\[]?|[\(\[])(?:en-us|en-gb|english|eng|en|es-419|es-es|spanish|spa|es|fr-fr|french|fre|fra|fr|"
+    r"hi-in|hindi|hin|hi|tam|ta|tel|te|mal|ml|kan|kn|pt-br|por|pt|de-de|ger|deu|de|ita|it|rus|ru|jpn|ja|kor|ko|"
+    r"zh-cn|zh-tw|chi|zho|zh|ara|ar|dut|nld|nl|pol|pl|tur|tr|ind|id|subtitle|forced|sdh|sub|cc|srt|vtt|ass|ssa)[\)\]]?){1,12}$",
     re.IGNORECASE,
 )
 _bw_db_cache: dict = {}
@@ -533,13 +533,18 @@ def _backup_corrupt_db(path: str) -> bool:
     return all_moved
 
 
+_opened_db_path: Optional[str] = None
+
+
 def init(db_path: str = None):
-    global conn, DB_PATH, _last_prune_mono, _writes_since_prune, _last_ckpt_mono, _writes_since_ckpt, _overrides_cache, _last_bw_flush_mono
+    global conn, DB_PATH, _opened_db_path, _last_prune_mono, _writes_since_prune, _last_ckpt_mono, _writes_since_ckpt, _overrides_cache, _last_bw_flush_mono
     with _db_lock:
         if conn is not None:
             return
         if db_path:
             DB_PATH = db_path
+        resolved_path = os.path.abspath(DB_PATH)
+        db_path_changed = _opened_db_path is not None and resolved_path != _opened_db_path
         db_dir = os.path.dirname(DB_PATH)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
@@ -562,8 +567,11 @@ def init(db_path: str = None):
         _last_ckpt_mono = now_mono
         _writes_since_ckpt = 0
         _overrides_cache = None
+        _opened_db_path = resolved_path
         with _bw_lock:
             _bw_db_cache.clear()
+            if db_path_changed:
+                _pending_bw_bytes.clear()
             _last_bw_flush_mono = now_mono
         logger.info(f"Persistent cache initialized at {DB_PATH} (fts5={_fts_enabled})")
 
@@ -591,6 +599,8 @@ def close():
             _norm_conn_gen = -1
             _fts_enabled = False
             _overrides_cache = None
+        with _bw_lock:
+            _bw_db_cache.clear()
 
 
 def _maybe_prune_locked(now_wall: float, force: bool = False):
@@ -992,15 +1002,15 @@ def channel_upsert_messages(messages: list) -> int:
             return 0
 
 
-def channel_delete_messages(chat_id, msg_ids: list) -> None:
+def channel_delete_messages(chat_id, msg_ids: list) -> int:
     if conn is None or not msg_ids:
-        return
+        return 0
     try:
         cid_str = str(chat_id)
         params = [(cid_str, int(mid)) for mid in msg_ids]
     except Exception as e:
         logger.debug(f"channel_delete_messages bad input: {e}")
-        return
+        return 0
     with _db_lock:
         try:
             old_rowids = []
@@ -1015,7 +1025,7 @@ def channel_delete_messages(chat_id, msg_ids: list) -> None:
                 "DELETE FROM channel_messages WHERE chat_id=? AND msg_id=?",
                 params,
             )
-            deleted = cur.rowcount or 0
+            deleted = max(0, int(cur.rowcount or 0))
             if _fts_enabled and old_rowids:
                 _fts_delete_rowids_locked(conn, old_rowids)
             if deleted > 0:
@@ -1024,9 +1034,11 @@ def channel_delete_messages(chat_id, msg_ids: list) -> None:
             conn.commit()
             if deleted > 0:
                 _maybe_wal_checkpoint_locked()
+            return deleted
         except Exception as e:
             _safe_rollback_locked()
             logger.debug(f"channel_delete_messages failed: {e}")
+            return 0
 
 
 def channel_get_max_id(chat_id) -> int:
@@ -1390,16 +1402,18 @@ def channel_find_companion_subtitles(base_name: str, chat_id=None, limit: int = 
             if chat_id is not None:
                 where_parts.append("chat_id=?")
                 params.append(str(chat_id))
-            for tok in tokens:
-                where_parts.append("norm_text(COALESCE(file_name,'')) LIKE ? ESCAPE '\\'")
-                params.append(f"%{_escape_like(tok)}%")
             # Include episode token if present so Season 1 subs aren't dropped by LIMIT 200 on large series
             se_tok_m = re.search(r"\b(s\d{1,2}\s*e\d{1,3})\b", query_basis, re.IGNORECASE)
-            if se_tok_m:
-                se_tok = re.sub(r"\s+", "", se_tok_m.group(1).lower())
-                if se_tok not in tokens:
+            se_tok = re.sub(r"\s+", "", se_tok_m.group(1).lower()) if se_tok_m else ""
+            for tok in tokens:
+                if se_tok and tok == se_tok:
+                    where_parts.append("REPLACE(norm_text(COALESCE(file_name,'')), ' ', '') LIKE ? ESCAPE '\\'")
+                else:
                     where_parts.append("norm_text(COALESCE(file_name,'')) LIKE ? ESCAPE '\\'")
-                    params.append(f"%{_escape_like(se_tok)}%")
+                params.append(f"%{_escape_like(tok)}%")
+            if se_tok and se_tok not in tokens:
+                where_parts.append("REPLACE(norm_text(COALESCE(file_name,'')), ' ', '') LIKE ? ESCAPE '\\'")
+                params.append(f"%{_escape_like(se_tok)}%")
             params.append(200)
             rows = conn.execute(
                 f"SELECT chat_id, msg_id, kind, file_name, file_size, mime_type, caption, date, "
@@ -1412,6 +1426,10 @@ def channel_find_companion_subtitles(base_name: str, chat_id=None, limit: int = 
         logger.debug(f"channel_find_companion_subtitles failed: {e}")
         return []
 
+    _se_space_re = re.compile(r"\b(s\d{1,2})\s+(e\d{1,3})\b")
+    exact_cmp = _se_space_re.sub(r"\1\2", exact_norm)
+    split_cmp = _se_space_re.sub(r"\1\2", split_norm)
+
     exact_matches = []
     base_matches = []
     for r in rows:
@@ -1419,16 +1437,21 @@ def channel_find_companion_subtitles(base_name: str, chat_id=None, limit: int = 
         if not fname.lower().endswith((".srt", ".vtt", ".ass", ".ssa", ".sub")):
             continue
         stem = _SUB_EXT_RE.sub("", fname)
-        stem_clean = _COMPANION_SUB_TAG_RE.sub("", stem).strip(" ._-")
-        sub_norm = _norm_text_py(stem_clean)
-        if exact_norm and sub_norm == exact_norm:
+        if len(stem) > 160:
+            stem_clean = (stem[:-160] + _COMPANION_SUB_TAG_RE.sub("", stem[-160:])).strip(" ._-")
+        else:
+            stem_clean = _COMPANION_SUB_TAG_RE.sub("", stem).strip(" ._-")
+        sub_cmp = _se_space_re.sub(r"\1\2", _norm_text_py(stem_clean))
+        if exact_cmp and sub_cmp == exact_cmp:
             exact_matches.append(_row_to_msg_dict(r))
-        elif split_norm and sub_norm == split_norm:
+        elif split_cmp and sub_cmp == split_cmp:
             base_matches.append(_row_to_msg_dict(r))
         else:
             sb, sp = parse_split_info(stem_clean)
-            if sb and sp is not None and exact_norm and _norm_text_py(_VIDEO_EXT_RE.sub("", sb)) == exact_norm:
-                base_matches.append(_row_to_msg_dict(r))
+            if sb and sp is not None and exact_cmp:
+                sb_cmp = _se_space_re.sub(r"\1\2", _norm_text_py(_VIDEO_EXT_RE.sub("", sb)))
+                if sb_cmp == exact_cmp:
+                    base_matches.append(_row_to_msg_dict(r))
     return (exact_matches + base_matches)[:safe_limit]
 
 
@@ -2518,9 +2541,9 @@ def get_monthly_bandwidth(month: str = "") -> dict:
                         (m,),
                     ).fetchone()
                     db_bytes = _safe_nonneg_int(row[0], 0) if row else 0
-                with _bw_lock:
-                    _bw_db_cache[m] = db_bytes
-                    pending_bytes = _safe_nonneg_int(_pending_bw_bytes.get(m, 0), 0)
+                    with _bw_lock:
+                        _bw_db_cache[m] = db_bytes
+                        pending_bytes = _safe_nonneg_int(_pending_bw_bytes.get(m, 0), 0)
             except Exception as e:
                 logger.debug(f"get_monthly_bandwidth failed: {e}")
                 db_bytes = 0
@@ -3810,7 +3833,12 @@ def import_user_data(payload: dict, merge_strategy: str = "newer_wins") -> dict:
     if conn is None:
         raise RuntimeError("Cache database is not initialized")
 
-    use_newer_wins = str(merge_strategy or "newer_wins").strip().lower() != "replace"
+    strategy = str(merge_strategy if merge_strategy is not None else "newer_wins").strip().lower()
+    if strategy == "":
+        strategy = "newer_wins"
+    if strategy not in ("newer_wins", "replace"):
+        raise ValueError("merge_strategy must be 'newer_wins' or 'replace'")
+    use_newer_wins = strategy != "replace"
     with _db_lock:
         try:
             if ov_params:

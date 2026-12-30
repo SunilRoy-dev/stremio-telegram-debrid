@@ -427,23 +427,28 @@ def invalidate_message_caches(chat_id, msg_id: int) -> None:
     if conn is not None and db_lock is not None:
         try:
             with db_lock:
-                to_delete = []
-                for tok in tokens:
-                    like_pat = f"%{_like_escape(tok)}%"
-                    rows = conn.execute(
-                        "SELECT ns, key FROM kv_cache WHERE ns IN ('zip', 'zip_neg') AND key LIKE ? ESCAPE '\\'",
-                        (like_pat,),
-                    ).fetchall()
-                    for ns, key in rows:
-                        parts = [p.strip() for p in str(key).split(",")]
-                        if tok in parts:
-                            to_delete.append((ns, key))
-                if to_delete:
-                    conn.executemany(
-                        "DELETE FROM kv_cache WHERE ns=? AND key=?",
-                        to_delete,
-                    )
-                    conn.commit()
+                try:
+                    to_delete = []
+                    for tok in tokens:
+                        like_pat = f"%{_like_escape(tok)}%"
+                        rows = conn.execute(
+                            "SELECT ns, key FROM kv_cache WHERE ns IN ('zip', 'zip_neg') AND key LIKE ? ESCAPE '\\'",
+                            (like_pat,),
+                        ).fetchall()
+                        for ns, key in rows:
+                            parts = [p.strip() for p in str(key).split(",")]
+                            if tok in parts:
+                                to_delete.append((ns, key))
+                    if to_delete:
+                        conn.executemany(
+                            "DELETE FROM kv_cache WHERE ns=? AND key=?",
+                            to_delete,
+                        )
+                        conn.commit()
+                except Exception:
+                    if callable(getattr(cache, "_safe_rollback_locked", None)):
+                        cache._safe_rollback_locked()
+                    raise
         except Exception as e:
             logger.debug(f"Failed deleting split ZIP cache entries for {chat_val}:{msg_id}: {e}")
 
@@ -483,33 +488,35 @@ async def list_zip_files(client, messages: Union[Message, List[Message]]) -> lis
     if _neg_zip_get(cache_key, current_revs):
         return []
 
+    entry = _zip_list_inflight.get(cache_key)
+    if entry is not None:
+        return await entry.wait()
+
     reader = TelegramSeekableReader(client, msg_list)
     if reader.total_size < 4:
         _neg_zip_set(cache_key, current_revs)
         return []
 
-    first_block = await reader.fetch_block(0, 0)
-    if not first_block:
-        return []
-    if first_block.startswith(b"PK\x07\x08"):
-        logger.warning(f"Spanned ZIP archive (zip -s) is not supported for streaming: {cache_key}")
-        _neg_zip_set(cache_key, current_revs)
-        return []
-    if not first_block.startswith((b"PK\x03\x04", b"PK\x05\x06")):
-        _neg_zip_set(cache_key, current_revs)
-        return []
-
-    loop = asyncio.get_running_loop()
-    if cache_key in _zip_list_inflight:
-        return await _zip_list_inflight[cache_key]
-
-    fut = loop.create_future()
-    _zip_list_inflight[cache_key] = fut
     stop_event = threading.Event()
-    try:
+
+    async def _scan_zip():
+        first_block = await reader.fetch_block(0, 0)
+        if not first_block:
+            return []
+        if first_block.startswith(b"PK\x07\x08"):
+            logger.warning(f"Spanned ZIP archive (zip -s) is not supported for streaming: {cache_key}")
+            _neg_zip_set(cache_key, current_revs)
+            return []
+        if not first_block.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+            _neg_zip_set(cache_key, current_revs)
+            return []
+
+        loop = asyncio.get_running_loop()
         entries, is_definitive = await anyio.to_thread.run_sync(
-            _list_zip_files_sync, reader, loop, stop_event
+            _list_zip_files_sync, reader, loop, stop_event, abandon_on_cancel=True
         )
+        if stop_event.is_set():
+            return []
         if entries:
             cache.cache_set(
                 "zip",
@@ -530,22 +537,39 @@ async def list_zip_files(client, messages: Union[Message, List[Message]]) -> lis
             )
         elif is_definitive and not reader.had_read_error:
             _neg_zip_set(cache_key, current_revs)
-        if not fut.done():
-            fut.set_result(entries)
         return entries
-    except asyncio.CancelledError:
-        stop_event.set()
-        if not fut.done():
-            fut.cancel()
-        raise
-    except Exception as e:
-        stop_event.set()
-        if not fut.done():
-            fut.set_exception(e)
-        raise
-    finally:
-        stop_event.set()
-        _zip_list_inflight.pop(cache_key, None)
+
+    class _ZipListWaiter:
+        def __init__(self):
+            self.waiters = 0
+            self.task = asyncio.create_task(_scan_zip())
+            self.task.add_done_callback(self._on_done)
+
+        def _on_done(self, task: asyncio.Task):
+            stop_event.set()
+            if _zip_list_inflight.get(cache_key) is self:
+                _zip_list_inflight.pop(cache_key, None)
+            if not task.cancelled():
+                try:
+                    task.exception()
+                except Exception:
+                    pass
+
+        async def wait(self) -> list:
+            self.waiters += 1
+            try:
+                return await asyncio.shield(self.task)
+            finally:
+                self.waiters -= 1
+                if self.waiters <= 0 and not self.task.done():
+                    stop_event.set()
+                    self.task.cancel()
+                    if _zip_list_inflight.get(cache_key) is self:
+                        _zip_list_inflight.pop(cache_key, None)
+
+    waiter = _ZipListWaiter()
+    _zip_list_inflight[cache_key] = waiter
+    return await waiter.wait()
 
 
 async def get_zip_entry_data_offset(reader: TelegramSeekableReader, header_offset: int) -> int:
@@ -556,7 +580,10 @@ async def get_zip_entry_data_offset(reader: TelegramSeekableReader, header_offse
         raise ValueError("Invalid ZIP local header")
     filename_len = int.from_bytes(header[26:28], "little")
     extra_len = int.from_bytes(header[28:30], "little")
-    return header_offset + 30 + filename_len + extra_len
+    data_offset = header_offset + 30 + filename_len + extra_len
+    if data_offset > reader.total_size:
+        raise ValueError("ZIP entry data offset exceeds archive size")
+    return data_offset
 
 
 async def zip_compressed_generator(

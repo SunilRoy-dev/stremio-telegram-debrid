@@ -74,7 +74,7 @@ services:
       - key: MEMORY_MODE
         value: "auto" # auto | low | standard (use "low" for 512 MB free tier)
       - key: HLS_SEGMENT_TYPE
-        value: "ts" # ts (default MPEG-TS) | fmp4 (opt-in fragmented MP4 for AV1/VP9/HDR HLS)
+        value: "ts" # Keep ts (default MPEG-TS); fmp4 is experimental / not yet ready for playback
       - key: ENABLE_ANIME_KITSU
         value: "false" # Optional anime metadata lookup via Kitsu (off by default)
       - key: PREFERRED_SUB_LANG

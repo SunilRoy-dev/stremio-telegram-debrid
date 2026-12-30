@@ -4,13 +4,16 @@ services:
     container_name: tg-stremio-addon
     init: true
     ports:
-      - "7860:7860"
+      # Bind to localhost by default so port 7860 isn't exposed on 0.0.0.0 (bypassing ufw).
+      # Change to "7860:7860" only if connecting directly without a reverse proxy/tunnel.
+      - "127.0.0.1:7860:7860"
     env_file:
       - path: .env
         required: false
     environment:
       - DATA_DIR=/app/data
       - MEMORY_MODE=${MEMORY_MODE:-auto}
+      # Keep "ts"; "fmp4" is experimental / not yet ready for playback
       - HLS_SEGMENT_TYPE=${HLS_SEGMENT_TYPE:-ts}
       - ENABLE_ANIME_KITSU=${ENABLE_ANIME_KITSU:-false}
       - PREFERRED_SUB_LANG=${PREFERRED_SUB_LANG:-}

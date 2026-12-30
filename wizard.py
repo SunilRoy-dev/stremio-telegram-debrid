@@ -93,8 +93,10 @@ _global_login_failures: list[float] = []
 _on_reconfigure: Optional[Callable] = None
 _save_lock = asyncio.Lock()
 _test_lock = asyncio.Lock()
+_rclone_test_lock = asyncio.Lock()
 _resync_lock = asyncio.Lock()
 _last_test_at = 0.0
+_last_rclone_test_at = 0.0
 _last_reconfigure_at = 0.0
 _setup_token_log_lock = threading.Lock()
 _logged_setup_token_id: Optional[tuple[str, str]] = None
@@ -1531,8 +1533,8 @@ def _render_wizard(
     )
     dep_mode_choices = (
         ("auto", "Auto (detect from ADDON_URL)"),
-        ("local_tunnel", "Local PC + Free Cloudflare Tunnel (cloudflared)"),
-        ("cloud_vps", "24/7 Cloud VPS + Free Cloudflare Tunnel (Oracle Free / VPS)"),
+        ("local_tunnel", "Local PC + Cloudflare Tunnel (cloudflared)"),
+        ("cloud_vps", "24/7 Cloud VPS + Cloudflare Tunnel (Oracle Free / VPS)"),
         ("cloud_worker", "Cloud Host + Self-Hosted Cloudflare Worker (HTTP Proxy)"),
         ("cloud_worker_mtproto", "24/7 Cloudflare Workers Paid ($5/mo) — Direct MTProto Edge (0 Render BW)"),
     )
@@ -1899,7 +1901,7 @@ def _render_wizard(
 
         <h3 class="us-subhead">Deployment &amp; Streaming Mode (Cloud or Local)</h3>
         <div class="alert info" style="margin-top:8px;">
-            Choose how you host this addon: <strong>Local PC + Free Cloudflare Tunnel</strong> (<code>deployment/cloudflare-tunnel/</code>), <strong>24/7 Cloud VPS + Free Cloudflare Tunnel</strong> (<code>deployment/oracle-vps/</code>, PC stays off), or <strong>Cloud Host + Self-Hosted Cloudflare Worker</strong> (<code>deployment/cloudflare/</code>). Note: <code>deployment/cloudflare-mtproto/</code> is a config/architecture template only (no bundled Worker JS).
+            Choose how you host this addon: <strong>Local PC + Cloudflare Tunnel</strong> (<code>deployment/cloudflare-tunnel/</code>), <strong>24/7 Cloud VPS + Cloudflare Tunnel</strong> (<code>deployment/oracle-vps/</code>, PC stays off), or <strong>Cloud Host + Self-Hosted Cloudflare Worker</strong> (<code>deployment/cloudflare/</code>). Note: <code>deployment/cloudflare-mtproto/</code> is a config/architecture template only (no bundled Worker JS). <strong>Cloudflare plan note:</strong> Cloudflare&apos;s CDN terms require qualifying Paid Services (such as Workers Paid at $5/mo, Stream, or Enterprise) to serve video and large files, even with caching turned off. For a free setup with no Cloudflare video restrictions, use direct HTTPS (Caddy/Traefik + Let&apos;s Encrypt) or Tailscale/WireGuard.
         </div>
         <div class="grid">
             <div class="field">
@@ -1920,7 +1922,7 @@ def _render_wizard(
 
         <h3 class="us-subhead">Self-Hosted Cloudflare Streaming Proxy (Optional)</h3>
         <div class="alert info" style="margin-top:8px;">
-            Deploy our own <code>deployment/cloudflare/worker.js</code> to your Cloudflare account for faster edge routing and HMAC-signed expiring links. Never send your Telegram session string or bot token to any third-party Worker.
+            Deploy our own <code>deployment/cloudflare/worker.js</code> to your Cloudflare account for faster edge routing and HMAC-signed expiring links. Never send your Telegram session string or bot token to any third-party Worker. <strong>Paid plan note:</strong> Turning off caching does not exempt video from Cloudflare&apos;s CDN terms; heavy video streaming requires qualifying Paid Services (e.g. Workers Paid starting at $5/mo — no extra egress fee, 10M req/mo included).
         </div>
         <div class="grid">
             <div class="field">
@@ -1961,9 +1963,12 @@ def _render_wizard(
         <div class="grid">
             {_field("GDRIVE_RCLONE_TTL", "Index cache TTL (seconds)", values, "300", input_type="number", min_val="30", max_val="86400", step="30",
                     hint="How long to cache the rclone directory index before refreshing (30–86400s, default 300).")}
-            <div class="field" style="display:flex;align-items:flex-end;gap:10px;padding-bottom:18px;">
-                <button type="button" class="btn secondary btn-sm" id="btnTestRclone">Test rclone connection</button>
-                <span id="rcloneTestResult" class="test-result"></span>
+            <div class="field" style="display:flex;flex-direction:column;justify-content:flex-end;gap:4px;padding-bottom:18px;">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <button type="button" class="btn secondary btn-sm" id="btnTestRclone">Test rclone connection</button>
+                    <span id="rcloneTestResult" class="test-result"></span>
+                </div>
+                <div class="hint">Tests the saved rclone URL (click Save &amp; apply first after changes).</div>
             </div>
         </div>
     </details>
@@ -3270,7 +3275,23 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                         showManifestUrl(j.manifest_url);
                         const pfBox = document.getElementById('profileLinksBox');
                         if (pfBox) {
-                            pfBox.dataset.baseUrl = j.manifest_url.replace(/\/[^/]*\/manifest\.json$/, '').replace(/\/manifest\.json$/, '');
+                            if (j.base_url) {
+                                pfBox.dataset.baseUrl = String(j.base_url).replace(/\/+$/, '');
+                            } else {
+                                try {
+                                    const u = new URL(j.manifest_url);
+                                    let p = u.pathname || '';
+                                    if (p.endsWith('/manifest.json')) {
+                                        p = p.slice(0, -'/manifest.json'.length);
+                                        const segs = p.split('/').filter(Boolean);
+                                        if (segs.length > 0 && document.getElementById('f_API_KEY')?.dataset?.hadValue === '1') {
+                                            segs.pop();
+                                        }
+                                        p = segs.length ? ('/' + segs.join('/')) : '';
+                                    }
+                                    pfBox.dataset.baseUrl = u.origin + p;
+                                } catch (_) {}
+                            }
                         }
                         updateProfileLinks();
                     }
@@ -4512,7 +4533,12 @@ async def configure_save(request: Request):
         else:
             note = "Config saved and applied immediately (Telegram client restart not needed)."
 
-        payload = {"ok": True, "note": note, "manifest_url": _build_manifest_url(request)}
+        payload = {
+            "ok": True,
+            "note": note,
+            "base_url": _build_base_url(request),
+            "manifest_url": _build_manifest_url(request),
+        }
         new_token = None
         if pw_changed:
             _clear_all_sessions()
@@ -5813,6 +5839,7 @@ async def configure_import(request: Request):
 
 @router.post("/configure/test-rclone")
 async def configure_test_rclone(request: Request):
+    global _last_rclone_test_at
     _check_wizard_enabled()
     if _is_form_content_type(request):
         return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
@@ -5821,14 +5848,35 @@ async def configure_test_rclone(request: Request):
     csrf_err = _check_csrf(request)
     if csrf_err is not None:
         return csrf_err
-    try:
-        import gdrive as _gdrive_mod
-        res = await _gdrive_mod.gdrive_client.test_connection()
-        return _apply_security_headers(JSONResponse(res, status_code=200 if res.get("ok") else 502))
-    except Exception as e:
+    if _rclone_test_lock.locked():
         return _apply_security_headers(
-            JSONResponse({"ok": False, "detail": _sanitize_error(e)}, status_code=500)
+            JSONResponse(
+                {"ok": False, "detail": "An rclone connection test is already running. Please wait."},
+                status_code=429,
+                headers={"Retry-After": "5"},
+            )
         )
+    now = time.monotonic()
+    elapsed = now - _last_rclone_test_at
+    if _last_rclone_test_at > 0 and elapsed < TEST_COOLDOWN_SEC:
+        wait_s = max(1, int(TEST_COOLDOWN_SEC - elapsed) + 1)
+        return _apply_security_headers(
+            JSONResponse(
+                {"ok": False, "detail": f"Please wait {wait_s}s before testing again."},
+                status_code=429,
+                headers={"Retry-After": str(wait_s)},
+            )
+        )
+    async with _rclone_test_lock:
+        _last_rclone_test_at = time.monotonic()
+        try:
+            import gdrive as _gdrive_mod
+            res = await _gdrive_mod.gdrive_client.test_connection()
+            return _apply_security_headers(JSONResponse(res, status_code=200 if res.get("ok") else 502))
+        except Exception as e:
+            return _apply_security_headers(
+                JSONResponse({"ok": False, "detail": _sanitize_error(e)}, status_code=500)
+            )
 
 
 def _get_channel_display_items() -> list[dict]:

@@ -9,10 +9,13 @@ This folder contains an optional, self-hosted Cloudflare Worker (`worker.js`) th
 - Only forwards `/stream/file/`, `/stream/split/`, `/stream/zip/`, `/stream/subtitle/`, `/stream/hls/`, `/stream/gdrive/`, and `/stream/gdrive-sub/`. Admin, config, manifest, and status routes are blocked (`403`).
 - **Never shares your Telegram login or session with Cloudflare.** Your Telegram credentials stay strictly on your own origin server.
 
-## Important note about traffic and caching
+## Important note about traffic, caching, and Cloudflare plans
 
 - Video bytes **still flow through your origin server** to the Worker and then to your player.
-- Caching is explicitly disabled (`cacheTtl: 0`, `cacheEverything: false`, and `Cache-Control: no-store`) so media bytes are **never** cached on Cloudflare's CDN, keeping usage aligned with Cloudflare CDN terms.
+- Caching is explicitly disabled (`cacheTtl: 0`, `cacheEverything: false`, and `Cache-Control: no-store`) so media bytes are **never** stored on Cloudflare's cache.
+- **Paid plan & CDN terms note:** Disabling caching alone does **not** exempt video streaming from Cloudflare's CDN rules. Under Cloudflare's [Service-Specific Terms — Content Delivery Network (Free, Pro, or Business)](https://www.cloudflare.com/service-specific-terms-application-services/), serving video and other large files through the CDN requires either an **Enterprise** plan or qualifying **Paid Services** (such as Developer Platform / **Workers Paid**, **R2**, **Images**, or **Stream**), or Cloudflare may limit or disable CDN access (with reasonable effort to give notice).
+  - **Workers Paid (starts at \$5 USD/month):** 10M requests/month included (+\$0.30/million), 30M CPU ms/month included (+\$0.02/million), up to 5 min CPU per request (default 30s), and **no additional charge for data transfer (egress) or bandwidth**. Other products like Durable Objects, R2, or Stream are billed separately if used.
+  - **Want a completely free setup without Cloudflare video restrictions?** Point Stremio/Nuvio directly at your server over HTTPS (for example Caddy, Traefik, or Nginx + Let's Encrypt) or use a private VPN like Tailscale or WireGuard.
 
 ## 3-Step Setup
 

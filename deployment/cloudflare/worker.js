@@ -11,7 +11,7 @@
  *   ALLOWED_ORIGIN   - CORS Access-Control-Allow-Origin value (defaults to "*")
  *
  * Security & privacy notes:
- * - Only forwards /stream/{file,split,zip,subtitle,hls}/ requests.
+ * - Only forwards /stream/{file,split,zip,subtitle,hls,gdrive,gdrive-sub}/ requests.
  * - Never holds Telegram credentials or session strings.
  * - Never caches media bytes on Cloudflare edge storage (Cache-Control: no-store).
  * - Streams response bodies directly without buffering video data in Worker memory.
@@ -36,6 +36,7 @@ const PASSTHROUGH_RESPONSE_HEADERS = [
   "etag",
   "last-modified",
   "retry-after",
+  "x-subtitle-encoding",
 ];
 const EXP_RE = /^\d{1,12}$/;
 const SIG_RE = /^[0-9a-f]{32}$/i;
@@ -55,7 +56,7 @@ function buildBaseHeaders(allowedOrigin) {
   headers.set("Access-Control-Allow-Headers", "Range, If-Range, Content-Type");
   headers.set(
     "Access-Control-Expose-Headers",
-    "Content-Length, Content-Range, Accept-Ranges, Content-Type"
+    "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Subtitle-Encoding"
   );
   headers.set("Cache-Control", "no-store");
   headers.set("Pragma", "no-cache");
@@ -108,7 +109,7 @@ function hasUnsafePath(rawPathname) {
   }
 
   let candidate = rawPathname;
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass <= 3; pass++) {
     if (CTRL_RE.test(candidate) || candidate.includes("\\")) {
       return true;
     }
@@ -118,7 +119,7 @@ function hasUnsafePath(rawPathname) {
         return true;
       }
     }
-    if (pass === 2) break;
+    if (pass === 3) break;
     let decoded;
     try {
       decoded = decodeURIComponent(candidate);
@@ -146,11 +147,28 @@ function parseSignPrefix(rawPathname) {
   if (!chatId || !itemIds || rest.join("/").length === 0) {
     return null;
   }
-  // Reject encoded path separators inside the signed prefix segments.
+  // Reject encoded path separators, traversal, or control chars inside signed prefix segments (up to 3 decode passes).
   for (const seg of [chatId, itemIds]) {
-    const lower = seg.toLowerCase();
-    if (lower.includes("%2f") || lower.includes("%5c") || seg === "." || seg === "..") {
-      return null;
+    let candidate = seg;
+    for (let pass = 0; pass <= 3; pass++) {
+      if (
+        candidate.includes("/") ||
+        candidate.includes("\\") ||
+        candidate === "." ||
+        candidate === ".." ||
+        /[\x00-\x1f\x7f]/.test(candidate)
+      ) {
+        return null;
+      }
+      if (pass === 3) break;
+      let decoded;
+      try {
+        decoded = decodeURIComponent(candidate);
+      } catch {
+        return null;
+      }
+      if (decoded === candidate) break;
+      candidate = decoded;
     }
   }
   return `/${root}/${kind}/${chatId}/${itemIds}`;
@@ -234,6 +252,8 @@ function appendSignedParams(rawUri, expStr, sigLower, originUrl, requestOrigin) 
       if (!sameHost) {
         return rawUri;
       }
+      candidate.username = "";
+      candidate.password = "";
       if (candidate.origin === originUrl.origin && requestOrigin) {
         const reqOriginUrl = new URL(requestOrigin);
         candidate.protocol = reqOriginUrl.protocol;
@@ -392,11 +412,20 @@ export default {
       }
     }
 
+    const contentLengthHeader = upstream.headers.get("content-length");
+    const contentLength = contentLengthHeader !== null ? Number(contentLengthHeader) : NaN;
+    const exceedsPlaylistLimit =
+      Number.isFinite(contentLength) && contentLength > 10 * 1024 * 1024;
     const contentType = (upstream.headers.get("content-type") || "").toLowerCase();
     const isM3u8 =
       url.pathname.toLowerCase().endsWith(".m3u8") || contentType.includes("mpegurl");
 
-    if (isM3u8 && upstream.ok) {
+    if (
+      url.pathname.startsWith("/stream/hls/") &&
+      isM3u8 &&
+      upstream.status === 200 &&
+      !exceedsPlaylistLimit
+    ) {
       respHeaders.delete("content-length");
       if (request.method === "HEAD") {
         return new Response(null, {

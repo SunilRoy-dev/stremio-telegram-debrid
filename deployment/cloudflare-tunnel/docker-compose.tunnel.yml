@@ -1,4 +1,4 @@
-# Free & Safe Cloudflare Tunnel overlay for stremio-telegram-debrid
+# Cloudflare Tunnel overlay for stremio-telegram-debrid
 # Usage:
 #   docker compose -f docker-compose.yml -f deployment/cloudflare-tunnel/docker-compose.tunnel.yml up -d
 #

@@ -455,21 +455,50 @@ def _cf_sign_prefix(path: str) -> str:
     Extract the 4-segment HMAC signing prefix for supported /stream/{kind}/{chat}/{ids}/... paths.
     Matches deployment/cloudflare/worker.js byte-for-byte.
     """
-    if not isinstance(path, str) or not path or not path.startswith("/"):
+    if not isinstance(path, str) or not path or not path.startswith("/") or path.startswith("//"):
         return ""
-    if "\\" in path or "\x00" in path:
+    if "\\" in path or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
         return ""
-    raw_segs = path.split("/")
-    for seg in raw_segs:
+    lower_raw = path.lower()
+    if "%00" in lower_raw or "%5c" in lower_raw:
+        return ""
+    if any(seg in (".", "..") for seg in path.split("/")):
+        return ""
+    candidate = path
+    for _ in range(3):
+        decoded = urllib.parse.unquote(candidate)
+        if "\\" in decoded or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded):
+            return ""
+        if any(seg in (".", "..") for seg in decoded.split("/")):
+            return ""
+        if decoded == candidate:
+            break
+        candidate = decoded
+    raw_segs = path[1:].split("/")
+    if len(raw_segs) < 5:
+        return ""
+    root, kind, seg2, seg3, *rest = raw_segs
+    if root != "stream" or kind not in _CF_STREAM_KINDS:
+        return ""
+    if not seg2 or not seg3 or not "/".join(rest):
+        return ""
+    for seg in (root, kind, seg2, seg3):
         if seg in (".", ".."):
             return ""
-        dec = urllib.parse.unquote(seg)
-        if dec in (".", "..") or "\\" in dec or "\x00" in dec:
-            return ""
-    parts = [s for s in raw_segs if s]
-    if len(parts) < 4 or parts[0] != "stream" or parts[1] not in _CF_STREAM_KINDS:
-        return ""
-    return "/" + "/".join(parts[:4])
+        seg_cur = seg
+        for _ in range(3):
+            seg_dec = urllib.parse.unquote(seg_cur)
+            if (
+                "/" in seg_dec
+                or "\\" in seg_dec
+                or seg_dec in (".", "..")
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in seg_dec)
+            ):
+                return ""
+            if seg_dec == seg_cur:
+                break
+            seg_cur = seg_dec
+    return f"/{root}/{kind}/{seg2}/{seg3}"
 
 
 def sign_cf_stream_url(raw_url: str, ttl_hours: int = None) -> str:
@@ -572,6 +601,7 @@ def apply_cf_stream_mode(streams: list) -> list:
             cf_item["subtitles"] = signed_subs
 
         if mode == "cloudflare":
+            cf_item.pop("previewUrl", None)
             if cf_url not in seen_urls:
                 seen_urls.add(cf_url)
                 out.append(cf_item)
@@ -1399,6 +1429,15 @@ async def build_streams_for_split(
             video_entries = [e for e in entries if is_video_file(e.filename)]
             out = []
             for entry in video_entries:
+                entry_name = str(entry.filename or "")
+                if (
+                    not entry_name
+                    or entry_name.startswith("/")
+                    or "\\" in entry_name
+                    or "\x00" in entry_name
+                    or any(seg in (".", "..") for seg in entry_name.split("/"))
+                ):
+                    continue
                 if entry_filter is not None and not entry_filter(entry.filename):
                     continue
                 entry_res = parse_video_resolution(entry.filename)
@@ -1407,7 +1446,7 @@ async def build_streams_for_split(
                 entry_csuf = f" · {entry_cbadge}" if entry_cbadge else ""
                 from config import get_effective_addon_url
                 eff_base = get_effective_addon_url()
-                url = f"{eff_base}/stream/zip/{chat_id}/{msg_ids}/{urllib.parse.quote(entry.filename, safe='/')}{qs}"
+                url = f"{eff_base}/stream/zip/{chat_id}/{msg_ids}/{urllib.parse.quote(entry.filename, safe='')}{qs}"
                 subs = await find_subtitles_for_video(entry.filename, api_key=actual_key, cached_messages=cached_messages)
                 sz = int(getattr(entry, "file_size", 0) or 0)
                 stream_item = {

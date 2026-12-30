@@ -230,7 +230,6 @@ class VideoMatcher:
             elif abs_episode is not None and (
                 (1, abs_episode) in se_list
                 or (not se_file_list and parse_absolute_episode(clean_fn) == abs_episode)
-                or (se_file_list and parse_absolute_episode(clean_fn) == abs_episode)
             ):
                 # Anime/long-running standalone numbers like "- 25v2" parse as (1, 25); accept via abs_episode mapping
                 score += 20

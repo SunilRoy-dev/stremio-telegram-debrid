@@ -745,6 +745,12 @@ async def _enrich_tmdb(title: str, mtype: str, year, language: str, include_imdb
             f"https://api.themoviedb.org/3/search/{endpoint}",
             params=retry_params,
         )
+        if r_status in (401, 403):
+            return {}, "auth"
+        if r_status == 0 and _provider_cooldown_remaining("tmdb") > 0 and _provider_cooldown_kind.get("tmdb") == "auth":
+            return {}, "auth"
+        if r_status != 404 and (r_status != 200 or r_data is None):
+            return {}, "transient"
         if r_status == 200 and r_data:
             results = r_data.get("results") or []
     if not results:
@@ -1658,7 +1664,7 @@ async def _get_tvdb_token(force_refresh: bool = False, failed_token: str = "") -
             _tvdb_token_cache["token"] = ""
             _tvdb_token_cache["expires"] = 0.0
 
-    sf_key = f"tvdb_token:{cred_hash}" + (":refresh" if force_refresh else "")
+    sf_key = f"tvdb_token:{cred_hash}"
 
     async def _fetch_token() -> str:
         if not tvdb_enabled():
@@ -1922,6 +1928,12 @@ async def _enrich_tvdb_search(query: str, media_type: str = "series", year=None)
     if (not isinstance(results, list) or not results) and "year" in params:
         retry_params = {k: v for k, v in params.items() if k != "year"}
         r_status, r_data = await _tvdb_get_json("/search", params=retry_params)
+        if r_status in (401, 403):
+            return {}, "auth"
+        if r_status == 0 and _provider_cooldown_remaining("tvdb") > 0 and _provider_cooldown_kind.get("tvdb") == "auth":
+            return {}, "auth"
+        if r_status != 404 and (r_status != 200 or not isinstance(r_data, dict)):
+            return {}, "transient"
         if r_status == 200 and isinstance(r_data, dict):
             results = r_data.get("data") or []
     if not isinstance(results, list) or not results:

@@ -72,6 +72,7 @@ _sessions_lock: Optional[asyncio.Lock] = None
 _reaper_task: Optional[asyncio.Task] = None
 _temp_dirs_created = set()
 _active_procs = set()
+_fmp4_warned = False
 
 
 def _cfg_int(method_name: str, default: int, min_val: int = 1) -> int:
@@ -283,6 +284,47 @@ def _consume_future_exception(fut: asyncio.Future):
             fut.exception()
         except Exception:
             pass
+
+
+class _SharedInflight:
+    """Ref-counted shared task so cancelling one waiter does not cancel other waiters."""
+
+    def __init__(self, registry: dict, key, coro):
+        self.registry = registry
+        self.key = key
+        self.waiters = 0
+        self.task = asyncio.create_task(coro)
+        self.task.add_done_callback(self._on_done)
+
+    def _on_done(self, task: asyncio.Task):
+        if self.registry.get(self.key) is self:
+            self.registry.pop(self.key, None)
+        _consume_future_exception(task)
+
+    async def wait(self):
+        self.waiters += 1
+        try:
+            return await asyncio.shield(self.task)
+        finally:
+            self.waiters -= 1
+            if self.waiters <= 0 and not self.task.done():
+                self.task.cancel()
+                if self.registry.get(self.key) is self:
+                    self.registry.pop(self.key, None)
+
+
+def _effective_hls_segment_type() -> str:
+    global _fmp4_warned
+    raw = str(getattr(Config, "HLS_SEGMENT_TYPE", "ts") or "ts").strip().lower()
+    if raw == "fmp4":
+        if not _fmp4_warned:
+            _fmp4_warned = True
+            logger.warning(
+                "HLS_SEGMENT_TYPE=fmp4 is not yet supported for playlist generation "
+                "(missing init.mp4 / #EXT-X-MAP); falling back to MPEG-TS ('ts')."
+            )
+        return "ts"
+    return "ts"
 
 
 def _raise_tg_error(exc: Exception):
@@ -1311,43 +1353,48 @@ def _invalidate_hls_entries(
     if conn is not None and db_lock is not None:
         try:
             with db_lock:
-                if exact_msg_ids is not None:
-                    sub_prefix = f"{_like_escape(f'{chat_val}:{exact_msg_ids}:')}%"
-                    conn.execute(
-                        "DELETE FROM kv_cache WHERE ns='hls_sub' AND key LIKE ? ESCAPE '\\'",
-                        (sub_prefix,),
-                    )
-                    conn.commit()
-                else:
-                    to_delete_plan = []
-                    to_delete_sub = []
-                    for ck in chat_keys:
-                        prefix = f"{_like_escape(ck)}:%"
-                        for (key,) in conn.execute(
-                            "SELECT key FROM kv_cache WHERE ns='hls_plan' AND key LIKE ? ESCAPE '\\'",
-                            (prefix,),
-                        ).fetchall():
-                            if ":" in key and _matches(key.split(":", 1)[1]):
-                                to_delete_plan.append((key,))
-                        for (key,) in conn.execute(
-                            "SELECT key FROM kv_cache WHERE ns='hls_sub' AND key LIKE ? ESCAPE '\\'",
-                            (prefix,),
-                        ).fetchall():
-                            parts = key.split(":", 2)
-                            if len(parts) >= 2 and _matches(parts[1]):
-                                to_delete_sub.append((key,))
-                    if to_delete_plan:
-                        conn.executemany(
-                            "DELETE FROM kv_cache WHERE ns='hls_plan' AND key=?",
-                            to_delete_plan,
+                try:
+                    if exact_msg_ids is not None:
+                        sub_prefix = f"{_like_escape(f'{chat_val}:{exact_msg_ids}:')}%"
+                        conn.execute(
+                            "DELETE FROM kv_cache WHERE ns='hls_sub' AND key LIKE ? ESCAPE '\\'",
+                            (sub_prefix,),
                         )
-                    if to_delete_sub:
-                        conn.executemany(
-                            "DELETE FROM kv_cache WHERE ns='hls_sub' AND key=?",
-                            to_delete_sub,
-                        )
-                    if to_delete_plan or to_delete_sub:
                         conn.commit()
+                    else:
+                        to_delete_plan = []
+                        to_delete_sub = []
+                        for ck in chat_keys:
+                            prefix = f"{_like_escape(ck)}:%"
+                            for (key,) in conn.execute(
+                                "SELECT key FROM kv_cache WHERE ns='hls_plan' AND key LIKE ? ESCAPE '\\'",
+                                (prefix,),
+                            ).fetchall():
+                                if ":" in key and _matches(key.split(":", 1)[1]):
+                                    to_delete_plan.append((key,))
+                            for (key,) in conn.execute(
+                                "SELECT key FROM kv_cache WHERE ns='hls_sub' AND key LIKE ? ESCAPE '\\'",
+                                (prefix,),
+                            ).fetchall():
+                                parts = key.split(":", 2)
+                                if len(parts) >= 2 and _matches(parts[1]):
+                                    to_delete_sub.append((key,))
+                        if to_delete_plan:
+                            conn.executemany(
+                                "DELETE FROM kv_cache WHERE ns='hls_plan' AND key=?",
+                                to_delete_plan,
+                            )
+                        if to_delete_sub:
+                            conn.executemany(
+                                "DELETE FROM kv_cache WHERE ns='hls_sub' AND key=?",
+                                to_delete_sub,
+                            )
+                        if to_delete_plan or to_delete_sub:
+                            conn.commit()
+                except Exception:
+                    if callable(getattr(cache, "_safe_rollback_locked", None)):
+                        cache._safe_rollback_locked()
+                    raise
         except Exception as e:
             logger.debug(f"Failed deleting stale hls_plan/hls_sub entries for {chat_val}: {e}")
 
@@ -1625,34 +1672,25 @@ async def get_hls_plan(chat_id, msg_ids_str: str, local_base: str) -> dict:
     chat_val = _to_int_chat(chat_id)
     canonical_ids = _canonical_msg_ids(msg_ids_str) or msg_ids_str
     cache_key = f"{chat_val}:{canonical_ids}"
+    eff_seg_type = _effective_hls_segment_type()
     cached = cache.cache_get("hls_plan", cache_key)
     if cached and cached.get("version") == _PLAN_VERSION:
-        if _plan_matches_live_cache(chat_val, cached):
+        cached_seg_type = str(cached.get("hls_segment_type") or "ts").strip().lower()
+        if cached_seg_type == eff_seg_type and _plan_matches_live_cache(chat_val, cached):
             return cached
         _drop_plan_caches(chat_id, canonical_ids)
 
-    if cache_key in _plan_inflight:
-        return await _plan_inflight[cache_key]
+    entry = _plan_inflight.get(cache_key)
+    if entry is not None:
+        return await entry.wait()
 
-    loop = asyncio.get_running_loop()
-    fut = loop.create_future()
-    fut.add_done_callback(_consume_future_exception)
-    _plan_inflight[cache_key] = fut
-    try:
-        plan = await _build_hls_plan(chat_id, chat_val, canonical_ids, cache_key, local_base)
-        if not fut.done():
-            fut.set_result(plan)
-        return plan
-    except asyncio.CancelledError:
-        if not fut.done():
-            fut.cancel()
-        raise
-    except Exception as e:
-        if not fut.done():
-            fut.set_exception(e)
-        raise
-    finally:
-        _plan_inflight.pop(cache_key, None)
+    entry = _SharedInflight(
+        _plan_inflight,
+        cache_key,
+        _build_hls_plan(chat_id, chat_val, canonical_ids, cache_key, local_base),
+    )
+    _plan_inflight[cache_key] = entry
+    return await entry.wait()
 
 
 async def _build_hls_plan(chat_id, chat_val, msg_ids_str: str, cache_key: str, local_base: str) -> dict:
@@ -1944,7 +1982,7 @@ async def _build_hls_plan(chat_id, chat_val, msg_ids_str: str, cache_key: str, l
 
     primary_vstream = next((v for v in part_vstreams_all if v), None)
     vcodecs = {p["vcodec"] for p in parts_plan if p.get("vcodec")}
-    seg_type = str(getattr(Config, "HLS_SEGMENT_TYPE", "ts") or "ts").strip().lower()
+    seg_type = _effective_hls_segment_type()
     use_fmp4 = seg_type == "fmp4"
     allowed_v = _SUPPORTED_FMP4_VIDEO_CODECS if use_fmp4 else _SUPPORTED_TS_VIDEO_CODECS
     unsupported_v = sorted(vc for vc in vcodecs if vc not in allowed_v)
@@ -1958,7 +1996,7 @@ async def _build_hls_plan(chat_id, chat_val, msg_ids_str: str, cache_key: str, l
         if use_fmp4:
             warning = f"Video codec ({', '.join(unsupported_v)}) is not supported in HLS; use Direct Part playback"
         else:
-            warning = "AV1/VP9 or non-MPEG-TS video codec is not supported in MPEG-TS HLS; enable fMP4 HLS or use Direct Part playback"
+            warning = "AV1/VP9 or non-MPEG-TS video codec is not supported in MPEG-TS HLS; use Direct Part playback"
 
     cfg_def0 = _part_audio_cfg(parts_plan[0], default_audio_idx)
     codec_parts = []
@@ -2119,6 +2157,8 @@ class _PartSession:
             return False
         if self._is_seg_ready(s_idx):
             return True
+        if s_idx <= self.last_served_idx:
+            return False
         if self.proc is not None and self.proc.returncode is None:
             return s_idx <= max(self.last_served_idx, self.max_emitted_idx) + 3
         return False
@@ -2176,7 +2216,8 @@ class _PartSession:
                 cmd.extend(["-output_ts_offset", f"{-part_ref_start:.6f}"])
 
         seg_pattern = os.path.join(self.temp_dir, "seg_%05d.ts")
-        use_fmp4 = (self.plan.get("hls_segment_type") == "fmp4") and not self.audio_only
+        # Force MPEG-TS output because fMP4 playlists/init.mp4 are not yet emitted.
+        use_fmp4 = False
         self.use_segment_muxer = self.audio_only or (is_mid_seek and not use_fmp4)
         if self.use_segment_muxer:
             # Use exact planned segment boundary cuts on mid-seek (video & audio-only) so
@@ -2239,6 +2280,7 @@ class _PartSession:
         path = self.seg_path(s_idx)
         deadline = time.monotonic() + timeout
         disk_limit = _session_disk_limit_bytes()
+        missing_retries = 0
         while True:
             self.last_access = time.monotonic()
             # Resume POSIX-paused ffmpeg if idle reaper backpressure had stopped it
@@ -2261,7 +2303,24 @@ class _PartSession:
                     except OSError:
                         pass
                     return buf
-                data = await asyncio.to_thread(_read_and_unlink)
+                try:
+                    data = await asyncio.to_thread(_read_and_unlink)
+                except FileNotFoundError:
+                    if self.closed:
+                        raise asyncio.CancelledError("HLS session closed")
+                    missing_retries += 1
+                    if (
+                        missing_retries < 3
+                        and self.proc is not None
+                        and self.proc.returncode is None
+                        and time.monotonic() < deadline
+                    ):
+                        await asyncio.sleep(0.05)
+                        continue
+                    if _sessions.get(self.key) is self:
+                        _sessions.pop(self.key, None)
+                    await self.close()
+                    raise HTTPException(status_code=500, detail="HLS segment missing before read")
                 self.last_served_idx = max(self.last_served_idx, s_idx)
                 _prune_old_segments(self.temp_dir, max(0, s_idx - 1))
                 self._scan_max_emitted()
@@ -2273,6 +2332,9 @@ class _PartSession:
                         await self.close()
                 if data:
                     return data
+                if _sessions.get(self.key) is self:
+                    _sessions.pop(self.key, None)
+                await self.close()
                 raise HTTPException(status_code=500, detail="Empty HLS segment generated")
 
             if self.closed:
@@ -2372,7 +2434,7 @@ async def _session_reaper():
                     elif sess.proc is not None and sess.proc.returncode is None:
                         # Apply backpressure even while paused so ffmpeg cannot fill tmpfs while idle
                         disk_bytes, unconsumed_after = _dir_size_and_unconsumed(sess.temp_dir, sess.last_served_idx)
-                        if unconsumed_after >= _MAX_SESSION_AHEAD_SEGS or disk_bytes >= disk_limit:
+                        if unconsumed_after > 0 and (unconsumed_after >= _MAX_SESSION_AHEAD_SEGS or disk_bytes >= disk_limit):
                             import signal
                             sigstop = getattr(signal, "SIGSTOP", None)
                             pid = getattr(sess.proc, "pid", None)
@@ -2493,44 +2555,31 @@ async def _produce_segment(
         _seg_cache.move_to_end(key)
         return _seg_cache[key]
 
-    if key in _inflight:
-        return await _inflight[key]
+    entry = _inflight.get(key)
+    if entry is not None:
+        return await entry.wait()
 
-    loop = asyncio.get_running_loop()
-    fut = loop.create_future()
-    fut.add_done_callback(_consume_future_exception)
-    _inflight[key] = fut
-
-    try:
+    async def _run_segment() -> bytes:
         async with _get_ffmpeg_sem():
             if key in _seg_cache:
                 data = _seg_cache[key]
                 _seg_cache.move_to_end(key)
-            else:
-                sess = await _get_or_create_session(
-                    plan, p_idx, s_idx, local_base, audio_idx=audio_idx, audio_only=audio_only
-                )
-                for mid_idx in range(sess.base_s_idx, s_idx):
-                    mid_key = _seg_cache_key(plan, audio_idx, p_idx, mid_idx, audio_only)
-                    if mid_idx > sess.last_served_idx and sess._is_seg_ready(mid_idx):
-                        mid_data = await sess.read_segment(mid_idx)
-                        _cache_put_segment(mid_key, mid_data)
-                data = await sess.read_segment(s_idx)
-                _cache_put_segment(key, data)
+                return data
+            sess = await _get_or_create_session(
+                plan, p_idx, s_idx, local_base, audio_idx=audio_idx, audio_only=audio_only
+            )
+            for mid_idx in range(sess.base_s_idx, s_idx):
+                mid_key = _seg_cache_key(plan, audio_idx, p_idx, mid_idx, audio_only)
+                if mid_idx > sess.last_served_idx and sess._is_seg_ready(mid_idx):
+                    mid_data = await sess.read_segment(mid_idx)
+                    _cache_put_segment(mid_key, mid_data)
+            data = await sess.read_segment(s_idx)
+            _cache_put_segment(key, data)
+            return data
 
-        if not fut.done():
-            fut.set_result(data)
-        return data
-    except asyncio.CancelledError:
-        if not fut.done():
-            fut.cancel()
-        raise
-    except Exception as e:
-        if not fut.done():
-            fut.set_exception(e)
-        raise
-    finally:
-        _inflight.pop(key, None)
+    entry = _SharedInflight(_inflight, key, _run_segment())
+    _inflight[key] = entry
+    return await entry.wait()
 
 
 def _schedule_prefetch(
@@ -2674,7 +2723,7 @@ def _shift_and_merge_vtt(part_vtts: List[Tuple[str, float]]) -> str:
             cues.append((st_shifted, en_shifted, settings, payload))
 
     cues.sort(key=lambda c: (c[0], c[1]))
-    out = ["WEBVTT", "X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"]
+    out = ["WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"]
     for st, en, settings, payload in cues:
         out.append(f"{_format_vtt_ts(st)} --> {_format_vtt_ts(en)}{settings}\n{payload}")
     return "\n\n".join(out) + "\n"
@@ -2789,56 +2838,43 @@ async def _get_subtitle_vtt(plan: dict, sub_idx: int, local_base: str) -> bytes:
                     ),
                 )
 
-    if mem_key in _sub_inflight:
-        return await _sub_inflight[mem_key]
+    entry = _sub_inflight.get(mem_key)
+    if entry is not None:
+        return await entry.wait()
 
     _check_tg_cooldown()
 
-    loop = asyncio.get_running_loop()
-    fut = loop.create_future()
-    fut.add_done_callback(_consume_future_exception)
-    _sub_inflight[mem_key] = fut
-
-    try:
+    async def _run_sub() -> bytes:
         async with _get_sub_sem():
             if mem_key in _sub_cache:
                 data = _sub_cache[mem_key]
                 _sub_cache.move_to_end(mem_key)
-            else:
-                part_vtts = []
-                for part in plan["parts"]:
-                    sub_entry = (part.get("subtitle_tracks_map") or {}).get(str(sub_idx))
-                    if not sub_entry:
-                        continue
-                    _check_tg_cooldown()
-                    part_url = _local_part_url(local_base, plan["chat_id"], part["msg_id"], part["filename"])
-                    raw_vtt = await _extract_part_vtt(part_url, int(sub_entry["stream_index"]))
-                    eff_offset = _effective_vtt_offset(
-                        raw_vtt,
-                        float(part.get("offset_time") or 0.0),
-                        float(part.get("start_time") or 0.0),
-                    )
-                    part_vtts.append((raw_vtt, eff_offset))
-                merged_vtt = _shift_and_merge_vtt(part_vtts)
-                data = merged_vtt.encode("utf-8")
-                if len(data) > _MAX_SINGLE_SUB_BYTES:
-                    raise HTTPException(status_code=413, detail="Merged subtitle exceeds maximum allowed size")
-                _sub_cache_put(mem_key, data)
-                cache.cache_set("hls_sub", db_key, {"version": _PLAN_VERSION, "vtt": merged_vtt}, ttl=7 * 86400)
+                return data
+            part_vtts = []
+            for part in plan["parts"]:
+                sub_entry = (part.get("subtitle_tracks_map") or {}).get(str(sub_idx))
+                if not sub_entry:
+                    continue
+                _check_tg_cooldown()
+                part_url = _local_part_url(local_base, plan["chat_id"], part["msg_id"], part["filename"])
+                raw_vtt = await _extract_part_vtt(part_url, int(sub_entry["stream_index"]))
+                eff_offset = _effective_vtt_offset(
+                    raw_vtt,
+                    float(part.get("offset_time") or 0.0),
+                    float(part.get("start_time") or 0.0),
+                )
+                part_vtts.append((raw_vtt, eff_offset))
+            merged_vtt = _shift_and_merge_vtt(part_vtts)
+            data = merged_vtt.encode("utf-8")
+            if len(data) > _MAX_SINGLE_SUB_BYTES:
+                raise HTTPException(status_code=413, detail="Merged subtitle exceeds maximum allowed size")
+            _sub_cache_put(mem_key, data)
+            cache.cache_set("hls_sub", db_key, {"version": _PLAN_VERSION, "vtt": merged_vtt}, ttl=7 * 86400)
+            return data
 
-        if not fut.done():
-            fut.set_result(data)
-        return data
-    except asyncio.CancelledError:
-        if not fut.done():
-            fut.cancel()
-        raise
-    except Exception as e:
-        if not fut.done():
-            fut.set_exception(e)
-        raise
-    finally:
-        _sub_inflight.pop(mem_key, None)
+    entry = _SharedInflight(_sub_inflight, mem_key, _run_sub())
+    _sub_inflight[mem_key] = entry
+    return await entry.wait()
 
 
 def _local_base_from_request(request: Request) -> str:
@@ -3130,9 +3166,9 @@ async def hls_audio_segment(
     _cancel_stale_prefetch(scope_key, keep_seg_key=fg_key)
 
     data = await _produce_segment(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=True)
-    _schedule_prefetch(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=True)
     if await request.is_disconnected():
         return Response(status_code=499)
+    _schedule_prefetch(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=True)
     _record_bandwidth_bytes(len(data))
 
     return Response(
@@ -3142,7 +3178,7 @@ async def hls_audio_segment(
     )
 
 
-@router.get("/stream/hls/{chat_id}/{message_ids}/subs/{sub_idx}.m3u8")
+@router.api_route("/stream/hls/{chat_id}/{message_ids}/subs/{sub_idx}.m3u8", methods=["GET", "HEAD"])
 async def hls_subtitle_playlist(
     chat_id: str,
     message_ids: str,
@@ -3291,9 +3327,9 @@ async def hls_segment(
     _cancel_stale_prefetch(scope_key, keep_seg_key=fg_key)
 
     data = await _produce_segment(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=False)
-    _schedule_prefetch(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=False)
     if await request.is_disconnected():
         return Response(status_code=499)
+    _schedule_prefetch(plan, part_idx, seg_idx, local_base, audio_idx=audio_idx, audio_only=False)
     _record_bandwidth_bytes(len(data))
 
     t0, _ = part["segments"][seg_idx]

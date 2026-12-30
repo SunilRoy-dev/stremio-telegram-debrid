@@ -414,7 +414,7 @@
                     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
                 </div>
                 <div class="feature-title">Segmented &amp; Multi-Audio HLS</div>
-                <div class="feature-desc">Stitches split parts (.001, .part1, 1of2) via ffmpeg with multi-audio master playlists, embedded WebVTT subtitles, chapter markers, and optional fMP4 mode.</div>
+                <div class="feature-desc">Stitches split parts (.001, .part1, 1of2) via ffmpeg with multi-audio master playlists, embedded WebVTT subtitles, chapter markers, and individual part links.</div>
             </div>
             <div class="feature-card">
                 <div class="feature-icon">
@@ -537,7 +537,7 @@
                 e.currentTarget.textContent = showing ? "Show" : "Hide";
             });
 
-            if (window.location.protocol === "http:" && !["localhost", "127.0.0.1"].includes(window.location.hostname)) {
+            if (window.location.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)) {
                 const note = document.getElementById("httpOriginNote");
                 if (note) note.hidden = false;
             }

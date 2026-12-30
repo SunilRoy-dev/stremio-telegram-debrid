@@ -101,6 +101,13 @@ _BLOCKED_METADATA_HOSTS = frozenset({
     "metadata.goog",
     "metadata",
 })
+_BLOCKED_SSRF_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NONCANONICAL_IPV4_PART_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$")
 
 _INT_BOUNDS = {
     "CACHE_TTL": (60, 604_800),
@@ -186,10 +193,32 @@ def is_blocked_ssrf_ip(ip_obj) -> bool:
     local self-hosted `rclone serve http` endpoints work out of the box.
     """
     try:
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-            ip_obj = ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            if ip_obj.ipv4_mapped is not None:
+                return is_blocked_ssrf_ip(ip_obj.ipv4_mapped)
+            if ip_obj in _NAT64_WELL_KNOWN_NET:
+                return is_blocked_ssrf_ip(ipaddress.IPv4Address(ip_obj.packed[-4:]))
+        if any(ip_obj.version == net.version and ip_obj in net for net in _BLOCKED_SSRF_NETS):
+            return True
         return bool(ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast)
     except Exception:
+        return True
+
+
+def _is_noncanonical_ipv4_host(host: str) -> bool:
+    """Return True for decimal, hex, octal, or short dotted numeric IPv4 host literals."""
+    cleaned = (host or "").strip().lower().rstrip(".")
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if not cleaned:
+        return False
+    parts = cleaned.split(".")
+    if len(parts) > 4 or not all(_NONCANONICAL_IPV4_PART_RE.match(p) for p in parts):
+        return False
+    try:
+        canonical = ipaddress.IPv4Address(cleaned)
+        return str(canonical) != cleaned
+    except ValueError:
         return True
 
 
@@ -198,7 +227,7 @@ def is_safe_rclone_host(hostname: str, port: int = None, resolve_dns: bool = Fal
     host = (hostname or "").strip().lower().rstrip(".")
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
-    if not host or host in _BLOCKED_METADATA_HOSTS:
+    if not host or host in _BLOCKED_METADATA_HOSTS or _is_noncanonical_ipv4_host(host):
         return False
     try:
         return not is_blocked_ssrf_ip(ipaddress.ip_address(host))
@@ -234,16 +263,20 @@ def is_safe_rclone_root(root: str) -> bool:
     if "\\" in stripped or "%5c" in stripped.lower() or "%00" in stripped.lower():
         return False
     candidate = stripped
-    for _ in range(3):
+    for _ in range(10):
         if "\\" in candidate or _CTRL_RE.search(candidate):
             return False
         if any(seg in (".", "..") for seg in candidate.split("/") if seg):
             return False
         decoded = unquote(candidate)
         if decoded == candidate:
-            break
+            return True
         candidate = decoded
-    return True
+    if "\\" in candidate or _CTRL_RE.search(candidate):
+        return False
+    if any(seg in (".", "..") for seg in candidate.split("/") if seg):
+        return False
+    return unquote(candidate) == candidate
 
 
 def _is_valid_rclone_url(url: str) -> bool:
@@ -264,6 +297,7 @@ def _is_valid_rclone_url(url: str) -> bool:
         and parsed.password is None
         and not parsed.query
         and not parsed.fragment
+        and not _is_noncanonical_ipv4_host(parsed.hostname)
         and is_safe_rclone_host(parsed.hostname, resolve_dns=False)
     )
 

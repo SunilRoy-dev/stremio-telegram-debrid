@@ -267,7 +267,7 @@ _MULTI_EP_CONT_RE = re.compile(
     r"^(?:(?P<dash>\s*[-–—]\s*|\s*&\s*)(?:[eE]\s*)?(?P<ep_dash>\d{1,3})"
     r"|[.\-_ ]+(?:[sS]\s*(?P<s_rep>\d{1,2})\s*)?[eE]\s*(?P<ep_e>\d{1,3})"
     r"|[eE]\s*(?P<ep_tight>\d{1,3}))"
-    r"(?![0-9]|\.\d)"
+    r"(?!(?:[a-df-zA-DF-Z0-9]|[eE](?!\d))|\.\d)"
 )
 
 
@@ -297,6 +297,7 @@ def parse_season_episode_pairs(filename: str) -> list[tuple[int, int]]:
     if not filename:
         return []
 
+    raw_no_ext = _STRIP_EXT_RE.sub("", filename.strip().lower())
     fn = _normalize_filename(filename)
     for pat in _SEASON_EPISODE_PATTERNS + _EPISODE_SEASON_PATTERNS:
         m = pat.search(fn)
@@ -320,6 +321,14 @@ def parse_season_episode_pairs(filename: str) -> list[tuple[int, int]]:
                 ep_str = cm.group("ep_dash") or cm.group("ep_e") or cm.group("ep_tight")
                 if not ep_str:
                     break
+                # Avoid turning audio channel specs like "-5.1" / "-2.0" into episode ranges after dot normalization
+                if cm.group("dash") and not re.search(r"[eE]", cm.group(0)):
+                    if (
+                        ep_str in ("2", "5", "6", "7")
+                        and re.match(r"\s+[01](?![0-9])", tail[pos + cm.end():])
+                        and re.search(rf"[-–—&]\s*{re.escape(ep_str)}\.[01](?![0-9])", raw_no_ext)
+                    ):
+                        break
                 next_s = int(s_rep) if s_rep is not None else season
                 next_ep = int(ep_str)
                 if next_s != season or next_ep <= cur_ep or next_ep > 999 or (next_ep - cur_ep) > 12:
@@ -411,10 +420,10 @@ def matches_episode(filename: str, season: int, episode: int) -> bool:
 
 
 SUBTITLE_TAG_RE = re.compile(
-    r"(?:(?:[._\- ]+|\s*[\(\[])(?:eng|en|english|en-[a-z]{2}|spa|es|es-[a-z]{2}|spanish|fre|fr|fra|fr-[a-z]{2}|french|"
-    r"hin|hi|hindi|tam|ta|tel|te|mal|ml|kan|kn|ben|bn|urd|ur|por|pt|pt-[a-z]{2}|ger|deu|de|ita|it|rus|ru|"
-    r"jpn|ja|kor|ko|chi|zho|zh|zh-[a-z]{2}|ara|ar|dut|nld|nl|pol|pl|tur|tr|ind|id|tha|th|vie|vi|"
-    r"sdh|forced|cc|sub|subtitle|srt|vtt|ass|ssa)[\)\]]?)+$",
+    r"(?<![._\- ])(?:(?:[._\- ]{1,8}[\(\[]?|[\(\[])(?:english|en-[a-z]{2}|eng|en|spanish|es-[a-z]{2}|spa|es|french|fr-[a-z]{2}|fre|fra|fr|"
+    r"hindi|hin|hi|tam|ta|tel|te|mal|ml|kan|kn|ben|bn|urd|ur|pt-[a-z]{2}|por|pt|ger|deu|de|ita|it|rus|ru|"
+    r"jpn|ja|kor|ko|zh-[a-z]{2}|chi|zho|zh|ara|ar|dut|nld|nl|pol|pl|tur|tr|ind|id|tha|th|vie|vi|"
+    r"subtitle|forced|sdh|sub|cc|srt|vtt|ass|ssa)[\)\]]?){1,12}$",
     re.IGNORECASE,
 )
 
@@ -433,7 +442,10 @@ def matches_subtitle(video_filename: str, sub_filename: str) -> bool:
     v_base = _STRIP_EXT_RE.sub("", v_raw).strip(" ._-")
     s_raw = _fold_accents(sub_filename).strip().lower()
     s_base = re.sub(r"\.(?:srt|vtt|ass|ssa|sub)$", "", s_raw, flags=re.IGNORECASE)
-    s_base_clean = SUBTITLE_TAG_RE.sub("", s_base).strip(" ._-")
+    if len(s_base) > 160:
+        s_base_clean = (s_base[:-160] + SUBTITLE_TAG_RE.sub("", s_base[-160:])).strip(" ._-")
+    else:
+        s_base_clean = SUBTITLE_TAG_RE.sub("", s_base).strip(" ._-")
     if not s_base_clean or not v_base:
         return False
     if s_base_clean == v_base:
@@ -873,7 +885,7 @@ def parse_absolute_episode(filename: str) -> Optional[int]:
         return None
 
     bare_matches = list(_ABS_BARE_EP_RE.finditer(cleaned))
-    for m in bare_matches:
+    for m in reversed(bare_matches):
         val = _valid_abs_ep(m.group(1))
         if val is not None:
             return val

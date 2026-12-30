@@ -1,11 +1,15 @@
-# Free & Safe Cloudflare Tunnel Setup (Zero Render Bandwidth)
+# Cloudflare Tunnel Setup (Zero Render Bandwidth)
 
-Use **Cloudflare Tunnel (`cloudflared`)** to stream both your **Telegram** channels and your **own Google Drive (`rclone`)** through Cloudflare's free edge network without paying for a Workers plan and without touching Render's bandwidth limit.
+Use **Cloudflare Tunnel (`cloudflared`)** to expose your **Telegram** addon and **own Google Drive (`rclone`)** over HTTPS from your PC or VPS without router port-forwarding and without touching Render's bandwidth limit.
 
-## Why This Is Free & Safe
+> [!WARNING]
+> **Cloudflare plan & CDN terms for video streaming:** Under Cloudflare's [Service-Specific Terms — Content Delivery Network (Free, Pro, or Business)](https://www.cloudflare.com/service-specific-terms-application-services/), serving video and other large files via Cloudflare requires an **Enterprise** plan or qualifying **Paid Services** (such as Developer Platform / **Workers Paid** starting at \$5/month, **Images**, or **Stream**). Turning off caching does **not** bypass this rule — Cloudflare may limit or disable CDN access if it detects video serving without a paid service.
+> For a **100% free setup with no Cloudflare video restrictions**, use direct HTTPS on your VPS/home server (Caddy, Traefik, or Nginx + Let's Encrypt) or a private VPN (Tailscale / WireGuard) instead.
 
-- **100% Free:** Works on Cloudflare's free plan (no credit card needed for Quick Tunnels; free Zero Trust Named Tunnels for a permanent domain).
-- **Zero Render Bandwidth:** Video bytes stream directly from your device (or cheap VPS) through `cloudflared` to Stremio and Nuvio.
+## How It Works
+
+- **No Render Bandwidth:** Video bytes stream directly from your device (or VPS) through `cloudflared` to Stremio and Nuvio.
+- **Easy HTTPS Without Port-Forwarding:** Quick Tunnels need no domain or card; Named Tunnels use your own domain for a permanent HTTPS address.
 - **Credentials Stay Private:** Your Telegram `API_ID`, `API_HASH`, `USER_SESSION_STRING`/`BOT_TOKEN`, and `rclone` credentials never leave your machine.
 - **Password & API-Key Locked:**
   - Set `CONFIG_PASSWORD` so nobody can open `/configure`.
@@ -56,4 +60,4 @@ Use **Cloudflare Tunnel (`cloudflared`)** to stream both your **Telegram** chann
 
 ## Pairing with Own Google Drive (`rclone`)
 
-Run `rclone serve http gdrive: --addr 127.0.0.1:8080 --user myuser --pass mypass` on the same machine, then enable **Own Google Drive via rclone** in `/configure` Section 6. Both Telegram and Google Drive streams will flow through your free Cloudflare Tunnel with zero Render bandwidth used.
+Run `rclone serve http gdrive: --addr 127.0.0.1:8080 --user myuser --htpasswd /path/to/htpasswd` (or set the `RCLONE_PASS` environment variable instead of putting `--pass` in CLI flags, which can appear in process lists) on the same machine, then enable **Own Google Drive via rclone** in `/configure` Section 6. When running the addon with **Docker Compose**, use `http://host.docker.internal:8080` (not `127.0.0.1`) to reach `rclone` on the host. Both Telegram and Google Drive streams will flow through your Cloudflare Tunnel with zero Render bandwidth used (review the Cloudflare CDN video-terms note above before heavy streaming).

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Starts a free, encrypted Cloudflare Tunnel (cloudflared) for stremio-telegram-debrid.
+    Starts an encrypted Cloudflare Tunnel (cloudflared) for stremio-telegram-debrid.
     Zero Render bandwidth is used, and Telegram/rclone credentials stay strictly on this device.
 
 .EXAMPLE
@@ -29,11 +29,17 @@ if (-not (Get-Command cloudflared -ErrorAction SilentlyContinue)) {
 $token = $env:CLOUDFLARE_TUNNEL_TOKEN
 if ($token -and $token.Trim().Length -gt 0) {
     Write-Host "Starting Named Cloudflare Tunnel (permanent HTTPS hostname)..." -ForegroundColor Green
-    & cloudflared tunnel --no-autoupdate run --token $token.Trim()
+    $prevTunnelToken = $env:TUNNEL_TOKEN
+    try {
+        $env:TUNNEL_TOKEN = $token.Trim()
+        & cloudflared tunnel --no-autoupdate run
+    } finally {
+        $env:TUNNEL_TOKEN = $prevTunnelToken
+    }
 } else {
     $scheme = "http"
     $target = "${scheme}://127.0.0.1:${Port}"
-    Write-Host "Starting Free Quick Cloudflare Tunnel -> $target" -ForegroundColor Green
+    Write-Host "Starting Quick Cloudflare Tunnel -> $target" -ForegroundColor Green
     Write-Host "Tip: Set API_KEY and CONFIG_PASSWORD in /configure so only you can access your addon." -ForegroundColor Cyan
     & cloudflared tunnel --no-autoupdate --url $target
 }

@@ -133,7 +133,7 @@
       "required": false
     },
     "HLS_SEGMENT_TYPE": {
-      "description": "HLS segment container format: ts (default MPEG-TS) or fmp4 (opt-in fragmented MP4 for AV1/VP9/HDR)",
+      "description": "HLS segment container format: keep ts (default MPEG-TS); fmp4 is experimental / not yet ready for playback",
       "required": false,
       "value": "ts"
     },

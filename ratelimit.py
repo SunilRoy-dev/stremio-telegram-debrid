@@ -73,7 +73,12 @@ def _safe_ip_str(value: str) -> str:
 
 def _client_ip(request) -> str:
     if getattr(Config, "TRUST_PROXY_HEADERS", False):
-        xff = request.headers.get("x-forwarded-for")
+        getlist = getattr(request.headers, "getlist", None)
+        if callable(getlist):
+            xff_list = getlist("x-forwarded-for")
+            xff = ",".join(str(v) for v in xff_list if v) if xff_list else ""
+        else:
+            xff = request.headers.get("x-forwarded-for")
         if xff:
             parts = [p.strip() for p in xff.split(",") if p.strip()]
             if parts:

@@ -349,11 +349,14 @@ async def _patched_get_file(
                     logger.info(f"Creating media session for DC{dc_id}")
                     home_dc = await self.storage.dc_id()
                     test_mode = await self.storage.test_mode()
-                    auth_key = (
-                        await Auth(self, dc_id, test_mode).create()
-                        if dc_id != home_dc
-                        else await self.storage.auth_key()
-                    )
+                    if dc_id != home_dc:
+                        try:
+                            auth_key = await Auth(self, dc_id, test_mode).create()
+                        except Exception as auth_err:
+                            mgr.record_rpc_error(auth_err, client=self, api_id=getattr(self, "api_id", None), dc_id=dc_id)
+                            raise
+                    else:
+                        auth_key = await self.storage.auth_key()
                     new_session = Session(
                         self,
                         dc_id,
@@ -398,6 +401,8 @@ async def _patched_get_file(
                             pass
                         raise
 
+        recorded_rpc_err = False
+        skip_session_evict = False
         try:
             await mgr.pace_media_chunk(0)
             mgr.raise_if_blocked()
@@ -456,11 +461,19 @@ async def _patched_get_file(
                     mgr.record_rpc_success(is_media_chunk=True)
 
             elif isinstance(r, raw.types.upload.FileCdnRedirect):
+                cdn_test_mode = await self.storage.test_mode()
+                try:
+                    cdn_auth_key = await Auth(self, r.dc_id, cdn_test_mode).create()
+                except Exception as cdn_auth_err:
+                    mgr.record_rpc_error(cdn_auth_err, client=self, api_id=getattr(self, "api_id", None), dc_id=r.dc_id)
+                    recorded_rpc_err = True
+                    skip_session_evict = True
+                    raise
                 cdn_session = Session(
                     self,
                     r.dc_id,
-                    await Auth(self, r.dc_id, await self.storage.test_mode()).create(),
-                    await self.storage.test_mode(),
+                    cdn_auth_key,
+                    cdn_test_mode,
                     is_media=True,
                     is_cdn=True,
                 )
@@ -563,7 +576,7 @@ async def _patched_get_file(
                     except Exception:
                         pass
         except Exception as e:
-            if not isinstance(e, (pyrogram.StopTransmission, asyncio.CancelledError, TelegramCooldownError)):
+            if not recorded_rpc_err and not isinstance(e, (pyrogram.StopTransmission, asyncio.CancelledError, TelegramCooldownError)):
                 mgr.record_rpc_error(e, client=self, api_id=getattr(self, "api_id", None), dc_id=dc_id)
 
             per_file_errors = (
@@ -577,7 +590,7 @@ async def _patched_get_file(
                 CDNFileHashMismatch,
             )
             is_slowmode = _is_flood_or_slowmode(e) is not None
-            if not isinstance(e, per_file_errors) and not is_slowmode:
+            if not skip_session_evict and not isinstance(e, per_file_errors) and not is_slowmode:
                 logger.warning(f"Media session error on DC{dc_id}, dropping cached session: {type(e).__name__}: {e}")
                 async with self.media_sessions_lock:
                     if self.media_sessions.get(dc_id) is session:
@@ -673,7 +686,9 @@ class TelegramClientManager:
         self._consecutive_transient = 0
         self._fatal_error: Optional[dict] = None
         self._cred_fingerprint = ""
+        self._identity_fingerprint = ""
         self._channels_fingerprint = ""
+        self._pending_gaps: dict = {}
         self._last_cooldown_warn_mono = 0.0
 
         self._active_media_streams = 0
@@ -762,10 +777,19 @@ class TelegramClientManager:
         raw_fp = f"{aid}|{ah}|{bt}|{ss}"
         return hashlib.sha256(raw_fp.encode("utf-8", errors="ignore")).hexdigest()
 
+    @staticmethod
+    def _normalize_identity_fingerprint(bot_token, session_string) -> str:
+        bt = str(bot_token or "").strip()
+        ss = str(session_string or "").strip()
+        return hashlib.sha256(f"{bt}|{ss}".encode("utf-8", errors="ignore")).hexdigest()
+
     def _compute_cred_fingerprint(self) -> str:
         return self._normalize_cred_fingerprint(
             Config.API_ID, Config.API_HASH, Config.BOT_TOKEN, Config.USER_SESSION_STRING
         )
+
+    def _compute_identity_fingerprint(self) -> str:
+        return self._normalize_identity_fingerprint(Config.BOT_TOKEN, Config.USER_SESSION_STRING)
 
     def _compute_channels_fingerprint(self) -> str:
         norm = sorted(str(c).strip().lstrip("@").lower() for c in self.get_channel_ids())
@@ -1082,6 +1106,11 @@ class TelegramClientManager:
         self._album_flush_tasks.clear()
         self._pending_albums.clear()
         self._channel_last_msg_id.clear()
+        pg = getattr(self, "_pending_gaps", None)
+        if isinstance(pg, dict):
+            pg.clear()
+        else:
+            self._pending_gaps = {}
         self._indexed_sigs.clear()
         self._last_sync_at = 0.0
         self._message_cache.clear()
@@ -1304,6 +1333,7 @@ class TelegramClientManager:
     def initialize(self):
         Config.validate()
         self._cred_fingerprint = self._compute_cred_fingerprint()
+        self._identity_fingerprint = self._compute_identity_fingerprint()
         self._channels_fingerprint = self._compute_channels_fingerprint()
         self.client = self._build_client()
 
@@ -1341,13 +1371,16 @@ class TelegramClientManager:
             return
         if not self.is_running or not self.client:
             return
-        if self._fatal_error or self.cooldown_remaining() > 0:
+        if self._fatal_error:
             return
-        if (time.time() - self._last_sync_at) < self._sync_cooldown() or (
-            self._gap_sync_task is not None and not self._gap_sync_task.done()
+        has_gap = target_chat_id is not None and gap_prev_max_id > 0 and gap_ceiling_id > gap_prev_max_id + 1
+        if (
+            self.cooldown_remaining() > 0
+            or (time.time() - self._last_sync_at) < self._sync_cooldown()
+            or (self._gap_sync_task is not None and not self._gap_sync_task.done())
         ):
             # Queue the gap instead of dropping missed messages forever during cooldown
-            if target_chat_id is not None and gap_prev_max_id > 0 and gap_ceiling_id > gap_prev_max_id + 1:
+            if has_gap:
                 pg = getattr(self, "_pending_gaps", None)
                 if pg is None:
                     pg = {}
@@ -1759,6 +1792,7 @@ class TelegramClientManager:
                 self.record_rpc_error(e, client=self.client, api_id=Config.API_ID)
                 raise
             self.is_running = True
+            self._identity_fingerprint = self._compute_identity_fingerprint()
 
             # Restore last_sync_at only if the configured channel list is unchanged
             cur_channels_fp = self._compute_channels_fingerprint()
@@ -1827,14 +1861,14 @@ class TelegramClientManager:
 
     async def reconfigure(self):
         async with self._get_lifecycle_lock():
+            old_client = self.client
             old_identity_fp = getattr(self, "_identity_fingerprint", "")
             old_fp = self._cred_fingerprint
             old_channels_fp = self._channels_fingerprint
+            old_fatal_error = dict(self._fatal_error) if self._fatal_error else None
             Config.validate()
             new_fp = self._compute_cred_fingerprint()
-            new_identity_fp = hashlib.sha256(
-                f"{str(Config.BOT_TOKEN or '').strip()}|{str(Config.USER_SESSION_STRING or '').strip()}".encode("utf-8", errors="ignore")
-            ).hexdigest()
+            new_identity_fp = self._compute_identity_fingerprint()
             new_channels_fp = self._compute_channels_fingerprint()
             identity_changed = bool(old_identity_fp and new_identity_fp != old_identity_fp) or (not old_identity_fp and new_fp != old_fp)
 
@@ -1860,6 +1894,11 @@ class TelegramClientManager:
             self._resolved_chat_ids.clear()
             self._channel_id_map.clear()
             self._unresolved_channels.clear()
+            pg = getattr(self, "_pending_gaps", None)
+            if isinstance(pg, dict):
+                pg.clear()
+            else:
+                self._pending_gaps = {}
             self._fatal_error = None
             self._consecutive_transient = 0
             self._transient_backoff_mono = 0.0
@@ -1877,7 +1916,7 @@ class TelegramClientManager:
                 self._consecutive_floods = 0
                 self._flood_streak = 0
                 self._clean_rpcs_since_flood = 0
-                _invalidate_auth_keys(client=self.client, api_id=Config.API_ID)
+                _invalidate_auth_keys(client=old_client, api_id=Config.API_ID)
             self._identity_fingerprint = new_identity_fp
 
             try:
@@ -1891,7 +1930,9 @@ class TelegramClientManager:
                 self.client = None
                 self.is_running = False
                 self._cred_fingerprint = old_fp
+                self._identity_fingerprint = old_identity_fp
                 self._channels_fingerprint = old_channels_fp
+                self._fatal_error = old_fatal_error
                 if new_fp != old_fp:
                     self._flood_wait_mono = max(self._flood_wait_mono, prev_flood_mono)
                     self._flood_wait_until = max(self._flood_wait_until, prev_flood_until)
@@ -1911,7 +1952,11 @@ class TelegramClientManager:
     ) -> dict:
         """Safely test candidate Telegram credentials without duplicating an active session."""
         test_fp = self._normalize_cred_fingerprint(api_id, api_hash, bot_token, session_string)
+        test_identity_fp = self._normalize_identity_fingerprint(bot_token, session_string)
         same_as_live = bool(self._cred_fingerprint and test_fp == self._cred_fingerprint)
+        same_identity_live = bool(
+            self._identity_fingerprint and test_identity_fp == self._identity_fingerprint
+        )
         if same_as_live and self._fatal_error:
             return {
                 "ok": False,
@@ -1951,6 +1996,15 @@ class TelegramClientManager:
                         }
                     return {"ok": False, "detail": f"{type(e).__name__}: {e}"}
             return {"ok": True, "user": user}
+        if same_identity_live and self.is_running:
+            # Prevent AuthKeyDuplicated when testing the active session/token with changed API_ID/API_HASH
+            return {
+                "ok": False,
+                "detail": (
+                    "This session or bot token is already active on the live client. "
+                    "Testing it concurrently with different API credentials is blocked to prevent session invalidation."
+                ),
+            }
 
         temp_kwargs = {
             "name": f"tg_test_{random.randint(100000, 999999)}",
@@ -2148,6 +2202,7 @@ class TelegramClientManager:
                     safe_fn = str(filename or "").replace("`", "'").replace("\r", " ").replace("\n", " ").strip()[:240]
                     safe_progress = str(progress or "").replace("`", "'").replace("\r", " ").replace("\n", " ").strip()[:64]
                     safe_extra = str(extra or "").replace("\r", " ").replace("\n", " ").strip()[:400]
+                    safe_extra = re.sub(r"([`*_[\]])", r"\\\1", safe_extra)
 
                     icons = {"play": "▶️", "start": "🟢", "seek": "⏩", "stop": "🔴", "finish": "🏁"}
                     titles = {
@@ -2349,6 +2404,9 @@ class TelegramClientManager:
                         if not await self._respect_flood_wait():
                             break
                         g_batch = []
+                        reached_lo = False
+                        min_seen_id = None
+                        seen_count = 0
                         try:
                             async with self._get_tg_sem():
                                 await self._throttle()
@@ -2361,11 +2419,17 @@ class TelegramClientManager:
                                     g_kwargs["offset_id"] = g_hi
 
                                 async def _scan_pending_gap():
+                                    nonlocal reached_lo, min_seen_id, seen_count
                                     async for msg in self.client.get_chat_history(**g_kwargs):
+                                        seen_count += 1
                                         mid = getattr(msg, "id", None)
+                                        if isinstance(mid, int):
+                                            if min_seen_id is None or mid < min_seen_id:
+                                                min_seen_id = mid
                                         if isinstance(mid, int) and mid >= g_hi:
                                             continue
                                         if isinstance(mid, int) and mid <= g_lo:
+                                            reached_lo = True
                                             break
                                         if self._has_media(msg):
                                             g_batch.append(msg)
@@ -2374,7 +2438,20 @@ class TelegramClientManager:
                             self.record_rpc_success()
                             if g_batch:
                                 drained_total += cache.channel_upsert_messages(g_batch)
-                            pg.pop(g_chat, None)
+                            if not reached_lo and seen_count < g_kwargs["limit"]:
+                                reached_lo = True
+                            if reached_lo:
+                                cur_gap = pg.get(g_chat)
+                                if cur_gap is not None and cur_gap[1] > g_hi:
+                                    pg[g_chat] = (max(cur_gap[0], g_hi - 1), cur_gap[1])
+                                else:
+                                    pg.pop(g_chat, None)
+                            elif min_seen_id is not None and g_lo < min_seen_id < g_hi:
+                                cur_gap = pg.get(g_chat)
+                                if cur_gap is not None and cur_gap[1] > g_hi:
+                                    pg[g_chat] = (min(cur_gap[0], g_lo), cur_gap[1])
+                                else:
+                                    pg[g_chat] = (g_lo, min_seen_id)
                         except Exception as e:
                             self.record_rpc_error(e, client=self.client, api_id=Config.API_ID)
                             logger.warning(f"Pending gap drain failed for {g_chat}: {e}")

@@ -179,6 +179,8 @@ def _normalize_rclone_url(val) -> str:
         or parsed.fragment
     ):
         return ""
+    if config_store._is_noncanonical_ipv4_host(parsed.hostname):
+        return ""
     if not is_safe_rclone_host(parsed.hostname, resolve_dns=False):
         return ""
     return s

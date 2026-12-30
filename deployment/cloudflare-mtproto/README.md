@@ -4,10 +4,12 @@
 
 Use this mode when you want **Render** (or Koyeb/Railway) to only serve tiny Stremio/Nuvio JSON catalogs (~5 KB) while **your own Cloudflare Workers Paid ($5/month) account** streams 100% of Telegram video bytes directly from Telegram Data Centers.
 
-## Why Workers Paid ($5/month) Is Required
+## Why Workers Paid (\$5/month) Is Required
 
-- Cloudflare's Free Workers plan caps CPU time at **10 ms per request** and **100,000 requests/day**, which is too tight for MTProto AES-IGE decryption on large 1080p/4K videos.
-- The **Workers Paid plan ($5/month)** lifts CPU limits and includes **10M requests/month + Durable Objects**, letting a persistent Durable Object maintain MTProto connections over `cloudflare:sockets` / Telegram WebSocket DCs (`zws1–zws5.web.telegram.org/apiws`) and stream HTTP 206 byte ranges directly to Stremio and Nuvio.
+- Cloudflare streaming and MTProto AES-IGE decryption require **Workers Paid** (not a free CDN/Workers plan).
+- The **Workers Paid plan (starts at \$5 USD/month)** includes **10M requests/month** (+\$0.30/million after), **30M CPU ms/month** (+\$0.02/million after), up to **5 minutes of CPU time per request** (default **30 seconds**), and **no additional charges for data transfer (egress) or bandwidth** per [Cloudflare Workers Pricing](https://developers.cloudflare.com/workers/platform/pricing/). Storage and **Durable Objects** have separate usage allowances/billing.
+- Under Cloudflare's [Service-Specific Terms — Content Delivery Network (Free, Pro, or Business)](https://www.cloudflare.com/service-specific-terms-application-services/), qualifying **Paid Services** (such as Developer Platform / Workers Paid or Stream) are required to serve video and large files.
+- Durable Objects let a persistent worker maintain MTProto connections over `cloudflare:sockets` / Telegram WebSocket DCs (`zws1–zws5.web.telegram.org/apiws`) and stream HTTP 206 byte ranges directly to Stremio and Nuvio.
 
 ## Security Model (Zero Credential Exposure)
 

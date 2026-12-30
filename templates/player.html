@@ -114,11 +114,14 @@
         }
         .shortcuts-hint { margin-top: 8px; font-size: 0.75rem; color: var(--text-muted); line-height: 1.5; }
         .footer { text-align: center; font-size: 0.78rem; color: var(--text-muted); margin-top: 4px; }
+        .footer a { color: var(--text-secondary); text-decoration: none; }
+        .footer a:hover { color: var(--text-primary); text-decoration: underline; }
         @media (max-width: 640px) {
             body { padding: 12px 8px 28px; }
             .card { padding: 13px; }
             .title { font-size: 1.05rem; }
             .btn { min-height: 44px; }
+            .upnext-overlay { inset: auto 8px 8px 8px; max-width: none; padding: 10px 12px; }
         }
     </style>
 </head>
@@ -219,7 +222,8 @@
         </section>
 
         <footer class="footer">
-            Personal media preview player · No tracking · If browser codec playback fails, switch to Direct or open in Stremio / VLC.
+            Personal media preview player · No tracking · If browser codec playback fails, switch to Direct or open in Stremio / VLC.<br>
+            Developed by <a href="https://github.com/SunilRoy-dev" target="_blank" rel="noopener noreferrer">SunilRoy-dev</a> · Licensed under PolyForm NC 1.0.0 · <a href="https://github.com/SunilRoy-dev/stremio-telegram-debrid" target="_blank" rel="noopener noreferrer">GitHub</a>
         </footer>
     </main>
 
@@ -261,6 +265,7 @@
             var hlsInstance = null;
             var isUsingHls = false;
             var safariMetaHandler = null;
+            var directMetaHandler = null;
             var currentAudioIdx = 0;
             var currentStreamUrl = cfg.streamCopyUrl || cfg.hlsMasterUrl || cfg.hlsPlaylistUrl || "";
             var resumeStorageKey = "tg_preview_pos:" + (cfg.resumeKey || window.location.pathname);
@@ -422,20 +427,65 @@
                 } catch (e) {}
             }
 
+            var cueOriginals = (typeof WeakMap === "function") ? new WeakMap() : null;
+            var extTrackEls = [];
+            function isExternalTrack(track) {
+                for (var k = 0; k < extTrackEls.length; k++) {
+                    if (extTrackEls[k].track === track) return true;
+                }
+                return false;
+            }
+            function applyOffsetToTrack(track) {
+                var cues = track && track.cues;
+                if (!cues) return;
+                for (var j = 0; j < cues.length; j++) {
+                    var cue = cues[j];
+                    try {
+                        var orig = cueOriginals ? cueOriginals.get(cue) : null;
+                        if (!orig) {
+                            orig = [cue.startTime, cue.endTime];
+                            if (cueOriginals) cueOriginals.set(cue, orig);
+                        }
+                        var nextStart = Math.max(0, orig[0] + subOffsetSec);
+                        var nextEnd = Math.max(nextStart + 0.05, orig[1] + subOffsetSec);
+                        if (nextStart > cue.endTime) {
+                            cue.endTime = nextEnd;
+                            cue.startTime = nextStart;
+                        } else {
+                            cue.startTime = nextStart;
+                            cue.endTime = nextEnd;
+                        }
+                    } catch (e) {}
+                }
+            }
+            function bindTrackOffsetListener(track) {
+                if (!track || track._tgOffsetBound) return;
+                track._tgOffsetBound = true;
+                try {
+                    track.addEventListener("cuechange", function () {
+                        if (subOffsetSec !== 0) applyOffsetToTrack(track);
+                    });
+                } catch (e) {}
+            }
+            function applyOffsetToAllTracks() {
+                var ttList = video.textTracks || [];
+                for (var i = 0; i < ttList.length; i++) {
+                    bindTrackOffsetListener(ttList[i]);
+                    applyOffsetToTrack(ttList[i]);
+                }
+            }
+            if (video.textTracks && typeof video.textTracks.addEventListener === "function") {
+                video.textTracks.addEventListener("addtrack", function (ev) {
+                    if (ev && ev.track) {
+                        bindTrackOffsetListener(ev.track);
+                        if (subOffsetSec !== 0) applyOffsetToTrack(ev.track);
+                    }
+                });
+            }
             function shiftAllCues(delta) {
                 subOffsetSec = Math.round((subOffsetSec + delta) * 10) / 10;
                 if (subOffsetLabel) subOffsetLabel.textContent = "Offset: " + (subOffsetSec >= 0 ? "+" : "") + subOffsetSec.toFixed(1) + "s";
-                var ttList = video.textTracks || [];
-                for (var i = 0; i < ttList.length; i++) {
-                    var cues = ttList[i].cues;
-                    if (!cues) continue;
-                    for (var j = 0; j < cues.length; j++) {
-                        try {
-                            cues[j].startTime = Math.max(0, cues[j].startTime + delta);
-                            cues[j].endTime = Math.max(0.05, cues[j].endTime + delta);
-                        } catch (e) {}
-                    }
-                }
+                applyOffsetToAllTracks();
             }
             document.getElementById("subEarlierBtn")?.addEventListener("click", function () { shiftAllCues(-0.5); });
             document.getElementById("subLaterBtn")?.addEventListener("click", function () { shiftAllCues(0.5); });
@@ -458,10 +508,15 @@
                 var ttList = video.textTracks || [];
                 for (var i = 0; i < ttList.length; i++) {
                     var t = ttList[i];
-                    if (key === "off") t.mode = "disabled";
-                    else if (key.indexOf("ext:") === 0 && t.label === key.slice(4)) t.mode = "showing";
-                    else if (key.indexOf("ext:") === 0) t.mode = "disabled";
+                    if (key === "off") {
+                        t.mode = "disabled";
+                    } else if (key.indexOf("ext:") === 0) {
+                        t.mode = (isExternalTrack(t) && t.label === key.slice(4)) ? "showing" : "disabled";
+                    } else if (key.indexOf("hls:") === 0) {
+                        if (isExternalTrack(t)) t.mode = "disabled";
+                    }
                 }
+                if (subOffsetSec !== 0) applyOffsetToAllTracks();
                 renderSubtitleControls();
             }
 
@@ -501,7 +556,12 @@
                     tr.label = s.label || s.lang || "Subtitle";
                     tr.srclang = (s.lang || "en").slice(0, 2);
                     tr.src = s.url;
+                    tr.addEventListener("load", function () {
+                        bindTrackOffsetListener(tr.track);
+                        if (subOffsetSec !== 0) applyOffsetToTrack(tr.track);
+                    });
                     video.appendChild(tr);
+                    extTrackEls.push(tr);
                 });
             }
 
@@ -716,8 +776,7 @@
                 var pos = video.currentTime || 0, playing = !video.paused;
                 hasSpecific503Error = false; errorProbed = false; errEl.hidden = true;
                 if (isUsingHls) {
-                    loadDirectFallback("");
-                    if (pos > 0) { try { video.currentTime = pos; } catch (e) {} }
+                    loadDirectFallback("", pos);
                     if (playing) video.play().catch(function () {});
                 } else {
                     var startUrl = cfg.hlsMasterUrl || cfg.hlsPlaylistUrl;
@@ -725,18 +784,28 @@
                 }
             });
 
-            function loadDirectFallback(reason) {
+            function loadDirectFallback(reason, resumeAt) {
                 var firstDirect = (cfg.directUrls && cfg.directUrls.length > 0) ? cfg.directUrls[0].url : "";
                 if (!firstDirect) {
                     setStatus("No browser-compatible stream available", "Unavailable");
                     if (reason) showError(reason, false);
                     return;
                 }
+                if (safariMetaHandler) { video.removeEventListener("loadedmetadata", safariMetaHandler); safariMetaHandler = null; }
+                if (directMetaHandler) { video.removeEventListener("loadedmetadata", directMetaHandler); directMetaHandler = null; }
                 if (hlsInstance) { try { hlsInstance.destroy(); } catch (e) {} hlsInstance = null; }
                 isUsingHls = false;
                 audioSection.hidden = true;
                 errEl.hidden = true;
                 currentStreamUrl = new URL(firstDirect, window.location.origin).href;
+                if (resumeAt && resumeAt > 0) {
+                    directMetaHandler = function () {
+                        video.removeEventListener("loadedmetadata", directMetaHandler);
+                        directMetaHandler = null;
+                        tryApplyResume(resumeAt);
+                    };
+                    video.addEventListener("loadedmetadata", directMetaHandler);
+                }
                 video.src = firstDirect;
                 try { video.load(); } catch (e) {}
                 setStatus("Playing direct stream (browser codec support varies)", "Direct");
@@ -746,9 +815,11 @@
             }
 
             function attachHlsJs(url, resumeAt, autoplay) {
+                if (safariMetaHandler) { video.removeEventListener("loadedmetadata", safariMetaHandler); safariMetaHandler = null; }
+                if (directMetaHandler) { video.removeEventListener("loadedmetadata", directMetaHandler); directMetaHandler = null; }
                 if (hlsInstance) { try { hlsInstance.destroy(); } catch (e) {} hlsInstance = null; }
                 if (!window.Hls || !window.Hls.isSupported()) {
-                    loadDirectFallback("HLS playback helper could not load. Falling back to direct stream.");
+                    loadDirectFallback("HLS playback helper could not load. Falling back to direct stream.", resumeAt);
                     return;
                 }
                 networkRetries = 0; mediaRetries = 0;
@@ -773,14 +844,20 @@
                     if (code === 503 || code === 429 || code === 403 || code === 404 || code === 501) {
                         try { hls.stopLoad(); } catch (e) {}
                         if (code === 501) {
-                            loadDirectFallback("ffmpeg HLS stitching is unavailable; falling back to direct stream.");
+                            loadDirectFallback("ffmpeg HLS stitching is unavailable; falling back to direct stream.", video.currentTime || 0);
                             return;
                         }
                         var ra = "";
                         try { ra = data.networkDetails ? (data.networkDetails.getResponseHeader("Retry-After") || "") : ""; } catch (e) {}
                         var parsed = null;
                         if (data.response.data) {
-                            try { parsed = (typeof data.response.data === "string") ? JSON.parse(data.response.data) : data.response.data; } catch (e) {}
+                            try {
+                                var rawData = data.response.data;
+                                if (rawData instanceof ArrayBuffer || ArrayBuffer.isView(rawData)) {
+                                    rawData = new TextDecoder().decode(rawData);
+                                }
+                                parsed = (typeof rawData === "string") ? JSON.parse(rawData) : rawData;
+                            } catch (e) {}
                         }
                         setStatus("HTTP " + code, String(code));
                         showError(code === 503 ? format503FromPayload(parsed, ra) : ("Stream returned HTTP " + code + (ra ? (" (retry after " + ra + "s)") : "") + "."), code === 503);
@@ -808,12 +885,13 @@
             }
 
             function loadHlsSource(url, resumeAt, autoplay) {
-                if (!url) { loadDirectFallback("No HLS playlist configured."); return; }
+                if (!url) { loadDirectFallback("No HLS playlist configured.", resumeAt); return; }
                 hasSpecific503Error = false; errEl.hidden = true;
                 if (video.canPlayType("application/vnd.apple.mpegurl")) {
                     isUsingHls = true;
                     currentStreamUrl = new URL(url, window.location.origin).href;
                     if (safariMetaHandler) { video.removeEventListener("loadedmetadata", safariMetaHandler); safariMetaHandler = null; }
+                    if (directMetaHandler) { video.removeEventListener("loadedmetadata", directMetaHandler); directMetaHandler = null; }
                     video.src = url;
                     safariMetaHandler = function () {
                         video.removeEventListener("loadedmetadata", safariMetaHandler); safariMetaHandler = null;
@@ -833,7 +911,7 @@
                 s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js";
                 s.crossOrigin = "anonymous";
                 s.onload = function () { attachHlsJs(url, resumeAt, autoplay); };
-                s.onerror = function () { loadDirectFallback("HLS.js could not be loaded (offline or blocked). Playing direct stream."); };
+                s.onerror = function () { loadDirectFallback("HLS.js could not be loaded (offline or blocked). Playing direct stream.", resumeAt); };
                 document.head.appendChild(s);
             }
 

@@ -34,10 +34,11 @@ def isolated_config(tmp_path, monkeypatch, isolated_cache):
     ):
         monkeypatch.delenv(env_key, raising=False)
 
-    orig_disable = Config.DISABLE_WIZARD
-    orig_pw = Config.CONFIG_PASSWORD
-    orig_trust = Config.TRUST_PROXY_HEADERS
-    orig_hops = Config.TRUST_PROXY_HOPS
+    saved_cfg = {
+        k: v
+        for k, v in vars(Config).items()
+        if k.isupper() and not callable(v) and not isinstance(v, (classmethod, staticmethod, property))
+    }
     Config.DISABLE_WIZARD = False
     Config.CONFIG_PASSWORD = ""
     Config.TRUST_PROXY_HEADERS = False
@@ -54,10 +55,8 @@ def isolated_config(tmp_path, monkeypatch, isolated_cache):
 
     yield data_dir, cfg_file
 
-    Config.DISABLE_WIZARD = orig_disable
-    Config.CONFIG_PASSWORD = orig_pw
-    Config.TRUST_PROXY_HEADERS = orig_trust
-    Config.TRUST_PROXY_HOPS = orig_hops
+    for k, v in saved_cfg.items():
+        setattr(Config, k, v)
     wizard._sessions.clear()
     wizard._failed_logins.clear()
     wizard._global_failed_logins.clear()

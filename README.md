@@ -38,7 +38,7 @@ Found a bug, or is something in this guide confusing? Please open an Issue. Pull
 - **Posters & subtitles included** — Loads posters in your language (TMDB, Cinemeta, TVDB, or optional Kitsu for anime), picks up `.srt`/`.vtt` subtitles automatically, and lets you fix wrong matches in one click.
 - **Continue Watching & family profiles** — Remembers where you paused and gives each person a separate Stremio/Nuvio profile link so watch history stays separate.
 - **Watch in any player** — Works in Stremio, Nuvio, the built-in browser player, or VLC/MPV/Kodi via a one-click M3U playlist link.
-- **Cloud or local — your choice** — Run free on your PC or a 24/7 Oracle VPS with Cloudflare Tunnel, deploy on Render/Koyeb/Heroku, or use Cloudflare Workers Paid ($5/mo).
+- **Cloud or local — your choice** — Run on your PC, a 24/7 Oracle VPS, Render/Koyeb/Heroku, or with optional Cloudflare Tunnel / Workers (Cloudflare requires a paid plan for serving video — see [Cloudflare options](#which-cloudflare-option-should-i-pick)).
 - **Built for small free servers** — Includes a 512 MB low-memory mode, a monthly data usage meter, and an optional GB cap.
 - **Safe for your account** — Automatically paces Telegram requests, caches lookups, and includes an optional rate limit if you share your link with friends.
 
@@ -85,16 +85,16 @@ Every service below has a one-click deploy button.
 | :--- | :--- | :--- |
 | **Render** | Free tier, no card needed. Sleeps after 15 minutes idle (takes about a minute to wake up) and includes 5GB/month of outbound data — good for trying it out. | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/SunilRoy-dev/stremio-telegram-debrid) |
 | **Koyeb** | Free and always on (no sleep). Asks for a card check at signup, nothing charged. | [![Deploy to Koyeb](https://www.koyeb.com/static/images/deploy/button.svg)](https://app.koyeb.com/deploy?type=git&repository=github.com/SunilRoy-dev/stremio-telegram-debrid&branch=main&name=stremio-telegram-debrid) |
-| **Hugging Face Spaces** | Docker Spaces now need a **paid PRO plan**. | [Setup guide](#hugging-face-spaces) |
+| **Hugging Face Spaces** | Docker Spaces now need a **paid PRO plan**. | [Setup guide](#deployment-platform-details) |
 | **Railway** | Free trial credits (~500 hours), then stops unless upgraded. | [![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/new/template?template=https://github.com/SunilRoy-dev/stremio-telegram-debrid) |
 | **Zeabur** | Free trial credits, similar to Railway. | [![Deploy on Zeabur](https://zeabur.com/button.svg)](https://zeabur.com/templates/deploy?template=https://github.com/SunilRoy-dev/stremio-telegram-debrid) |
 | **Heroku** | Paid from $5/month — always on, fast, and reliable. | [![Deploy to Heroku](https://www.herokucdn.com/deploy/button.svg)](https://www.heroku.com/deploy/?template=https://github.com/SunilRoy-dev/stremio-telegram-debrid) |
-| **Oracle Cloud Free VPS + Cloudflare Tunnel** | Free, 24/7 (your PC stays off), and includes 10TB/month outbound data. Uses Cloudflare Tunnel for a safe HTTPS link without exposing your home IP. | [Setup guide](deployment/oracle-vps/README.md) |
-| **Your own PC + Cloudflare Tunnel** | Free, no Render bandwidth limits. Your PC just needs to be on while you watch. | [Setup guide](deployment/cloudflare-tunnel/README.md) |
-| **Cloudflare Workers Paid ($5/mo)** | Paid ($5/month), 24/7, streams directly from Cloudflare's edge with 0 Render bandwidth. | [Setup guide](deployment/cloudflare-mtproto/README.md) |
+| **Oracle Cloud Free VPS + Cloudflare Tunnel** | Free VPS, 24/7 (PC stays off), 10TB/month outbound data. *(Note: Cloudflare's CDN terms require a paid service for serving video via Tunnel — see [free direct HTTPS alternatives](#which-cloudflare-option-should-i-pick).)* | [Setup guide](deployment/oracle-vps/README.md) |
+| **Your own PC + Cloudflare Tunnel** | No Render bandwidth limits while your PC is on. *(Same Cloudflare paid-service note applies for video — see [Cloudflare options](#which-cloudflare-option-should-i-pick).)* | [Setup guide](deployment/cloudflare-tunnel/README.md) |
+| **Cloudflare Workers Paid ($5/mo)** | Paid (starts at \$5/month), 24/7, streams directly from Cloudflare's edge with 0 Render bandwidth. *(Template & guide only.)* | [Setup guide](deployment/cloudflare-mtproto/README.md) |
 | **Google Colab** | Free, temporary (shuts down after a few hours). Nice for quick testing. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/SunilRoy-dev/stremio-telegram-debrid/blob/main/deployment/colab/deploy_colab.ipynb) |
 
-**Honest advice:** watching video uses a lot of data — one 1080p video is roughly 1–2GB. Free PaaS tiers with small limits (like Render's 5GB/month) fill up fast. Render is the easiest place to try it, **Oracle Cloud Free VPS + Cloudflare Tunnel** is the best free 24/7 option with plenty of data, **your own PC + Cloudflare Tunnel** is great if you don't mind keeping your computer on, and **Cloudflare Workers Paid ($5/mo)** or Heroku is solid if you want a simple paid setup. See [Deployment platform details](#deployment-platform-details) below for more info.
+**Honest advice:** watching video uses a lot of data — one 1080p video is roughly 1–2GB. Free PaaS tiers with small limits (like Render's 5GB/month) fill up fast. Render is the easiest place to try it, **Oracle Cloud Free VPS** is the best free 24/7 option with plenty of data (use direct HTTPS like Caddy/Traefik + Let's Encrypt or Tailscale if you want zero Cloudflare video restrictions), and **Cloudflare Workers Paid (from \$5/mo)** or Heroku is solid if you want a simple paid setup. See [Deployment platform details](#deployment-platform-details) below for more info.
 
 ---
 
@@ -117,7 +117,7 @@ Every service below has a one-click deploy button.
 - **Links that refresh automatically:** Telegram file links expire after a few hours. If a link expires mid-video, the addon safely refreshes it so playback keeps going.
 - **Automatic subtitles:** upload a `.srt` or `.vtt` file with a matching name next to your video and it shows up automatically in Stremio's subtitle menu (`.ass` files are also picked up).
 - **Browser preview player (upgraded):** open `/preview/...` (for Telegram) or `/preview/gdrive/...` (for Google Drive) directly in your browser. Includes an embedded & companion subtitle menu, `±0.5s` sync offset, font size selector, Picture-in-Picture, **Direct / HLS** toggle, **Auto-play Up Next** 5-second countdown, live buffer/bandwidth/dropped-frame stats, and extra shortcuts (`Space`, `←/→`, `J/K/L`, `C`, `↑/↓`, `0–9`, `F`, `M`, `N`).
-- **Optional `fMP4` HLS mode:** switch `HLS_SEGMENT_TYPE` to `fmp4` in `/configure` if you want HLS playback for AV1, VP9, or HDR videos (default `ts` stays on maximum-compatibility MPEG-TS).
+- **Experimental `fMP4` HLS option:** keep `HLS_SEGMENT_TYPE=ts` (default MPEG-TS, works everywhere); `fmp4` is experimental and not yet ready for playback.
 - **Google Drive backup & fallback:** optionally connect your own Google Drive via `rclone serve http`. Episodes group neatly under one card (`Season N` folders collapse automatically), and if Telegram is temporarily rate-limited or unreachable, matching Google Drive copies still play.
 - **Smarter search & Continue Watching:** supports non-Latin titles (such as Hindi, Japanese, Korean, Cyrillic, and Arabic), real Kitsu / AniList / MAL title search when anime lookup is enabled, hides older unfinished episodes once the latest watched episode is over 95% done, and merges backups using `newer_wins` by default.
 - **Live status pill & Nuvio / M3U links:** the landing page shows a live Online / Degraded / GDrive status badge, copyable manifest and M3U playlist links, family profile links (`/p/name/manifest.json`), and Nuvio setup instructions.
@@ -174,7 +174,7 @@ The easiest way to set up and manage everything — no editing config files need
 - **Advanced & safety settings (Section 6):** adjust pacing, search speed limit, memory mode (`auto` / `low` for 512 MB hosts / `standard`), optional Kitsu anime lookup (off by default), preferred subtitle language, monthly bandwidth warning/cap, separate channel rows, album grouping, and gap sync — the defaults are already safe for most people.
 - **Pick your poster/metadata provider & fallback (Section 6):** choose TMDB, Cinemeta/IMDb, optional Kitsu (or AniList/MAL), or optional TVDB with your own API key — automatically falls back if a key isn't set or nothing matches.
 - **Deployment & streaming mode (Section 6):** switch between standard hosting (`auto`), local PC + Cloudflare Tunnel, 24/7 Oracle VPS + Cloudflare Tunnel, self-hosted Cloudflare Worker proxy ([guide](deployment/cloudflare/README.md)), or Cloudflare Workers Paid ($5/mo) direct edge template ([guide](deployment/cloudflare-mtproto/README.md)), plus set your `CF_TUNNEL_URL` when using a tunnel.
-- **HLS segment format (Section 6):** keep `ts` (default MPEG-TS, works everywhere) or switch to `fmp4` for AV1, VP9, and HDR HLS streams.
+- **HLS segment format (Section 6):** keep `ts` (default MPEG-TS, works everywhere); `fmp4` is experimental / not yet ready for playback.
 - **Own Google Drive via rclone (Section 6):** turn on personal Google Drive browsing by pointing the addon to your `rclone serve http` server (with optional username/password and root folder path), then click **Test rclone connection** to verify it before saving. Saving clears the Drive cache right away.
 
 **How to turn on the new features in `/configure`:**
@@ -183,9 +183,9 @@ The easiest way to set up and manage everything — no editing config files need
 | :--- | :--- | :--- |
 | **Manual Upload Tagging** | **Section 13** (Upload Tagging) | Enter title, IMDb/anime ID, type, and starting season/episode, click **Start Session**, upload files to Telegram, then click **Stop Session** when done. Use **Quick-Tag** for older uploads. |
 | **Google Drive via `rclone`** | **Section 6** (Google Drive) | Turn on **Enable Google Drive (rclone)**, paste your `rclone serve http` URL (plus optional username, password, and starting folder), click **Test rclone connection**, then **Save & apply**. |
-| **Cloudflare Tunnel (free)** | **Section 6** (Deployment mode) | Pick `local_tunnel` (your PC) or `cloud_vps` (Oracle VPS), paste your `https://...` tunnel URL into `CF_TUNNEL_URL`, then **Save & apply**. |
+| **Cloudflare Tunnel** | **Section 6** (Deployment mode) | Pick `local_tunnel` (your PC) or `cloud_vps` (Oracle VPS), paste your `https://...` tunnel URL into `CF_TUNNEL_URL`, then **Save & apply**. *(See [Cloudflare plan note](#which-cloudflare-option-should-i-pick).)* |
 | **Cloudflare Worker proxy** | **Section 6** (Cloudflare stream) | Pick `cloudflare` or `both` in `CF_STREAM_MODE`, enter your deployed Worker HTTPS URL (`CF_STREAM_URL`) and the same 16+ char `CF_STREAM_SECRET`, then **Save & apply**. |
-| **`fMP4` HLS (AV1 / VP9 / HDR)** | **Section 6** (HLS segment format) | Change `HLS_SEGMENT_TYPE` from `ts` to `fmp4`, then **Save & apply**. |
+| **`fMP4` HLS (experimental)** | **Section 6** (HLS segment format) | Keep `HLS_SEGMENT_TYPE=ts` for playback; `fmp4` is experimental / not yet ready for playback. |
 | **Anime / TVDB lookup** | **Section 6** (Metadata) | Turn on `ENABLE_ANIME_KITSU` (or `ENABLE_TVDB` with `TVDB_API_KEY`) and pick `META_PROVIDER` / `META_FALLBACK_PROVIDER`, then **Save & apply**. |
 | **Family profiles & M3U** | Top link box / Landing page | Type a profile name (for example `kids`) to copy `/p/kids/manifest.json` for Stremio/Nuvio, or copy `/playlist.m3u` for VLC/MPV/Kodi. |
 
@@ -227,14 +227,14 @@ Connect your own personal Google Drive alongside Telegram — great as a second 
 
 1. On your PC or VPS where `rclone` is installed and signed in to your Google Drive, start the read-only HTTP server:
    ```bash
-   rclone serve http mygdrive:Media --addr 127.0.0.1:8080 --user myuser --pass mypassword
+   rclone serve http mygdrive:Media --addr 127.0.0.1:8080 --user myuser --htpasswd /path/to/htpasswd
    ```
-   *(Replace `mygdrive:Media` with your own rclone remote name and folder.)*
+   *(Replace `mygdrive:Media` with your own rclone remote name and folder. You can also set the `RCLONE_PASS` environment variable instead of passing `--pass` on the command line, since CLI flags are visible in process lists.)*
 2. Open `/configure` → **Section 6 (Google Drive via rclone)**.
 3. Turn on **Enable Google Drive (rclone)**.
 4. Fill in:
-   - **rclone URL:** e.g. `http://127.0.0.1:8080` (local PC/LAN IPs are allowed; cloud-metadata/link-local addresses are blocked for safety).
-   - **Username / Password:** the same `--user` and `--pass` you passed to `rclone` (password is stored as a secret and never shown again).
+   - **rclone URL:** e.g. `http://127.0.0.1:8080` for a local Python run, or `http://host.docker.internal:8080` when running inside **Docker Compose** (local PC/LAN IPs are allowed; cloud-metadata/link-local addresses are blocked for safety).
+   - **Username / Password:** the same `--user` and password configured via `--htpasswd` or `RCLONE_PASS` (password is stored as a secret and never shown again).
    - **Root folder:** leave `/` to scan the served folder, or set a subfolder like `/Videos`.
    - **Cache TTL:** how many seconds to keep directory listings cached (default `300`).
 5. Click **Test rclone connection** to make sure the addon can reach your server.
@@ -254,13 +254,21 @@ All Cloudflare options are optional — pick the one that matches where you run 
 
 | Option | Monthly cost | Uses Render bandwidth? | Best for | Setup guide |
 | :--- | :--- | :--- | :--- | :--- |
-| **PC + Cloudflare Tunnel** | Free | No (streams from your PC) | Watching while your PC is on, with a safe HTTPS link and no router port-forwarding | [cloudflare-tunnel/README.md](deployment/cloudflare-tunnel/README.md) |
-| **Oracle Free VPS + Cloudflare Tunnel** | Free | No (Oracle gives 10 TB/mo) | Best free 24/7 setup while your PC stays off | [oracle-vps/README.md](deployment/oracle-vps/README.md) |
-| **Cloudflare Worker HTTP Proxy** | Free / Workers tier | Yes (traffic still passes through your server) | Custom HTTPS stream domain + expiring HMAC-signed `/stream/` links (never shares Telegram secrets with Cloudflare) | [cloudflare/README.md](deployment/cloudflare/README.md) |
-| **Cloudflare Workers Paid (MTProto)** | \$5/mo | No (direct from edge) | *Template & guide only* — this repo provides `wrangler.toml` and architecture notes, not a bundled `src/index.js` | [cloudflare-mtproto/README.md](deployment/cloudflare-mtproto/README.md) |
+| **PC + Cloudflare Tunnel** | Paid Cloudflare plan required for video *(see note below)* | No (streams from your PC) | Watching while your PC is on, with an HTTPS link and no router port-forwarding | [cloudflare-tunnel/README.md](deployment/cloudflare-tunnel/README.md) |
+| **Oracle Free VPS + Cloudflare Tunnel** | Free VPS *(paid Cloudflare plan required for video — see note below)* | No (Oracle gives 10 TB/mo) | 24/7 setup while your PC stays off | [oracle-vps/README.md](deployment/oracle-vps/README.md) |
+| **Cloudflare Worker HTTP Proxy** | **Workers Paid from \$5/mo** | Yes (traffic still passes through your server) | Custom HTTPS stream domain + expiring HMAC-signed `/stream/` links (never shares Telegram secrets with Cloudflare) | [cloudflare/README.md](deployment/cloudflare/README.md) |
+| **Cloudflare Workers Paid (MTProto)** | **\$5/mo+** | No (direct from edge) | *Template & guide only* — this repo provides `wrangler.toml` and architecture notes, not a bundled `src/index.js` | [cloudflare-mtproto/README.md](deployment/cloudflare-mtproto/README.md) |
+
+> [!WARNING]
+> **Cloudflare streaming bandwidth & paid-plan rules:**
+> Under Cloudflare's [Service-Specific Terms — Content Delivery Network (Free, Pro, or Business)](https://www.cloudflare.com/service-specific-terms-application-services/), serving video and other large files through Cloudflare's CDN requires an **Enterprise** plan or qualifying **Paid Services** (such as Developer Platform / **Workers Paid**, **R2**, **Images**, or **Stream**). Otherwise, Cloudflare reserves the right to limit or disable your CDN access (with reasonable effort to notify you).
+>
+> - **Turning off caching is not enough:** this addon sets `Cache-Control: no-store` and `cacheTtl: 0`, which stops Cloudflare from storing video files, **but does not exempt CDN or Tunnel video streaming from those rules.**
+> - **Workers Paid is required for Cloudflare streaming:** per [Cloudflare Workers Pricing](https://developers.cloudflare.com/workers/platform/pricing/), **Workers Paid starts at \$5 USD/month** and includes **10 million requests/month** (+\$0.30/million after), **30 million CPU ms/month** (+\$0.02/million after), up to **5 minutes CPU time per request** (default 30s), and **no extra charges for data transfer (egress) or bandwidth**. Products like **Cloudflare Stream**, **R2**, and **Durable Objects** are billed separately if used.
+> - **Want a 100% free setup with zero Cloudflare video restrictions?** Run the addon directly on your PC or **Oracle Cloud Always Free VPS** (10 TB/month outbound) with your own HTTPS proxy (**Caddy**, **Traefik**, or **Nginx + Let's Encrypt**), or connect privately using **Tailscale** or **WireGuard**.
 
 > [!TIP]
-> Most users get the best free experience from **Oracle Free VPS + Cloudflare Tunnel** (24/7, 10 TB/mo) or **PC + Cloudflare Tunnel** (simplest home setup). None of the Cloudflare Tunnel or HTTP Proxy modes ever share your Telegram session string with Cloudflare.
+> None of the Cloudflare Tunnel or HTTP Proxy modes ever share your Telegram session string or bot token with Cloudflare — your Telegram login always stays on your own server.
 
 ---
 
@@ -510,7 +518,7 @@ Settings saved in `/configure` override environment variables. Items marked `(en
 | `ALBUM_DEBOUNCE_S` | No | `0.75` (`0.0–5.0`) | Coalesce window for `media_group_id` SQLite writes (flushed on search/recent/stop). |
 | `ENABLE_GAP_SYNC` | No | `true` | One-shot cooldown-gated `sync_channels(force=False)` on message ID gaps. |
 | `MEMORY_MODE` | No | `auto` (`auto`/`low`/`standard`) | Memory tuning profile (`low` for 512 MB hosts such as Render free tier; `auto` detects low-RAM containers). |
-| `HLS_SEGMENT_TYPE` | No | `ts` (`ts`/`fmp4`) | HLS segment format (`ts` default MPEG-TS; opt-in `fmp4` enables AV1/VP9/HDR HLS). |
+| `HLS_SEGMENT_TYPE` | No | `ts` (`ts`/`fmp4`) | HLS segment format (keep `ts` default MPEG-TS; `fmp4` is experimental / not yet ready for playback). |
 | `ENABLE_ANIME_KITSU` | No | `false` | Optional anime metadata lookup via Kitsu (off by default). |
 | `PREFERRED_SUB_LANG` | No | `""` | Optional preferred subtitle language code (2–3 lowercase letters, e.g. `en`, `hi`, `jpn`). |
 | `MONTHLY_BANDWIDTH_WARN_GB` | No | `0` (`0–100000`) | Monthly outbound bandwidth warning threshold in GB (`0` = disabled). |
@@ -522,7 +530,7 @@ Settings saved in `/configure` override environment variables. Items marked `(en
 | `TVDB_PIN` | No | — | Optional TheTVDB subscriber PIN (secret; never echoed in `/configure`). |
 | `DEPLOYMENT_MODE` | No | `auto` (`auto`/`local_tunnel`/`cloud_vps`/`cloud_worker`/`cloud_worker_mtproto`) | Selects streaming/deployment mode in `/configure` and enables mode-specific URL routing and warnings. |
 | `CF_TUNNEL_URL` | No | — | HTTPS URL of your Cloudflare Tunnel; automatically used for manifest/stream links in `local_tunnel` / `cloud_vps` when `ADDON_URL` is empty or `localhost`. |
-| `CF_STREAM_MODE` | No | `off` (`off`/`cloudflare`/`both`) | Stream link mode for optional self-hosted Cloudflare Worker proxy or MTProto edge Worker. |
+| `CF_STREAM_MODE` | No | `off` (`off`/`cloudflare`/`both`) | Stream link mode for optional self-hosted Cloudflare Worker proxy or MTProto edge Worker *(video serving requires qualifying Paid Services such as Workers Paid from \$5/mo under Cloudflare CDN terms)*. |
 | `CF_STREAM_URL` | No | — | HTTPS URL of your deployed Cloudflare Worker (`deployment/cloudflare/worker.js` or `deployment/cloudflare-mtproto/`). |
 | `CF_STREAM_SECRET` | No | — | HMAC signing secret shared with your Worker (secret, min 16 chars when enabled; never echoed). |
 | `CF_STREAM_TTL_HOURS` | No | `24` (`1–168`) | Expiry lifetime in hours for HMAC-signed Cloudflare stream links. |

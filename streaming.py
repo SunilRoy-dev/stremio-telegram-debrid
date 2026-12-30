@@ -147,6 +147,20 @@ def decode_subtitle_to_utf8(raw: bytes) -> Tuple[bytes, str]:
         except UnicodeDecodeError:
             pass
 
+    if len(raw) >= 4 and raw.startswith(b"\xff\xfe\x00\x00"):
+        try:
+            text = raw[4:].decode("utf-32-le", errors="strict")
+            return text.encode("utf-8"), "utf-32-le"
+        except UnicodeDecodeError:
+            pass
+
+    if len(raw) >= 4 and raw.startswith(b"\x00\x00\xfe\xff"):
+        try:
+            text = raw[4:].decode("utf-32-be", errors="strict")
+            return text.encode("utf-8"), "utf-32-be"
+        except UnicodeDecodeError:
+            pass
+
     if len(raw) >= 2 and raw.startswith(b"\xff\xfe") and not raw.startswith(b"\xff\xfe\x00\x00"):
         try:
             text = raw[2:].decode("utf-16-le", errors="strict")
@@ -415,7 +429,10 @@ def parse_http_range(range_header: Optional[str], total_size: int) -> Tuple[int,
     if total_size <= 0:
         if range_header:
             m0 = re.match(range_re, range_header, re.IGNORECASE | re.ASCII)
-            if m0 and (m0.group(1) or m0.group(2)):
+            if (m0 and (m0.group(1) or m0.group(2))) or (
+                not m0
+                and re.match(r"^\s*bytes\s*=\s*[0-9]*\s*-\s*[0-9]*\s*$", range_header, re.IGNORECASE | re.ASCII)
+            ):
                 raise HTTPException(
                     status_code=416,
                     detail="Range Not Satisfiable",
@@ -776,8 +793,8 @@ def record_play(
     display_name: str,
     total_size: int,
     position: int,
-    chat_id,
-    msg_id,
+    chat_id=None,
+    msg_id=None,
     profile: str = "",
 ):
     if request.method != "GET" or is_internal_request(request):
@@ -891,7 +908,7 @@ async def stream_telegram_parts(chat_id_val, chunks: List[dict], start: int, end
                     msg, offset=offset_blocks, limit=needed_blocks
                 )
                 async for block in stream_gen:
-                    is_eof_block = (cur_blk_idx + 1) * BLOCK_SIZE >= chunk_size
+                    is_eof_block = chunk_size > 0 and (cur_blk_idx + 1) * BLOCK_SIZE >= chunk_size
                     if block and (len(block) == BLOCK_SIZE or is_eof_block):
                         _block_cache_put(_block_cache_key(chat_id_val, msg, cur_blk_idx), block)
                     cur_blk_idx += 1
@@ -1083,6 +1100,8 @@ def is_internal_request(request: Request) -> bool:
     is_loopback = request.client is not None and request.client.host in ("127.0.0.1", "::1")
     if not is_loopback:
         return False
+    if any(request.headers.get(h) for h in _PROXY_DISQUALIFYING_HEADERS):
+        return False
     tok = request.query_params.get("internal_token", "")
     if tok:
         import hmac
@@ -1090,7 +1109,7 @@ def is_internal_request(request: Request) -> bool:
         return hmac.compare_digest(tok.encode("utf-8"), get_internal_request_token().encode("utf-8"))
     if request.query_params.get("internal") != "1":
         return False
-    return not any(request.headers.get(h) for h in _PROXY_DISQUALIFYING_HEADERS)
+    return True
 
 
 @router.api_route("/stream/subtitle/{chat_id}/{message_id}/{filename:path}", methods=["GET", "HEAD"])
@@ -1140,7 +1159,7 @@ async def tg_subtitle_proxy(
     else:
         content_type = "text/plain; charset=utf-8"
 
-    cache_key = (str(chat_id_val), message_id, _media_sig(msg))
+    cache_key = (str(chat_id_val), message_id, _media_sig(msg), bool(is_text_sub))
     cached = _sub_cache_get(cache_key)
     headers = {
         "Content-Disposition": content_disposition(filename),
@@ -1398,7 +1417,7 @@ async def tg_zip_stream_proxy(
     is_deflated = target_entry.compress_type == zipfile.ZIP_DEFLATED
     if is_deflated:
         # Compressed ZIP entries cannot seek efficiently; do not falsely advertise byte ranges
-        start, end, is_partial = 0, max(0, file_size - 1), False
+        start, end, is_partial = 0, file_size - 1, False
         headers = build_stream_headers(filename, start, end, file_size, False)
         headers["Accept-Ranges"] = "none"
         status_code = 200

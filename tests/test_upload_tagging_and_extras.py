@@ -131,6 +131,11 @@ def isolated_env(tmp_path, monkeypatch, isolated_cache):
     monkeypatch.setattr(config_store, "DATA_DIR", str(data_dir))
     monkeypatch.setattr(config_store, "CONFIG_FILE", str(cfg_file))
 
+    saved_cfg = {
+        k: v
+        for k, v in vars(Config).items()
+        if k.isupper() and not callable(v) and not isinstance(v, (classmethod, staticmethod, property))
+    }
     monkeypatch.setattr(Config, "API_KEY", "")
     monkeypatch.setattr(Config, "ADDON_URL", "http://test")
     monkeypatch.setattr(Config, "RATE_LIMIT_ENABLED", False)
@@ -150,6 +155,8 @@ def isolated_env(tmp_path, monkeypatch, isolated_cache):
 
     yield tmp_path, data_dir, cfg_file
 
+    for k, v in saved_cfg.items():
+        setattr(Config, k, v)
     wizard._sessions.clear()
     if hasattr(wizard, "_failed_logins"):
         wizard._failed_logins.clear()

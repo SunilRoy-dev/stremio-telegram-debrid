@@ -232,15 +232,50 @@ _CF_PROXY_STREAM_PREFIXES = (
 
 
 def _is_cf_proxy_stream_path(path: str) -> bool:
-    if not isinstance(path, str) or "\\" in path or "\x00" in path:
+    if not isinstance(path, str) or not path or not path.startswith("/") or path.startswith("//"):
         return False
-    for seg in path.split("/"):
+    if "\\" in path or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return False
+    lower_raw = path.lower()
+    if "%00" in lower_raw or "%5c" in lower_raw:
+        return False
+    if any(seg in (".", "..") for seg in path.split("/")):
+        return False
+    candidate = path
+    for _ in range(3):
+        decoded = urllib.parse.unquote(candidate)
+        if "\\" in decoded or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded):
+            return False
+        if any(seg in (".", "..") for seg in decoded.split("/")):
+            return False
+        if decoded == candidate:
+            break
+        candidate = decoded
+    if not path.startswith(_CF_PROXY_STREAM_PREFIXES):
+        return False
+    raw_segs = path[1:].split("/")
+    if len(raw_segs) < 5:
+        return False
+    root, kind, seg2, seg3, *rest = raw_segs
+    if root != "stream" or not seg2 or not seg3 or not "/".join(rest):
+        return False
+    for seg in (root, kind, seg2, seg3):
         if seg in (".", ".."):
             return False
-        dec = urllib.parse.unquote(seg)
-        if dec in (".", "..") or "\\" in dec or "\x00" in dec:
-            return False
-    return path.startswith(_CF_PROXY_STREAM_PREFIXES)
+        seg_cur = seg
+        for _ in range(3):
+            seg_dec = urllib.parse.unquote(seg_cur)
+            if (
+                "/" in seg_dec
+                or "\\" in seg_dec
+                or seg_dec in (".", "..")
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in seg_dec)
+            ):
+                return False
+            if seg_dec == seg_cur:
+                break
+            seg_cur = seg_dec
+    return True
 
 
 def _has_valid_cf_proxy_secret(request: Request) -> bool:
@@ -1378,23 +1413,35 @@ async def addon_middleware(request: Request, call_next):
     if _is_cf_proxy_stream_path(path) and _has_valid_cf_proxy_secret(request):
         request.state.cf_proxy_authed = True
     # Only honor internal requests via per-process token or direct proxy-free loopback
+    proxy_headers = getattr(
+        streaming,
+        "_PROXY_DISQUALIFYING_HEADERS",
+        (
+            "x-forwarded-for", "x-real-ip", "cf-connecting-ip", "cf-ray",
+            "true-client-ip", "forwarded", "x-forwarded-proto", "x-forwarded-host",
+        ),
+    )
     is_loopback = request.client is not None and request.client.host in ("127.0.0.1", "::1")
+    has_proxy_hdr = any(request.headers.get(h) for h in proxy_headers)
     tok = request.query_params.get("internal_token", "")
-    if tok and is_loopback and not getattr(request.state, "cf_proxy_authed", False):
-        from config import get_internal_request_token
-        is_internal = hmac.compare_digest(tok.encode("utf-8"), get_internal_request_token().encode("utf-8"))
+    if tok:
+        tok_fn = getattr(streaming, "_is_valid_internal_token_request", None)
+        if callable(tok_fn):
+            is_internal = bool(tok_fn(request))
+        else:
+            from config import get_internal_request_token
+            is_internal = (
+                is_loopback
+                and not getattr(request.state, "cf_proxy_authed", False)
+                and not has_proxy_hdr
+                and hmac.compare_digest(tok.encode("utf-8"), get_internal_request_token().encode("utf-8"))
+            )
     else:
         is_internal = (
             request.query_params.get("internal") == "1"
             and is_loopback
             and not getattr(request.state, "cf_proxy_authed", False)
-            and not any(
-                request.headers.get(h)
-                for h in (
-                    "x-forwarded-for", "x-real-ip", "cf-connecting-ip", "cf-ray",
-                    "true-client-ip", "forwarded", "x-forwarded-proto", "x-forwarded-host",
-                )
-            )
+            and not has_proxy_hdr
         )
     request.state.is_internal = is_internal
     if Config.RATE_LIMIT_ENABLED and not is_internal:
@@ -1899,6 +1946,7 @@ async def playlist_m3u(request: Request, api_key: str = ""):
         safe_url = re.sub(r"[\r\n\x00]+", "", stream_url)
         entries.append((sort_date, sort_id, safe_title, safe_group, safe_url))
 
+    gd_entries = []
     if gdrive.is_gdrive_enabled():
         try:
             gd_videos = await gdrive.gdrive_client.get_videos()
@@ -1913,13 +1961,20 @@ async def playlist_m3u(request: Request, api_key: str = ""):
                         v_url = signed_v
                 v_title = _sanitize_m3u_field(v.get("title") or v["name"]) or v["id"]
                 v_group = "GDrive Series" if v.get("media_type") == "series" else "GDrive Movies"
-                entries.append((0, 0, v_title, v_group, re.sub(r"[\r\n\x00]+", "", v_url)))
+                gd_entries.append((0, 0, v_title, v_group, re.sub(r"[\r\n\x00]+", "", v_url)))
         except Exception:
             pass
 
     entries.sort(key=lambda e: (e[0], e[1]), reverse=True)
+    max_playlist = 500
+    if gd_entries and len(entries) + len(gd_entries) > max_playlist:
+        gd_cap = min(len(gd_entries), 200)
+        tg_cap = max(0, max_playlist - gd_cap)
+        selected_entries = entries[:tg_cap] + gd_entries[:gd_cap]
+    else:
+        selected_entries = (entries + gd_entries)[:max_playlist]
     lines = ["#EXTM3U"]
-    for _, _, safe_title, safe_group, safe_url in entries[:500]:
+    for _, _, safe_title, safe_group, safe_url in selected_entries:
         lines.append(f'#EXTINF:-1 tvg-name="{safe_title}" group-title="{safe_group}",{safe_title}')
         lines.append(safe_url)
 
@@ -1974,7 +2029,16 @@ async def preview_gdrive_player(file_id: str, request: Request, api_key: str = "
         for s in subs
     ]
     base_url = _addon_url()
-    copy_url = f"{base_url}{direct_url}" if base_url else direct_url
+    raw_copy_url = f"{base_url}{direct_url}" if base_url else direct_url
+    if raw_copy_url and str(getattr(Config, "CF_STREAM_MODE", "off") or "off").strip().lower() == "cloudflare":
+        from catalog import is_cf_stream_enabled, sign_cf_stream_url
+        if is_cf_stream_enabled():
+            signed_copy = sign_cf_stream_url(raw_copy_url)
+            copy_url = signed_copy or raw_copy_url
+        else:
+            copy_url = raw_copy_url
+    else:
+        copy_url = raw_copy_url
     badges_list = [("badge", "GDrive")]
     if entry.get("resolution") and entry["resolution"] != "Unknown":
         badges_list.append(("badge", entry["resolution"]))
@@ -2018,7 +2082,15 @@ async def preview_gdrive_player(file_id: str, request: Request, api_key: str = "
         direct_links_html=direct_links_html,
         config_json=_js_safe_json(player_cfg),
     )
-    return HTMLResponse(content=html, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    return HTMLResponse(
+        content=html,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-store",
+            "X-Robots-Tag": "noindex, nofollow",
+        },
+    )
 
 
 @app.get("/preview/{chat_id}/{message_ids}", response_class=HTMLResponse)
@@ -2890,10 +2962,10 @@ async def meta_handler(type: str, meta_id: str, request: Request = None, api_key
         if type == "series":
             all_series = await gdrive.gdrive_client.get_videos(media_type="series")
             show_title_key = (entry.get("title") or "").strip().lower()
-            entry_show_dir = entry.get("show_dir") or entry.get("dir_path") or ""
+            entry_show_dir = (entry.get("show_dir") or entry.get("dir_path") or "").lower()
             siblings = [
                 v for v in all_series
-                if (v.get("show_dir") or v.get("dir_path") or "") == entry_show_dir
+                if (v.get("show_dir") or v.get("dir_path") or "").lower() == entry_show_dir
                 and ((v.get("title") or "").strip().lower() == show_title_key or not show_title_key)
             ]
             if not siblings:
@@ -3805,7 +3877,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
         entry = await gdrive.gdrive_client.get_file_by_id(stream_id)
         if not entry or entry.get("kind") != "video":
             return {"streams": [], "cacheMaxAge": 0}
-        streams = _build_gdrive_stream_entries([entry], actual_key)
+        streams = await _build_gdrive_stream_entries_with_subs([entry], actual_key, profile=profile)
         return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
 
     if stream_id.startswith("tgfile_"):
@@ -4872,69 +4944,75 @@ async def stream_gdrive_file(file_id: str, filename: str, request: Request, api_
         logger.warning(f"rclone Google Drive upstream error for {file_id}: {gdrive._sanitize_upstream_error(e)}")
         raise HTTPException(status_code=502, detail=gdrive._sanitize_upstream_error(e))
 
-    resp_headers = {
-        "Accept-Ranges": upstream.headers.get("accept-ranges", "bytes"),
-        "Cache-Control": "no-store",
-        "Content-Type": upstream.headers.get("content-type") or entry.get("mime") or "application/octet-stream",
-        "Content-Disposition": streaming.content_disposition(entry["name"]),
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
-        "X-Content-Type-Options": "nosniff",
-    }
-    for hdr in ("content-length", "content-range", "etag", "last-modified"):
-        val = upstream.headers.get(hdr)
-        if val is not None:
-            resp_headers[hdr.title()] = val
+    try:
+        upstream_enc = (upstream.headers.get("content-encoding") or "").strip().lower()
+        has_encoded_body = bool(upstream_enc and upstream_enc != "identity")
+        resp_headers = {
+            "Accept-Ranges": upstream.headers.get("accept-ranges", "bytes"),
+            "Cache-Control": "no-store",
+            "Content-Type": upstream.headers.get("content-type") or entry.get("mime") or "application/octet-stream",
+            "Content-Disposition": streaming.content_disposition(entry["name"]),
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if has_encoded_body:
+            resp_headers["Content-Encoding"] = upstream.headers["content-encoding"].strip()
+        for hdr in ("content-length", "content-range", "etag", "last-modified"):
+            val = upstream.headers.get(hdr)
+            if val is not None:
+                resp_headers[hdr.title()] = val
 
-    status_code = upstream.status_code
-    if request.method == "HEAD":
-        try:
+        status_code = upstream.status_code
+        if request.method == "HEAD":
             await upstream.aclose()
-        finally:
-            pass
-        return Response(status_code=status_code, headers=resp_headers)
+            return Response(status_code=status_code, headers=resp_headers)
 
-    if status_code not in (200, 206, 416):
-        await upstream.aclose()
-        raise HTTPException(status_code=502 if status_code >= 500 else status_code, detail="Upstream rclone error")
+        if status_code not in (200, 206, 416):
+            raise HTTPException(status_code=502 if status_code >= 500 else status_code, detail="Upstream rclone error")
 
-    is_ok_stream = 200 <= status_code < 300
-    if is_ok_stream:
-        profile = str(request.query_params.get("profile", "") or getattr(request.state, "profile", "") or "").strip()[:64]
-        start_pos = 0
-        cr_hdr = upstream.headers.get("content-range", "")
-        if cr_hdr.startswith("bytes "):
+        is_ok_stream = 200 <= status_code < 300
+        if is_ok_stream:
+            profile = str(request.query_params.get("profile", "") or getattr(request.state, "profile", "") or "").strip()[:64]
+            start_pos = 0
+            cr_hdr = upstream.headers.get("content-range", "")
+            if cr_hdr.startswith("bytes "):
+                try:
+                    start_pos = max(0, int(cr_hdr[6:].split("-", 1)[0]))
+                except (ValueError, IndexError):
+                    start_pos = 0
+            streaming.record_play(
+                request,
+                f"gdrive:{file_id}",
+                file_id,
+                entry["name"],
+                int(entry.get("size") or 0),
+                start_pos,
+                chat_id=None,
+                msg_id=None,
+                profile=profile,
+            )
+
+        async def _body_iter():
             try:
-                start_pos = max(0, int(cr_hdr[6:].split("-", 1)[0]))
-            except (ValueError, IndexError):
-                start_pos = 0
-        streaming.record_play(
-            request,
-            f"gdrive:{file_id}",
-            file_id,
-            entry["name"],
-            int(entry.get("size") or 0),
-            start_pos,
-            profile=profile,
+                async for chunk in upstream.aiter_raw(chunk_size=65536):
+                    if chunk:
+                        if not is_internal and is_ok_stream:
+                            streaming._record_bandwidth_bytes(len(chunk))
+                        yield chunk
+            finally:
+                await upstream.aclose()
+
+        from starlette.background import BackgroundTask
+        return StreamingResponse(
+            _body_iter(),
+            status_code=status_code,
+            headers=resp_headers,
+            background=BackgroundTask(upstream.aclose),
         )
-
-    async def _body_iter():
-        try:
-            async for chunk in upstream.aiter_bytes(chunk_size=65536):
-                if chunk:
-                    if not is_internal and is_ok_stream:
-                        streaming._record_bandwidth_bytes(len(chunk))
-                    yield chunk
-        finally:
-            await upstream.aclose()
-
-    from starlette.background import BackgroundTask
-    return StreamingResponse(
-        _body_iter(),
-        status_code=status_code,
-        headers=resp_headers,
-        background=BackgroundTask(upstream.aclose),
-    )
+    except BaseException:
+        await upstream.aclose()
+        raise
 
 
 @app.api_route("/stream/gdrive-sub/rclone/{file_id}/{filename}", methods=["GET", "HEAD"])
@@ -4978,8 +5056,9 @@ async def stream_gdrive_subtitle(file_id: str, filename: str, request: Request, 
             "X-Content-Type-Options": "nosniff",
         }
         cl = upstream.headers.get("content-length")
+        upstream_enc = (upstream.headers.get("content-encoding") or "").strip().lower()
         if request.method == "HEAD":
-            if cl is not None:
+            if cl is not None and not (upstream_enc and upstream_enc != "identity"):
                 headers["Content-Length"] = cl
             return Response(status_code=200, headers=headers)
 
