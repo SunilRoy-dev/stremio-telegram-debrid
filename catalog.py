@@ -16,6 +16,7 @@ from utils import (
     SUBTITLE_EXTS,
     behavior_hints,
     clean_title_prefix,
+    extract_series_binge_key,
     format_size,
     get_container_badge,
     get_message_filename,
@@ -24,6 +25,7 @@ from utils import (
     is_subtitle_file,
     is_video_file,
     is_video_media,
+    make_tg_binge_group,
     matches_subtitle,
     media_size,
     normalize_title,
@@ -1403,6 +1405,8 @@ async def build_streams_for_split(
     cached_messages=None,
     entry_filter=None,
     profile: str = "",
+    binge_group_base: str = "",
+    binge_show_key: str = "",
 ) -> list:
     """
     Build Stremio stream entries for a multi-part file.
@@ -1449,6 +1453,8 @@ async def build_streams_for_split(
                 url = f"{eff_base}/stream/zip/{chat_id}/{msg_ids}/{urllib.parse.quote(entry.filename, safe='')}{qs}"
                 subs = await find_subtitles_for_video(entry.filename, api_key=actual_key, cached_messages=cached_messages)
                 sz = int(getattr(entry, "file_size", 0) or 0)
+                zip_show_key = binge_show_key or extract_series_binge_key(entry.filename)
+                zip_bg = make_tg_binge_group(chat_id, zip_show_key, entry_res, "zip") if zip_show_key else ""
                 stream_item = {
                     "name": f"▶ TG ZIP Play{entry_tag}",
                     "title": (
@@ -1458,7 +1464,7 @@ async def build_streams_for_split(
                     ),
                     "url": url,
                     "subtitles": subs,
-                    "behaviorHints": behavior_hints(entry.filename, sz),
+                    "behaviorHints": behavior_hints(entry.filename, sz, binge_group=zip_bg or None),
                     "_res_score": get_resolution_score(entry_res),
                     "_file_size": sz,
                     "_group_size": sz,
@@ -1474,6 +1480,9 @@ async def build_streams_for_split(
 
     total_size = sum(media_size(m) for m in parts)
     subs = await find_subtitles_for_video(base_name, api_key=actual_key, cached_messages=cached_messages)
+    hls_bg = f"{binge_group_base}-hls" if binge_group_base else None
+    mhls_bg = f"{binge_group_base}-mhls" if binge_group_base else None
+    split_bg = f"{binge_group_base}-split" if binge_group_base else None
 
     if len(parts) > 1 and await is_standalone_container_parts(chat_id, parts):
         out = []
@@ -1502,7 +1511,7 @@ async def build_streams_for_split(
                 "title": f"{base_name}\n{title_meta} | 📦 {format_size(total_size)}{warn_line}",
                 "url": hls_url,
                 "subtitles": subs,
-                "behaviorHints": behavior_hints(base_name, total_size),
+                "behaviorHints": behavior_hints(base_name, total_size, binge_group=hls_bg),
                 "_res_score": res_score,
                 "_file_size": total_size,
                 "_group_size": total_size,
@@ -1526,7 +1535,7 @@ async def build_streams_for_split(
                     "title": f"{base_name}\n{master_meta} | 📦 {format_size(total_size)}{warn_line}",
                     "url": master_url,
                     "subtitles": subs,
-                    "behaviorHints": behavior_hints(base_name, total_size),
+                    "behaviorHints": behavior_hints(base_name, total_size, binge_group=mhls_bg),
                     "_res_score": res_score,
                     "_file_size": total_size,
                     "_group_size": total_size,
@@ -1588,7 +1597,7 @@ async def build_streams_for_split(
         ),
         "url": stream_url,
         "subtitles": subs,
-        "behaviorHints": behavior_hints(base_name, total_size),
+        "behaviorHints": behavior_hints(base_name, total_size, binge_group=split_bg),
         "_res_score": res_score,
         "_file_size": total_size,
         "_group_size": total_size,

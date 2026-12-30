@@ -84,6 +84,7 @@ from utils import (
     IMDB_ID_RE,
     behavior_hints,
     clean_title_prefix,
+    extract_series_binge_key,
     format_size,
     get_container_badge,
     get_message_filename,
@@ -92,6 +93,7 @@ from utils import (
     is_subtitle_file,
     is_video_file,
     is_video_media,
+    make_tg_binge_group,
     matches_episode,
     media_size,
     parse_season_episode,
@@ -125,7 +127,7 @@ _SEASON_TAG_RE = re.compile(r"(?<![a-z0-9])(?:s|season[.\-_ ]*)(\d{1,2})(?![a-z0
 _PROFILE_PATH_RE = re.compile(
     r"^(?P<prefix>/[^/]+)?"
     r"/p/(?P<profile>[^/]+)"
-    r"(?P<rest>/(?:manifest\.json|playlist\.m3u|(?:catalog|meta|subtitles|preview)/.+|"
+    r"(?P<rest>/(?:manifest\.json|playlist\.m3u|nuvio-collections\.json|(?:catalog|meta|subtitles|preview)/.+|"
     r"stream/(?!file(?:/|$)|hls(?:/|$)|split(?:/|$)|zip(?:/|$)|subtitle(?:/|$)|gdrive(?:/|$)|gdrive-sub(?:/|$))[^/]+/.+))$"
 )
 _RESERVED_PATH_PREFIXES = frozenset({
@@ -1157,9 +1159,115 @@ def _parse_imdb_request(raw_id: str, media_type: str) -> tuple:
 
 
 def _strip_internal_stream_keys(stream_dict: dict) -> dict:
-    for k in ("_res_score", "_file_size", "_group_size", "_part_idx"):
+    for k in ("_res_score", "_file_size", "_group_size", "_part_idx", "_msg_date"):
         stream_dict.pop(k, None)
     return stream_dict
+
+
+_PROFILE_MAX_QUALITY_CAPS = {
+    "2160p": 2160,
+    "4k": 2160,
+    "1440p": 1440,
+    "1080p": 1080,
+    "720p": 720,
+    "480p": 480,
+}
+
+
+def _profile_prefs_safe(profile: str = "") -> dict:
+    clean_p = normalize_profile_safe(profile)
+    if not clean_p:
+        return {"profile": "", "max_quality": "", "sort_order": "best"}
+    fn = getattr(cache, "get_profile_prefs", None)
+    if callable(fn):
+        try:
+            res = fn(clean_p)
+            if isinstance(res, dict):
+                return {
+                    "profile": clean_p,
+                    "max_quality": str(res.get("max_quality") or "").strip().lower(),
+                    "sort_order": str(res.get("sort_order") or "best").strip().lower(),
+                }
+        except Exception:
+            pass
+    return {"profile": clean_p, "max_quality": "", "sort_order": "best"}
+
+
+def _msg_date_ts(msg) -> float:
+    raw = getattr(msg, "date", None)
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw) if raw > 0 else 0.0
+    ts_fn = getattr(raw, "timestamp", None)
+    if callable(ts_fn):
+        try:
+            val = float(ts_fn())
+            return val if val > 0 else 0.0
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def _stream_res_height(stream_dict: dict) -> int:
+    text = f"{stream_dict.get('name', '')} {stream_dict.get('title', '')}"
+    res = (parse_video_resolution(text) or "").strip().lower()
+    if res in ("4k", "2160p", "uhd"):
+        return 2160
+    if res == "1440p":
+        return 1440
+    if res == "1080p":
+        return 1080
+    if res == "720p":
+        return 720
+    if res == "576p":
+        return 576
+    if res == "480p":
+        return 480
+    if res == "360p":
+        return 360
+    return 0
+
+
+def _stream_video_size(stream_dict: dict) -> int:
+    bh = stream_dict.get("behaviorHints")
+    if isinstance(bh, dict):
+        try:
+            v = int(bh.get("videoSize") or 0)
+            return v if v > 0 else 0
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+def _finalize_streams(streams: list, profile: str = "") -> list:
+    """Apply optional per-profile quality cap / sort order (with safe fallback) then CF stream mode."""
+    items = list(streams or [])
+    prefs = _profile_prefs_safe(profile)
+    max_q = prefs.get("max_quality") or ""
+    sort_order = prefs.get("sort_order") or "best"
+
+    cap_h = _PROFILE_MAX_QUALITY_CAPS.get(max_q, 0)
+    if cap_h > 0 and items:
+        filtered = []
+        for s in items:
+            if not isinstance(s, dict):
+                continue
+            h = _stream_res_height(s)
+            if h == 0 or h <= cap_h:
+                filtered.append(s)
+        if filtered:
+            items = filtered
+
+    if sort_order == "smallest" and len(items) > 1:
+        items.sort(
+            key=lambda s: (
+                0 if _stream_video_size(s) > 0 else 1,
+                _stream_video_size(s),
+                -_stream_res_height(s),
+            )
+        )
+    return apply_cf_stream_mode(items)
 
 
 def _order_messages_if_split(messages: list) -> list:
@@ -1459,6 +1567,8 @@ async def addon_middleware(request: Request, call_next):
         elif (
             path == "/playlist.m3u"
             or path.endswith("/playlist.m3u")
+            or path == "/nuvio-collections.json"
+            or path.endswith("/nuvio-collections.json")
             or "/preview/" in path
             or (
                 path.endswith(".json")
@@ -1985,6 +2095,99 @@ async def playlist_m3u(request: Request, api_key: str = ""):
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": 'inline; filename="playlist.m3u"',
+        },
+    )
+
+
+def _build_nuvio_collections(profile: str = "") -> list:
+    """Build a compact Nuvio-compatible Collections JSON array referencing enabled manifest catalogs."""
+    clean_p = normalize_profile_safe(profile)
+    manifest = get_manifest(profile=clean_p)
+    addon_id = str(manifest.get("id") or "community.telegram.stremio.addon")
+    catalogs = manifest.get("catalogs") if isinstance(manifest.get("catalogs"), list) else []
+
+    movies_src = []
+    series_src = []
+    channels_src = []
+    gdrive_src = []
+    for cat in catalogs:
+        if not isinstance(cat, dict):
+            continue
+        cid = str(cat.get("id") or "").strip()
+        ctype = str(cat.get("type") or "").strip()
+        if not cid or ctype not in ("movie", "series"):
+            continue
+        src = {"addonId": addon_id, "catalogId": cid, "type": ctype}
+        if cid in ("tg-movies", "tg-recent", "tg-continue-movie"):
+            movies_src.append(src)
+        elif cid in ("tg-series", "tg-continue-series"):
+            series_src.append(src)
+        elif cid.startswith("tg-ch-"):
+            channels_src.append(src)
+        elif cid.startswith("gdrive-"):
+            gdrive_src.append(src)
+
+    folders = []
+    if movies_src:
+        folders.append({
+            "id": "tg-folder-movies",
+            "title": "Movies",
+            "hideTitle": False,
+            "tileShape": "POSTER",
+            "catalogSources": movies_src,
+        })
+    if series_src:
+        folders.append({
+            "id": "tg-folder-series",
+            "title": "Series",
+            "hideTitle": False,
+            "tileShape": "POSTER",
+            "catalogSources": series_src,
+        })
+    if channels_src:
+        folders.append({
+            "id": "tg-folder-channels",
+            "title": "Channels",
+            "hideTitle": False,
+            "tileShape": "LANDSCAPE",
+            "catalogSources": channels_src,
+        })
+    if gdrive_src:
+        folders.append({
+            "id": "tg-folder-gdrive",
+            "title": "Google Drive",
+            "hideTitle": False,
+            "tileShape": "POSTER",
+            "catalogSources": gdrive_src,
+        })
+
+    col_id = f"tg-library-{clean_p}" if clean_p else "tg-library"
+    col_title = f"Telegram Library ({clean_p})" if clean_p else "Telegram Library"
+    return [{
+        "id": col_id,
+        "title": col_title,
+        "pinToTop": False,
+        "viewMode": "TABBED_GRID",
+        "showAllTab": False,
+        "focusGlowEnabled": True,
+        "folders": folders,
+    }]
+
+
+@app.get("/nuvio-collections.json", dependencies=[Depends(verify_api_key)])
+@app.get("/{api_key}/nuvio-collections.json", dependencies=[Depends(verify_api_key)])
+async def nuvio_collections_json(request: Request, api_key: str = ""):
+    """Compact Nuvio Collections JSON export built from enabled manifest catalogs (0 Telegram RPCs)."""
+    profile = _request_profile(request)
+    payload = _build_nuvio_collections(profile=profile)
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return Response(
+        content=body,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": 'inline; filename="nuvio-collections.json"',
         },
     )
 
@@ -3251,6 +3454,7 @@ def _append_direct_and_optional_hls_streams(
     subs: list,
     with_sort_keys: bool = False,
     profile: str = "",
+    binge_group: str = "",
 ) -> None:
     base_url = _addon_url()
     media = getattr(msg, "video", None) or getattr(msg, "document", None) or getattr(msg, "audio", None)
@@ -3270,7 +3474,7 @@ def _append_direct_and_optional_hls_streams(
         "title": f"{file_name}\n💾 Direct stream{extra_suffix} | 📦 {format_size(file_size)}",
         "url": stream_url,
         "subtitles": subs,
-        "behaviorHints": behavior_hints(file_name, file_size),
+        "behaviorHints": behavior_hints(file_name, file_size, binge_group=binge_group or None),
     }
     if preview_url:
         entry["previewUrl"] = preview_url
@@ -3293,7 +3497,11 @@ def _append_direct_and_optional_hls_streams(
             "title": f"{file_name}\n{master_meta} | 📦 {format_size(file_size)}{warn_line}",
             "url": master_url,
             "subtitles": subs,
-            "behaviorHints": behavior_hints(file_name, file_size),
+            "behaviorHints": behavior_hints(
+                file_name,
+                file_size,
+                binge_group=(f"{binge_group}-mhls" if binge_group else None),
+            ),
         }
         if preview_url:
             hls_entry["previewUrl"] = preview_url
@@ -3317,6 +3525,7 @@ async def _expand_standalone_zip_streams(
     entry_filter=None,
     with_sort_keys: bool = False,
     profile: str = "",
+    binge_show_key: str = "",
 ) -> list:
     if tg_client_manager.client is None:
         return []
@@ -3336,6 +3545,8 @@ async def _expand_standalone_zip_streams(
             f"{urllib.parse.quote(entry.filename, safe='')}{stream_qs(actual_key, type_str, profile=profile)}"
         )
         subs = await find_subtitles_for_video(entry.filename, api_key=actual_key, cached_messages=cached_messages)
+        zip_show_key = binge_show_key or extract_series_binge_key(entry.filename)
+        zip_bg = make_tg_binge_group(chat_id, zip_show_key, entry_res, "zip") if zip_show_key else ""
         s_item = {
             "name": f"▶ TG ZIP Play{res_tag(entry_res)}",
             "title": (
@@ -3345,7 +3556,7 @@ async def _expand_standalone_zip_streams(
             ),
             "url": stream_url,
             "subtitles": subs,
-            "behaviorHints": behavior_hints(entry.filename, entry_sz),
+            "behaviorHints": behavior_hints(entry.filename, entry_sz, binge_group=zip_bg or None),
         }
         if with_sort_keys:
             s_item.update({
@@ -3650,6 +3861,8 @@ async def _handle_direct_tgfile_stream(stream_id: str, type_str: str, actual_key
             f"{urllib.parse.quote(zip_entry_filename, safe='')}{stream_qs(actual_key, type_str, profile=profile)}"
         )
         subs = await find_subtitles_for_video(zip_entry_filename, api_key=actual_key)
+        zip_show_key = extract_series_binge_key(zip_entry_filename)
+        zip_bg = make_tg_binge_group(chat_id, zip_show_key, entry_res, "zip") if zip_show_key else ""
         return [{
             "name": f"▶ TG ZIP Play{res_tag(entry_res)}",
             "title": (
@@ -3659,7 +3872,7 @@ async def _handle_direct_tgfile_stream(stream_id: str, type_str: str, actual_key
             ),
             "url": stream_url,
             "subtitles": subs,
-            "behaviorHints": behavior_hints(zip_entry_filename, file_size),
+            "behaviorHints": behavior_hints(zip_entry_filename, file_size, binge_group=zip_bg or None),
         }]
 
     if is_split:
@@ -3670,8 +3883,11 @@ async def _handle_direct_tgfile_stream(stream_id: str, type_str: str, actual_key
         if not base_name.lower().endswith(".zip") and not is_video_media(messages[0], base_name):
             return []
         resolution = parse_video_resolution(f"{base_name} {messages[0].caption or ''}")
+        ep_show_key = extract_series_binge_key(base_name)
+        ep_bg = make_tg_binge_group(chat_id, ep_show_key, resolution) if ep_show_key else ""
         built = await build_streams_for_split(
-            chat_id, messages, base_name, type_str, actual_key, res_label=resolution, profile=profile
+            chat_id, messages, base_name, type_str, actual_key, res_label=resolution, profile=profile,
+            binge_group_base=ep_bg, binge_show_key=ep_show_key,
         )
         return [_strip_internal_stream_keys(s) for s in built]
 
@@ -3685,11 +3901,13 @@ async def _handle_direct_tgfile_stream(stream_id: str, type_str: str, actual_key
         return []
     file_size = media_size(msg)
     resolution = parse_video_resolution(f"{file_name} {msg.caption or ''}")
+    ep_show_key = extract_series_binge_key(file_name)
+    ep_bg = make_tg_binge_group(chat_id, ep_show_key, resolution) if ep_show_key else ""
     subs = await find_subtitles_for_video(file_name, api_key=actual_key)
     out = []
     _append_direct_and_optional_hls_streams(
         out, chat_id, msg, file_name, file_size, resolution, type_str, actual_key, subs,
-        with_sort_keys=False, profile=profile,
+        with_sort_keys=False, profile=profile, binge_group=ep_bg,
     )
     return out
 
@@ -3774,6 +3992,13 @@ async def _score_and_build_streams(
             entry_filter = None
             if is_zip and movie_name and not skip_match_check:
                 entry_filter = _entry_matches
+            series_binge_key = (
+                (extract_series_binge_key("", fallback_id=imdb_id) or (movie_name or "").strip().lower())
+                if (type_str == "series" or (season is not None and episode is not None))
+                else ""
+            )
+            ep_show_key = series_binge_key or (extract_series_binge_key(base_name) if type_str == "series" else "")
+            ep_bg = make_tg_binge_group(first_msg.chat.id, ep_show_key, resolution) if ep_show_key else ""
             built = await build_streams_for_split(
                 first_msg.chat.id,
                 parts,
@@ -3784,7 +4009,13 @@ async def _score_and_build_streams(
                 cached_messages=cached_messages,
                 entry_filter=entry_filter,
                 profile=profile,
+                binge_group_base=ep_bg,
+                binge_show_key=ep_show_key,
             )
+            part_ts = max((_msg_date_ts(p) for p in parts), default=0.0)
+            for b in built:
+                if isinstance(b, dict):
+                    b["_msg_date"] = part_ts
             valid_streams.extend(built)
         else:
             msg = item
@@ -3824,6 +4055,12 @@ async def _score_and_build_streams(
                             if score < matcher.score_threshold:
                                 continue
 
+            series_binge_key = (
+                (extract_series_binge_key("", fallback_id=imdb_id) or (movie_name or "").strip().lower())
+                if (type_str == "series" or (season is not None and episode is not None))
+                else ""
+            )
+            msg_ts = _msg_date_ts(msg)
             if is_zip:
                 entry_filter = _entry_matches if (movie_name and not skip_match_check) else None
                 try:
@@ -3831,12 +4068,16 @@ async def _score_and_build_streams(
                         msg.chat.id, msg, file_name, type_str, actual_key,
                         cached_messages=cached_messages, entry_filter=entry_filter,
                         with_sort_keys=True, profile=profile,
+                        binge_show_key=series_binge_key,
                     )
                 except Exception as e:
                     if _is_tg_circuit_error(e):
                         raise
                     logger.error(f"Error checking standalone ZIP for IMDb: {e}")
                     zip_streams = []
+                for z in zip_streams:
+                    if isinstance(z, dict):
+                        z["_msg_date"] = msg_ts
                 valid_streams.extend(zip_streams)
                 continue
 
@@ -3844,20 +4085,47 @@ async def _score_and_build_streams(
                 continue
             file_size = media_size(msg)
             resolution = parse_video_resolution(f"{file_name} {caption}")
+            ep_show_key = series_binge_key or (extract_series_binge_key(file_name) if type_str == "series" else "")
+            ep_bg = make_tg_binge_group(msg.chat.id, ep_show_key, resolution) if ep_show_key else ""
             subs = await find_subtitles_for_video(file_name, api_key=actual_key, cached_messages=cached_messages)
+            prev_len = len(valid_streams)
             _append_direct_and_optional_hls_streams(
                 valid_streams, msg.chat.id, msg, file_name, file_size, resolution, type_str, actual_key, subs,
-                with_sort_keys=True, profile=profile,
+                with_sort_keys=True, profile=profile, binge_group=ep_bg,
             )
+            for s in valid_streams[prev_len:]:
+                if isinstance(s, dict):
+                    s["_msg_date"] = msg_ts
 
-    valid_streams.sort(
-        key=lambda s: (
-            s.get("_res_score", 0),
-            s.get("_group_size", s.get("_file_size", 0)),
-            -s.get("_part_idx", 0),
-        ),
-        reverse=True,
-    )
+    sort_order = (_profile_prefs_safe(profile).get("sort_order") or "best")
+    if sort_order == "smallest":
+        valid_streams.sort(
+            key=lambda s: (
+                0 if int(s.get("_group_size", s.get("_file_size", 0)) or 0) > 0 else 1,
+                int(s.get("_group_size", s.get("_file_size", 0)) or 0),
+                -s.get("_res_score", 0),
+                s.get("_part_idx", 0),
+            )
+        )
+    elif sort_order == "newest":
+        valid_streams.sort(
+            key=lambda s: (
+                float(s.get("_msg_date", 0.0) or 0.0),
+                s.get("_res_score", 0),
+                s.get("_group_size", s.get("_file_size", 0)),
+                -s.get("_part_idx", 0),
+            ),
+            reverse=True,
+        )
+    else:
+        valid_streams.sort(
+            key=lambda s: (
+                s.get("_res_score", 0),
+                s.get("_group_size", s.get("_file_size", 0)),
+                -s.get("_part_idx", 0),
+            ),
+            reverse=True,
+        )
     return [_strip_internal_stream_keys(s) for s in valid_streams]
 
 
@@ -3878,12 +4146,12 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
         if not entry or entry.get("kind") != "video":
             return {"streams": [], "cacheMaxAge": 0}
         streams = await _build_gdrive_stream_entries_with_subs([entry], actual_key, profile=profile)
-        return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
+        return {"streams": _finalize_streams(streams, profile=profile), "cacheMaxAge": 0}
 
     if stream_id.startswith("tgfile_"):
         try:
             streams = await _handle_direct_tgfile_stream(stream_id, type, actual_key, profile=profile)
-            return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
+            return {"streams": _finalize_streams(streams, profile=profile), "cacheMaxAge": 0}
         except Exception as e:
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"streams": []})
@@ -3935,7 +4203,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                                 out_streams.extend(await _build_gdrive_stream_entries_with_subs(gd_extra, actual_key, profile=profile))
                         except Exception as gd_err:
                             logger.warning(f"rclone Google Drive match failed for {anime_key}: {type(gd_err).__name__}")
-                    return {"streams": apply_cf_stream_mode(out_streams), "cacheMaxAge": 0}
+                    return {"streams": _finalize_streams(out_streams, profile=profile), "cacheMaxAge": 0}
 
             ov_rows = _call_override_list_for_anime(provider, ext_id, type)
             ov_matches, ov_local_msgs = _find_local_override_messages_for_rows(ov_rows)
@@ -3969,7 +4237,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                                 out_streams.extend(await _build_gdrive_stream_entries_with_subs(gd_extra, actual_key, profile=profile))
                         except Exception as gd_err:
                             logger.warning(f"rclone Google Drive match failed for {anime_key}: {type(gd_err).__name__}")
-                    return {"streams": apply_cf_stream_mode(out_streams), "cacheMaxAge": 0}
+                    return {"streams": _finalize_streams(out_streams, profile=profile), "cacheMaxAge": 0}
 
             meta = await _call_get_anime_meta(provider, ext_id, type)
             movie_name = str(meta.get("name") or meta.get("title") or "").strip()
@@ -4043,7 +4311,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                             )
                             if gd_fb:
                                 gd_streams = await _build_gdrive_stream_entries_with_subs(gd_fb, actual_key, profile=profile)
-                                return {"streams": apply_cf_stream_mode(gd_streams), "cacheMaxAge": 0}
+                                return {"streams": _finalize_streams(gd_streams, profile=profile), "cacheMaxAge": 0}
                         except Exception as gd_err:
                             logger.warning(f"rclone Google Drive fallback failed for {anime_key}: {type(gd_err).__name__}")
                     if fatal_auth:
@@ -4082,7 +4350,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                             )
                     except Exception as gd_err:
                         logger.warning(f"rclone Google Drive match failed for {anime_key}: {type(gd_err).__name__}")
-                return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
+                return {"streams": _finalize_streams(streams, profile=profile), "cacheMaxAge": 0}
         except Exception as e:
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"streams": []})
@@ -4134,7 +4402,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                                 out_streams.extend(await _build_gdrive_stream_entries_with_subs(gd_extra, actual_key, profile=profile))
                         except Exception as gd_err:
                             logger.warning(f"rclone Google Drive match failed for {tvdb_key}: {type(gd_err).__name__}")
-                    return {"streams": apply_cf_stream_mode(out_streams), "cacheMaxAge": 0}
+                    return {"streams": _finalize_streams(out_streams, profile=profile), "cacheMaxAge": 0}
 
             meta = await _call_get_tvdb_meta(tvdb_num, type)
             imdb_id = str(meta.get("imdb_id") or "").strip()
@@ -4162,7 +4430,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                         skip_match_check=True,
                     )
                     if it_streams:
-                        return {"streams": apply_cf_stream_mode(it_streams), "cacheMaxAge": 0}
+                        return {"streams": _finalize_streams(it_streams, profile=profile), "cacheMaxAge": 0}
 
                 ov_matches, ov_local_msgs = _find_local_override_messages(imdb_id, type)
                 if ov_local_msgs:
@@ -4183,7 +4451,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                         profile=profile,
                     )
                     if ov_streams:
-                        return {"streams": apply_cf_stream_mode(ov_streams), "cacheMaxAge": 0}
+                        return {"streams": _finalize_streams(ov_streams, profile=profile), "cacheMaxAge": 0}
 
             movie_name = str(meta.get("name") or "").strip()
             year = None
@@ -4243,7 +4511,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                             )
                             if gd_fb:
                                 gd_streams = await _build_gdrive_stream_entries_with_subs(gd_fb, actual_key, profile=profile)
-                                return {"streams": apply_cf_stream_mode(gd_streams), "cacheMaxAge": 0}
+                                return {"streams": _finalize_streams(gd_streams, profile=profile), "cacheMaxAge": 0}
                         except Exception as gd_err:
                             logger.warning(f"rclone Google Drive fallback failed for {tvdb_key}: {type(gd_err).__name__}")
                     if fatal_auth:
@@ -4281,7 +4549,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                             )
                     except Exception as gd_err:
                         logger.warning(f"rclone Google Drive match failed for {tvdb_key}: {type(gd_err).__name__}")
-                return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
+                return {"streams": _finalize_streams(streams, profile=profile), "cacheMaxAge": 0}
         except Exception as e:
             if _is_tg_cooldown_error(e):
                 return _cooldown_response(getattr(e, "retry_after", _tg_cooldown_seconds()), {"streams": []})
@@ -4332,7 +4600,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                                 out_streams.extend(await _build_gdrive_stream_entries_with_subs(gd_extra, actual_key, profile=profile))
                         except Exception as gd_err:
                             logger.warning(f"rclone Google Drive match failed for {imdb_id}: {type(gd_err).__name__}")
-                    return {"streams": apply_cf_stream_mode(out_streams), "cacheMaxAge": 0}
+                    return {"streams": _finalize_streams(out_streams, profile=profile), "cacheMaxAge": 0}
 
             ov_matches, ov_local_msgs = _find_local_override_messages(imdb_id, type)
             if ov_local_msgs:
@@ -4363,7 +4631,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                                 out_streams.extend(await _build_gdrive_stream_entries_with_subs(gd_extra, actual_key, profile=profile))
                         except Exception as gd_err:
                             logger.warning(f"rclone Google Drive match failed for {imdb_id}: {type(gd_err).__name__}")
-                    return {"streams": apply_cf_stream_mode(out_streams), "cacheMaxAge": 0}
+                    return {"streams": _finalize_streams(out_streams, profile=profile), "cacheMaxAge": 0}
 
             primary_prov = _meta_primary_provider_safe()
             fallback_prov = _meta_fallback_provider_safe()
@@ -4436,7 +4704,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                             )
                             if gd_fb:
                                 gd_streams = await _build_gdrive_stream_entries_with_subs(gd_fb, actual_key, profile=profile)
-                                return {"streams": apply_cf_stream_mode(gd_streams), "cacheMaxAge": 0}
+                                return {"streams": _finalize_streams(gd_streams, profile=profile), "cacheMaxAge": 0}
                         except Exception as gd_err:
                             logger.warning(f"rclone Google Drive fallback failed for {imdb_id}: {type(gd_err).__name__}")
                     if fatal_auth:
@@ -4478,7 +4746,7 @@ async def stream_handler(type: str, stream_id: str, request: Request, api_key: s
                             )
                     except Exception as gd_err:
                         logger.warning(f"rclone Google Drive match failed for {imdb_id}: {type(gd_err).__name__}")
-                return {"streams": apply_cf_stream_mode(streams), "cacheMaxAge": 0}
+                return {"streams": _finalize_streams(streams, profile=profile), "cacheMaxAge": 0}
 
         except Exception as e:
             if _is_tg_cooldown_error(e):

@@ -1,3 +1,4 @@
+import hashlib
 import re
 import logging
 import unicodedata
@@ -73,6 +74,44 @@ def behavior_hints(filename: str = "", video_size: int = 0, binge_group: str = N
     if binge_group:
         hints["bingeGroup"] = binge_group
     return hints
+
+
+def extract_series_binge_key(filename: str = "", fallback_id: str = "") -> str:
+    """Return a stable series grouping key from an episode ID or filename, or '' for non-series."""
+    raw_id = str(fallback_id or "").strip().lower()
+    if raw_id:
+        parts = raw_id.split(":")
+        if parts[0].startswith("tt") and len(parts) >= 1:
+            return parts[0]
+        if parts[0] in ("kitsu", "anilist", "mal", "tvdb") and len(parts) >= 2 and parts[1].isdigit():
+            return f"{parts[0]}:{parts[1]}"
+        return ""
+    if not filename:
+        return ""
+    se = parse_season_episode(filename)
+    if not se or se[0] is None or se[1] is None:
+        return ""
+    prefix = clean_title_prefix(filename)
+    if not prefix:
+        return ""
+    return normalize_title(prefix)
+
+
+def make_tg_binge_group(chat_id, show_key: str, resolution: str = "", variant: str = "") -> str:
+    """Build a stable, privacy-safe bingeGroup string so Nuvio/Stremio autoplay stays on the same series/source."""
+    key = str(show_key or "").strip().lower()
+    if not key:
+        return ""
+    digest = hashlib.sha256(f"{chat_id}:{key}".encode("utf-8")).hexdigest()[:10]
+    parts = ["tg", digest]
+    res_norm = re.sub(r"[^a-z0-9]+", "", str(resolution or "").lower())
+    if res_norm and res_norm not in ("unknown", "none"):
+        parts.append(res_norm)
+    if variant:
+        v_norm = re.sub(r"[^a-z0-9]+", "", str(variant).lower())
+        if v_norm:
+            parts.append(v_norm)
+    return "-".join(parts)
 
 
 def media_size(msg) -> int:
@@ -264,10 +303,17 @@ _STANDALONE_EPISODE_PATTERNS = [
 ]
 _CODEC_X_PAIR_RE = re.compile(r"(?<!\d)(?:x|h)(?:264|265)\b", re.IGNORECASE)
 _MULTI_EP_CONT_RE = re.compile(
-    r"^(?:(?P<dash>\s*[-–—]\s*|\s*&\s*)(?:[eE]\s*)?(?P<ep_dash>\d{1,3})"
+    r"^(?:(?P<dash>\s*[-–—~]\s*|\s+to\s+|\s*&\s*)(?:[eE]\s*)?(?P<ep_dash>\d{1,3})"
     r"|[.\-_ ]+(?:[sS]\s*(?P<s_rep>\d{1,2})\s*)?[eE]\s*(?P<ep_e>\d{1,3})"
     r"|[eE]\s*(?P<ep_tight>\d{1,3}))"
-    r"(?!(?:[a-df-zA-DF-Z0-9]|[eE](?!\d))|\.\d)"
+    r"(?!(?:[a-df-zA-DF-Z0-9]|[eE](?!\d))|\.\d)",
+    re.IGNORECASE,
+)
+_STANDALONE_EP_RANGE_RE = re.compile(
+    r"(?<![a-z0-9])(?:ep(?:isode)?\s*|e\s*)(?P<e1>\d{1,3})"
+    r"(?:\s*[-–—~]\s*|\s+to\s+)(?:ep(?:isode)?\s*|e\s*)?(?P<e2>\d{1,3})"
+    r"(?!(?:[a-df-zA-DF-Z0-9]|[eE](?!\d))|\.\d)",
+    re.IGNORECASE,
 )
 
 
@@ -333,7 +379,8 @@ def parse_season_episode_pairs(filename: str) -> list[tuple[int, int]]:
                 next_ep = int(ep_str)
                 if next_s != season or next_ep <= cur_ep or next_ep > 999 or (next_ep - cur_ep) > 12:
                     break
-                is_range = bool(cm.group("dash") and "-" in cm.group("dash") or (cm.group("dash") and ("–" in cm.group("dash") or "—" in cm.group("dash"))))
+                dash_val = (cm.group("dash") or "").lower()
+                is_range = bool(dash_val and any(sep in dash_val for sep in ("-", "–", "—", "~", "to")))
                 if is_range and (next_ep - cur_ep) > 1:
                     for ep_i in range(cur_ep + 1, next_ep + 1):
                         if len(pairs) < 24:
@@ -343,6 +390,22 @@ def parse_season_episode_pairs(filename: str) -> list[tuple[int, int]]:
                 cur_ep = next_ep
                 pos += cm.end()
             return pairs
+
+    # Standalone episode ranges (e.g. "E01 to E04", "E01~E04", "Ep01-04")
+    rm = _STANDALONE_EP_RANGE_RE.search(fn)
+    if rm:
+        try:
+            e1_raw, e2_raw = rm.group("e1"), rm.group("e2")
+            e1, e2 = int(e1_raw), int(e2_raw)
+            is_audio_spec = (
+                e2_raw in ("2", "5", "6", "7")
+                and bool(re.match(r"\s+[01](?![0-9])", fn[rm.end():]))
+                and bool(re.search(rf"{re.escape(e2_raw)}\.[01](?![0-9])", raw_no_ext))
+            )
+            if not is_audio_spec and e1 >= 0 and e2 > e1 and e2 <= 999 and (e2 - e1) <= 12:
+                return [(1, ep_i) for ep_i in range(e1, e2 + 1)][:24]
+        except (ValueError, KeyError, IndexError):
+            pass
 
     # Standalone episode tokens (e.g. "Episode 3", "Cap 04", "Show - 01") should not turn
     # movie titles containing a following year (e.g. "Demo.Episode.3.2005.mkv") into series,

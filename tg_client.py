@@ -2460,6 +2460,253 @@ class TelegramClientManager:
                         self._search_cache.clear()
                         logger.info(f"Drained {drained_total} queued gap media item(s) into local index")
 
+    async def backfill_older_messages(
+        self,
+        target_chat_id=None,
+        batch_limit: int = 100,
+    ) -> dict:
+        """
+        Safely walk backward through channel history one paced batch at a time (USER_SESSION_STRING only).
+        Saves oldest_msg_id and backfill_done in channel_cursors so large archives resume cleanly without
+        risking FloodWait or hammering Telegram.
+        """
+        if not Config.USER_SESSION_STRING:
+            return {
+                "ok": False,
+                "detail": "Archive backfill requires USER_SESSION_STRING (bots cannot list channel history; use ID-range import instead).",
+            }
+        if not self.is_running or not self.client:
+            return {"ok": False, "detail": "Telegram client is not running."}
+
+        safe_limit = max(1, min(200, int(batch_limit or 100)))
+        async with self._get_sync_lock():
+            if self._fatal_error:
+                return {"ok": False, "detail": "Telegram client stopped due to a fatal auth/account error."}
+            cd = self.cooldown_remaining()
+            if cd > 0:
+                return {"ok": False, "cooldown": cd, "detail": f"Telegram cooldown active. Wait {int(cd) + 1}s."}
+            all_ids = list(self._resolved_chat_ids) or self.get_channel_ids()
+            if target_chat_id is not None:
+                from utils import to_int_chat
+                chat_ids = [to_int_chat(target_chat_id)]
+            else:
+                chat_ids = list(all_ids)
+            if not chat_ids:
+                return {"ok": False, "detail": "No channels configured."}
+
+            try:
+                params = inspect.signature(self.client.get_chat_history).parameters
+                supports_offset_id = (
+                    "offset_id" in params
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                )
+            except (TypeError, ValueError):
+                supports_offset_id = False
+
+            added_total = 0
+            scanned_total = 0
+            stopped_early = False
+            for cid in chat_ids:
+                if self._fatal_error or self.cooldown_remaining() > 0:
+                    stopped_early = True
+                    break
+                bf = cache.channel_cursor_get_backfill(cid)
+                if bf.get("backfill_done"):
+                    continue
+                if not await self._respect_flood_wait():
+                    stopped_early = True
+                    break
+                start_offset = int(bf.get("oldest_msg_id") or 0)
+                if start_offset <= 0:
+                    start_offset = cache.channel_get_min_id(cid)
+                if start_offset > 0 and not supports_offset_id:
+                    cache.channel_cursor_update_backfill(cid, oldest_msg_id=start_offset, backfill_done=True)
+                    continue
+                if start_offset == 1:
+                    cache.channel_cursor_update_backfill(cid, oldest_msg_id=1, backfill_done=True)
+                    continue
+
+                batch = []
+                seen_count = 0
+                min_seen_id = None
+                try:
+                    async with self._get_tg_sem():
+                        await self._throttle()
+                        self._stats["rpc_calls"] += 1
+                        kwargs = {"chat_id": cid, "limit": safe_limit}
+                        if start_offset > 0 and supports_offset_id:
+                            kwargs["offset_id"] = start_offset
+
+                        async def _scan_older():
+                            nonlocal seen_count, min_seen_id
+                            async for msg in self.client.get_chat_history(**kwargs):
+                                seen_count += 1
+                                mid = getattr(msg, "id", None)
+                                if isinstance(mid, int):
+                                    if start_offset > 0 and mid >= start_offset:
+                                        continue
+                                    if min_seen_id is None or mid < min_seen_id:
+                                        min_seen_id = mid
+                                if self._has_media(msg):
+                                    batch.append(msg)
+
+                        await asyncio.wait_for(_scan_older(), timeout=_HISTORY_SCAN_TIMEOUT_S)
+                    self.record_rpc_success()
+                    scanned_total += seen_count
+                    if batch:
+                        added_total += cache.channel_upsert_messages(batch)
+                    done = (seen_count < safe_limit) or (min_seen_id is None) or (min_seen_id <= 1)
+                    cache.channel_cursor_update_backfill(
+                        cid,
+                        oldest_msg_id=(min_seen_id if min_seen_id is not None else start_offset),
+                        backfill_done=done,
+                    )
+                except Exception as e:
+                    self.record_rpc_error(e, client=self.client, api_id=Config.API_ID)
+                    logger.warning(f"Archive backfill failed for {cid}: {e}")
+                    stopped_early = True
+                    break
+
+            if added_total > 0:
+                self._index_version += 1
+                self._search_cache.clear()
+                logger.info(f"Backfilled {added_total} older channel media item(s) into local index")
+
+            statuses = []
+            done_count = 0
+            rem_count = 0
+            for idx, cid in enumerate(all_ids, start=1):
+                st = cache.channel_cursor_get_backfill(cid)
+                if st.get("backfill_done"):
+                    done_count += 1
+                else:
+                    rem_count += 1
+                statuses.append({
+                    "slot": idx,
+                    "label": f"Channel {idx}",
+                    "oldest_msg_id": int(st.get("oldest_msg_id") or 0),
+                    "backfill_done": bool(st.get("backfill_done")),
+                })
+            return {
+                "ok": not stopped_early or added_total > 0 or scanned_total > 0,
+                "added": added_total,
+                "scanned": scanned_total,
+                "channels_done": done_count,
+                "channels_remaining": rem_count,
+                "has_more": rem_count > 0,
+                "stopped_early": stopped_early,
+                "cooldown": self.cooldown_remaining(),
+                "channels": statuses,
+            }
+
+    async def scan_message_id_range(
+        self,
+        chat_id,
+        start_id: int,
+        end_id: int,
+    ) -> dict:
+        """
+        Fetch a bounded range of Telegram message IDs in paced chunks (<= 500 IDs total, <= 100 per RPC).
+        Works for both BOT_TOKEN admins (when the bot cannot list channel history) and USER_SESSION_STRING.
+        """
+        if not self.is_running or not self.client:
+            return {"ok": False, "detail": "Telegram client is not running."}
+        if self._fatal_error:
+            return {"ok": False, "detail": "Telegram client stopped due to a fatal auth/account error."}
+        try:
+            s_id = int(start_id)
+            e_id = int(end_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "detail": "start_id and end_id must be integers."}
+        if s_id < 1 or e_id < s_id:
+            return {"ok": False, "detail": "Invalid message ID range (need 1 <= start_id <= end_id)."}
+        total_ids = e_id - s_id + 1
+        if total_ids > 500:
+            return {"ok": False, "detail": "Range is capped at 500 message IDs per scan to protect your account."}
+
+        cd = self.cooldown_remaining()
+        if cd > 0:
+            return {"ok": False, "cooldown": cd, "detail": f"Telegram cooldown active. Wait {int(cd) + 1}s."}
+
+        from utils import to_int_chat
+        chat_id = to_int_chat(chat_id)
+
+        added_total = 0
+        found_media = 0
+        scanned_ids = 0
+        next_start = s_id
+        stopped_early = False
+        max_found_id = 0
+        chunk_size = 100
+
+        async with self._get_sync_lock():
+            cur = s_id
+            while cur <= e_id:
+                if self._fatal_error or self.cooldown_remaining() > 0:
+                    stopped_early = True
+                    next_start = cur
+                    break
+                if not await self._respect_flood_wait():
+                    stopped_early = True
+                    next_start = cur
+                    break
+                chunk_end = min(e_id, cur + chunk_size - 1)
+                id_chunk = list(range(cur, chunk_end + 1))
+                try:
+                    async with self._get_tg_sem():
+                        await self._throttle()
+                        self._stats["rpc_calls"] += 1
+                        res = await asyncio.wait_for(
+                            self.client.get_messages(chat_id, id_chunk),
+                            timeout=_HISTORY_SCAN_TIMEOUT_S,
+                        )
+                    self.record_rpc_success()
+                    msgs = res if isinstance(res, list) else ([res] if res is not None else [])
+                    media_msgs = []
+                    for m in msgs:
+                        if m is None or getattr(m, "empty", False):
+                            continue
+                        mid = getattr(m, "id", None)
+                        if isinstance(mid, int) and mid > max_found_id:
+                            max_found_id = mid
+                        if self._has_media(m):
+                            media_msgs.append(m)
+                    found_media += len(media_msgs)
+                    scanned_ids += len(id_chunk)
+                    if media_msgs:
+                        added_total += cache.channel_upsert_messages(media_msgs)
+                    cur = chunk_end + 1
+                    next_start = cur
+                    if cur <= e_id:
+                        await asyncio.sleep(max(0.5, float(getattr(Config, "TG_MIN_RPC_GAP", 0.5) or 0.5)))
+                except Exception as e:
+                    self.record_rpc_error(e, client=self.client, api_id=Config.API_ID)
+                    logger.warning(f"Message ID range scan failed for {chat_id} ({cur}-{chunk_end}): {e}")
+                    stopped_early = True
+                    next_start = cur
+                    break
+
+            if max_found_id > 0:
+                if max_found_id > self._channel_last_msg_id.get(chat_id, 0):
+                    self._channel_last_msg_id[chat_id] = max_found_id
+                cache.channel_cursor_update(chat_id, last_msg_id=max_found_id, last_sync_at=time.time())
+            if added_total > 0:
+                self._index_version += 1
+                self._search_cache.clear()
+                logger.info(f"Indexed {added_total} media item(s) via message ID range scan ({s_id}-{e_id})")
+
+        return {
+            "ok": not stopped_early or added_total > 0,
+            "added": added_total,
+            "found_media": found_media,
+            "scanned_ids": scanned_ids,
+            "start_id": s_id,
+            "end_id": e_id,
+            "next_start_id": next_start,
+            "stopped_early": stopped_early,
+            "cooldown": self.cooldown_remaining(),
+        }
+
     def _get_search_mem_cache(self, cache_key: str):
         entry = self._search_cache.get(cache_key)
         if not entry:

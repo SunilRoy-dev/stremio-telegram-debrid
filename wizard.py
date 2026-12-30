@@ -95,8 +95,11 @@ _save_lock = asyncio.Lock()
 _test_lock = asyncio.Lock()
 _rclone_test_lock = asyncio.Lock()
 _resync_lock = asyncio.Lock()
+_backfill_lock = asyncio.Lock()
 _last_test_at = 0.0
 _last_rclone_test_at = 0.0
+_last_backfill_at = 0.0
+_last_scan_range_at = 0.0
 _last_reconfigure_at = 0.0
 _setup_token_log_lock = threading.Lock()
 _logged_setup_token_id: Optional[tuple[str, str]] = None
@@ -930,11 +933,12 @@ def _build_config_warnings(cfg=None, request: Optional[Request] = None) -> list[
     user_session = str(_get("USER_SESSION_STRING", "") or "").strip()
     if bot_token and not user_session:
         warnings.append({
-            "level": "warn",
-            "title": "Bot token only (2 GB limit)",
+            "level": "info",
+            "title": "Bot token mode active (2 GB limit)",
             "message": (
-                "BOT_TOKEN is configured without USER_SESSION_STRING. "
-                "Telegram limits bots to 2 GB files and disables channel history sync."
+                "BOT_TOKEN-only mode works great for new uploads and forwards (up to Telegram's 2 GB bot cap) "
+                "and keeps your personal account separate. To index older files already in a channel, "
+                "use Section 14 (ID-range import)."
             ),
         })
 
@@ -1689,7 +1693,7 @@ def _render_wizard(
 
     <div id="profileLinksBox" class="manifest-card profile-links-card" data-base-url="{esc_base_url}">
         <div class="manifest-title">Family Profile &amp; Playlist Links</div>
-        <div class="hint" style="margin-top:4px;">Generate separate watch-history links for Stremio or Nuvio (<code>/p/&lt;name&gt;/manifest.json</code>) and an M3U playlist link for VLC, MPV, or Kodi (<code>/playlist.m3u</code>).</div>
+        <div class="hint" style="margin-top:4px;">Generate separate watch-history links for Stremio or Nuvio (<code>/p/&lt;name&gt;/manifest.json</code>), a compact Nuvio Collections import link (<code>/nuvio-collections.json</code>), and an M3U playlist link for VLC, MPV, or Kodi (<code>/playlist.m3u</code>).</div>
         <div class="grid" style="margin:12px 0 8px;">
             <div class="field">
                 <label for="pfName">Profile name (optional, a-z, 0-9, _ or -)</label>
@@ -1708,12 +1712,46 @@ def _render_wizard(
             </div>
         </div>
         <div class="field" style="margin-top:10px;">
+            <label for="pfNuvioUrl">Nuvio Collections JSON URL (compact Home rows import)</label>
+            <div class="copy-row" style="margin-top:4px;">
+                <input id="pfNuvioUrl" type="text" readonly value="">
+                <button type="button" class="btn secondary btn-sm" id="btnCopyNuvioCollections">Copy</button>
+            </div>
+        </div>
+        <div class="field" style="margin-top:10px;">
             <label for="pfPlaylistUrl">VLC / MPV / Kodi M3U Playlist URL</label>
             <div class="copy-row" style="margin-top:4px;">
                 <input id="pfPlaylistUrl" type="text" readonly value="">
                 <button type="button" class="btn secondary btn-sm" id="btnCopyPlaylistM3u">Copy</button>
             </div>
         </div>
+        <div class="us-subhead" style="margin-top:14px;padding-top:12px;">Per-profile quality filter &amp; sort order</div>
+        <div class="hint" style="margin-top:4px;">Optional rules applied when a named profile opens streams via <code>/p/&lt;name&gt;/...</code> or <code>?profile=&lt;name&gt;</code>. Unknown resolutions stay visible, and if a cap hides every copy, all copies are shown as a fallback.</div>
+        <div class="grid" style="margin:10px 0 8px;">
+            <div class="field">
+                <label for="pfMaxQuality">Max quality</label>
+                <select id="pfMaxQuality">
+                    <option value="">All qualities (no cap)</option>
+                    <option value="2160p">4K / 2160p</option>
+                    <option value="1080p">1080p</option>
+                    <option value="720p">720p</option>
+                    <option value="480p">480p</option>
+                </select>
+            </div>
+            <div class="field">
+                <label for="pfSortOrder">Sort order</label>
+                <select id="pfSortOrder">
+                    <option value="best">Best quality first (default)</option>
+                    <option value="smallest">Smallest file first</option>
+                    <option value="newest">Newest upload first</option>
+                </select>
+            </div>
+        </div>
+        <div class="actions" style="margin-top:8px;">
+            <button type="button" class="btn secondary btn-sm" id="btnSaveProfileRule">Save profile rule</button>
+            <button type="button" class="btn secondary btn-sm" id="btnRefreshProfileRules">Refresh rules</button>
+        </div>
+        <div id="profileRulesList" style="margin-top:10px;"></div>
     </div>
 
     <div class="health-card" id="healthCard">
@@ -2307,6 +2345,49 @@ def _render_wizard(
         <div id="uploadTagsList" class="overrides-list"></div>
     </details>
 
+    <details class="sec" id="secBackfill">
+        <summary>14. Older files scan (archive backfill &amp; bot ID-range import)</summary>
+        <p class="hint" style="margin-top:10px;">
+            New uploads index automatically. Use <strong>Archive Backfill</strong> with a user session to pull older channel history in small safe batches, or use <strong>Message ID Range Import</strong> with a bot (where the bot is an admin) since Telegram does not let bots list old channel history automatically.
+        </p>
+        <h3 class="us-subhead">Archive backfill (USER_SESSION_STRING)</h3>
+        <div class="grid">
+            <div class="field">
+                <label for="bf_channel">Channel (optional)</label>
+                <select id="bf_channel"><option value="">All configured channels</option>{qt_channel_options}</select>
+            </div>
+            <div class="field">
+                <label for="bf_limit">Batch size (1–200)</label>
+                <input id="bf_limit" type="number" min="1" max="200" value="100">
+            </div>
+        </div>
+        <div class="actions" style="margin-top:10px;">
+            <button type="button" class="btn secondary" id="btnBackfill">Scan next older batch</button>
+            <span id="bfStatus" class="hint" style="margin-left:8px;"></span>
+        </div>
+
+        <h3 class="us-subhead">Import by message ID range (bot admin or user)</h3>
+        <p class="hint">Fetches up to 500 message IDs per click in gentle chunks (100 IDs per request) with FloodWait protection. After each run, Start ID advances automatically.</p>
+        <div class="grid">
+            <div class="field">
+                <label for="sr_channel">Channel</label>
+                <select id="sr_channel">{qt_channel_options}</select>
+            </div>
+            <div class="field">
+                <label for="sr_start">Start message ID</label>
+                <input id="sr_start" type="number" min="1" placeholder="1">
+            </div>
+            <div class="field">
+                <label for="sr_end">End message ID (max +499)</label>
+                <input id="sr_end" type="number" min="1" placeholder="200">
+            </div>
+        </div>
+        <div class="actions" style="margin-top:10px;">
+            <button type="button" class="btn secondary" id="btnScanRange">Scan ID range</button>
+            <span id="srStatus" class="hint" style="margin-left:8px;"></span>
+        </div>
+    </details>
+
     <div class="actions">
         <button type="button" class="btn primary" id="btnSave">Save &amp; apply</button>
         <button type="button" class="btn secondary" id="btnResync">Resync channels</button>
@@ -2467,6 +2548,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         const nameEl = document.getElementById('pfName');
         const keyEl = document.getElementById('pfApiKey');
         const manEl = document.getElementById('pfManifestUrl');
+        const nuvEl = document.getElementById('pfNuvioUrl');
         const m3uEl = document.getElementById('pfPlaylistUrl');
         if (!manEl || !m3uEl) return;
         let profile = '';
@@ -2478,6 +2560,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         const prefix = key ? ('/' + encodeURIComponent(key)) : '';
         const profPrefix = profile ? ('/p/' + profile) : '';
         manEl.value = base + prefix + profPrefix + '/manifest.json';
+        if (nuvEl) nuvEl.value = base + prefix + profPrefix + '/nuvio-collections.json';
         m3uEl.value = base + prefix + profPrefix + '/playlist.m3u';
     }
     function populateChannelSelects(channels) {
@@ -3042,7 +3125,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         tbl.className = 'mini-table';
         const thead = document.createElement('thead');
         const hr = document.createElement('tr');
-        ['File Name', 'Channel', 'Reason', 'Suggested Key', 'Action'].forEach(lbl => {
+        ['File Name', 'Channel', 'Reason', 'Hint', 'Suggested Key', 'Action'].forEach(lbl => {
             const th = document.createElement('th');
             th.textContent = lbl;
             hr.appendChild(th);
@@ -3058,6 +3141,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 String(item.file_name || ''),
                 loc,
                 String(item.reason || 'unmatched'),
+                String(item.hint || ''),
                 String(item.suggested_key || ''),
             ].forEach(val => {
                 const td = document.createElement('td');
@@ -3343,6 +3427,74 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             } catch (err) { alertBox('Resync failed: ' + err, false); }
             if (btn) { btn.disabled = false; btn.textContent = 'Resync channels'; }
         });
+        document.getElementById('btnBackfill')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnBackfill');
+            const st = document.getElementById('bfStatus');
+            const chVal = (document.getElementById('bf_channel')?.value || '').trim();
+            const limVal = Number(document.getElementById('bf_limit')?.value || 100);
+            const payload = { batch_limit: Number.isFinite(limVal) ? Math.max(1, Math.min(200, Math.round(limVal))) : 100 };
+            if (chVal) payload.channel_index = Number(chVal);
+            if (btn) { btn.disabled = true; btn.textContent = 'Scanning...'; }
+            if (st) st.textContent = '';
+            try {
+                const res = await fetch('/configure/backfill', {method:'POST', headers: authHeaders(), body: JSON.stringify(payload)});
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.ok) {
+                    const summary = 'Added ' + (j.added || 0) + ' media item(s) (scanned ' + (j.scanned || 0) + '). ' + (j.has_more ? 'More older messages remain.' : 'Reached start of channel history.');
+                    alertBox(summary, true);
+                    if (st) st.textContent = summary;
+                } else {
+                    const msg = j.detail || ('Backfill returned HTTP ' + res.status);
+                    alertBox(msg, false);
+                    if (st) st.textContent = msg;
+                }
+                refreshHealth();
+            } catch (err) { alertBox('Backfill failed: ' + err, false); }
+            if (btn) { btn.disabled = false; btn.textContent = 'Scan next older batch'; }
+        });
+        document.getElementById('btnScanRange')?.addEventListener('click', async () => {
+            const btn = document.getElementById('btnScanRange');
+            const st = document.getElementById('srStatus');
+            const chVal = Number(document.getElementById('sr_channel')?.value || 0);
+            const startId = Number(document.getElementById('sr_start')?.value || 0);
+            const endId = Number(document.getElementById('sr_end')?.value || 0);
+            if (!chVal || startId < 1 || endId < startId) {
+                alertBox('Choose a channel and enter a valid range (1 <= Start ID <= End ID).', false);
+                return;
+            }
+            if ((endId - startId + 1) > 500) {
+                alertBox('Range is capped at 500 message IDs per scan.', false);
+                return;
+            }
+            if (btn) { btn.disabled = true; btn.textContent = 'Scanning...'; }
+            if (st) st.textContent = '';
+            try {
+                const res = await fetch('/configure/scan-range', {
+                    method:'POST',
+                    headers: authHeaders(),
+                    body: JSON.stringify({ channel_index: chVal, start_id: Math.round(startId), end_id: Math.round(endId) }),
+                });
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.ok) {
+                    const msg = 'Indexed ' + (j.added || 0) + ' new item(s) (' + (j.found_media || 0) + ' media found across ' + (j.scanned_ids || 0) + ' IDs).';
+                    alertBox(msg, true);
+                    if (st) st.textContent = msg;
+                    if (j.next_start_id && document.getElementById('sr_start')) {
+                        const nextS = Number(j.next_start_id);
+                        document.getElementById('sr_start').value = String(nextS);
+                        if (document.getElementById('sr_end') && Number(document.getElementById('sr_end').value) < nextS) {
+                            document.getElementById('sr_end').value = String(nextS + 199);
+                        }
+                    }
+                } else {
+                    const msg = j.detail || ('Range scan returned HTTP ' + res.status);
+                    alertBox(msg, false);
+                    if (st) st.textContent = msg;
+                }
+                refreshHealth();
+            } catch (err) { alertBox('Range scan failed: ' + err, false); }
+            if (btn) { btn.disabled = false; btn.textContent = 'Scan ID range'; }
+        });
         document.getElementById('btnClearSearchCache')?.addEventListener('click', async () => {
             const res = await fetch('/configure/clear-search-cache', {method:'POST', headers: authHeaders(), body: '{}'});
             const j = await res.json().catch(() => ({}));
@@ -3551,6 +3703,141 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
                 }
             });
         });
+        document.getElementById('btnCopyNuvioCollections')?.addEventListener('click', () => {
+            const input = document.getElementById('pfNuvioUrl');
+            const btn = document.getElementById('btnCopyNuvioCollections');
+            if (!input || !input.value) return;
+            copyTextWithFallback(input.value, (ok) => {
+                if (btn) {
+                    const prev = btn.textContent;
+                    btn.textContent = ok ? 'Copied!' : 'Copy failed';
+                    setTimeout(() => { btn.textContent = prev; }, 2000);
+                }
+            });
+        });
+        function renderProfileRules(data) {
+            const listEl = document.getElementById('profileRulesList');
+            if (!listEl) return;
+            listEl.innerHTML = '';
+            const items = Array.isArray(data?.profiles) ? data.profiles : [];
+            if (items.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'hint';
+                empty.textContent = 'No saved profile rules yet. All profiles use default quality and sort order.';
+                listEl.appendChild(empty);
+                return;
+            }
+            const tbl = document.createElement('table');
+            tbl.className = 'mini-table';
+            const thead = document.createElement('thead');
+            const hr = document.createElement('tr');
+            ['Profile', 'Max Quality', 'Sort Order', 'Action'].forEach(lbl => {
+                const th = document.createElement('th');
+                th.textContent = lbl;
+                hr.appendChild(th);
+            });
+            thead.appendChild(hr);
+            tbl.appendChild(thead);
+            const tbody = document.createElement('tbody');
+            items.forEach(item => {
+                const tr = document.createElement('tr');
+                const prof = String(item?.profile || '');
+                const mq = String(item?.max_quality || '') || 'All';
+                const so = String(item?.sort_order || 'best');
+                [prof, mq, so].forEach(val => {
+                    const td = document.createElement('td');
+                    td.textContent = val;
+                    tr.appendChild(td);
+                });
+                const act = document.createElement('td');
+                const wrap = document.createElement('div');
+                wrap.className = 'btn-row';
+                const editBtn = document.createElement('button');
+                editBtn.type = 'button';
+                editBtn.className = 'btn secondary btn-sm';
+                editBtn.textContent = 'Edit';
+                editBtn.addEventListener('click', () => {
+                    const nameEl = document.getElementById('pfName');
+                    const qEl = document.getElementById('pfMaxQuality');
+                    const sEl = document.getElementById('pfSortOrder');
+                    if (nameEl) nameEl.value = prof;
+                    if (qEl) qEl.value = String(item?.max_quality || '');
+                    if (sEl) sEl.value = so;
+                    updateProfileLinks();
+                });
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'btn secondary btn-sm';
+                delBtn.textContent = 'Delete';
+                delBtn.addEventListener('click', async () => {
+                    try {
+                        const r = await fetch('/configure/profiles/' + encodeURIComponent(prof), {
+                            method: 'DELETE',
+                            headers: authHeaders(),
+                        });
+                        if (r.ok) {
+                            alertBox('Removed rule for profile "' + prof + '".', true);
+                            await loadProfileRules();
+                        } else {
+                            const j = await r.json().catch(() => ({}));
+                            alertBox(j.detail || 'Could not remove profile rule.', false);
+                        }
+                    } catch (e) {
+                        alertBox(String(e), false);
+                    }
+                });
+                wrap.appendChild(editBtn);
+                wrap.appendChild(delBtn);
+                act.appendChild(wrap);
+                tr.appendChild(act);
+                tbody.appendChild(tr);
+            });
+            tbl.appendChild(tbody);
+            listEl.appendChild(tbl);
+        }
+        async function loadProfileRules() {
+            try {
+                const res = await fetch('/configure/profiles', {headers: authOnlyHeaders(), cache: 'no-store'});
+                if (!res.ok) return;
+                const j = await res.json().catch(() => ({}));
+                renderProfileRules(j);
+            } catch (e) {}
+        }
+        document.getElementById('btnRefreshProfileRules')?.addEventListener('click', () => loadProfileRules());
+        document.getElementById('btnSaveProfileRule')?.addEventListener('click', async () => {
+            const nameEl = document.getElementById('pfName');
+            const qEl = document.getElementById('pfMaxQuality');
+            const sEl = document.getElementById('pfSortOrder');
+            const profile = sanitizeProfileName(nameEl?.value || '');
+            if (!profile) {
+                alertBox('Enter a valid profile name (a-z, 0-9, _ or -) before saving a rule.', false);
+                nameEl?.focus();
+                return;
+            }
+            const btn = document.getElementById('btnSaveProfileRule');
+            if (btn) { btn.disabled = true; btn.textContent = 'Saving...'; }
+            try {
+                const res = await fetch('/configure/profiles', {
+                    method: 'POST',
+                    headers: authHeaders(),
+                    body: JSON.stringify({
+                        profile,
+                        max_quality: qEl?.value || '',
+                        sort_order: sEl?.value || 'best',
+                    }),
+                });
+                const j = await res.json().catch(() => ({}));
+                if (res.ok && j.ok) {
+                    alertBox('Saved quality & sort rule for profile "' + profile + '".', true);
+                    await loadProfileRules();
+                } else {
+                    alertBox(j.detail || 'Could not save profile rule.', false);
+                }
+            } catch (e) {
+                alertBox(String(e), false);
+            }
+            if (btn) { btn.disabled = false; btn.textContent = 'Save profile rule'; }
+        });
         document.getElementById('btnUsStart')?.addEventListener('click', async () => {
             const btn = document.getElementById('btnUsStart');
             if (btn) { btn.disabled = true; btn.textContent = 'Starting...'; }
@@ -3676,6 +3963,7 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         loadUploadSession();
         loadUploadTags();
         updateProfileLinks();
+        loadProfileRules();
     }
     function bindAuthHandlers() {
         document.getElementById('loginForm')?.addEventListener('submit', async (e) => {
@@ -5137,6 +5425,165 @@ async def configure_resync(request: Request):
     )
 
 
+@router.post("/configure/backfill")
+async def configure_backfill(request: Request):
+    global _last_backfill_at
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+
+    if _resync_lock.locked() or _backfill_lock.locked():
+        return _apply_security_headers(
+            JSONResponse(
+                {"ok": False, "detail": "A channel sync or backfill is already running."},
+                status_code=429,
+                headers={"Retry-After": "5"},
+            )
+        )
+
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid JSON body."}, status_code=400))
+
+    raw_lim = body.get("batch_limit", 100)
+    if isinstance(raw_lim, bool):
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "batch_limit must be an integer."}, status_code=400))
+    try:
+        batch_limit = max(1, min(200, int(raw_lim)))
+    except (TypeError, ValueError):
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "batch_limit must be an integer."}, status_code=400))
+
+    target_chat_id = None
+    raw_cidx = body.get("channel_index")
+    if raw_cidx not in (None, ""):
+        if isinstance(raw_cidx, bool):
+            return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid channel_index."}, status_code=400))
+        try:
+            cidx = int(raw_cidx)
+        except (TypeError, ValueError):
+            return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid channel_index."}, status_code=400))
+        target_chat_id = _resolve_channel_index(cidx)
+        if target_chat_id is None:
+            return _apply_security_headers(JSONResponse({"ok": False, "detail": "Unknown channel slot."}, status_code=400))
+
+    if not getattr(Config, "USER_SESSION_STRING", ""):
+        return _apply_security_headers(
+            JSONResponse(
+                {
+                    "ok": False,
+                    "detail": "Archive backfill requires USER_SESSION_STRING. Bots cannot list old channel history; use ID-range import instead.",
+                },
+                status_code=400,
+            )
+        )
+
+    from tg_client import tg_client_manager
+    now_mono = time.monotonic()
+    if _last_backfill_at > 0 and (now_mono - _last_backfill_at) < 15.0:
+        wait_s = max(1, int(math.ceil(15.0 - (now_mono - _last_backfill_at))))
+        return _apply_security_headers(
+            JSONResponse(
+                {"ok": False, "detail": f"Backfill cooldown active. Wait {wait_s}s.", "retry_after": wait_s},
+                status_code=429,
+                headers={"Retry-After": str(wait_s)},
+            )
+        )
+
+    async with _backfill_lock:
+        _last_backfill_at = time.monotonic()
+        res = await tg_client_manager.backfill_older_messages(
+            target_chat_id=target_chat_id,
+            batch_limit=batch_limit,
+        )
+    cd = _safe_float(res.get("cooldown"), 0.0)
+    if not res.get("ok") and cd > 0:
+        wait_s = max(1, int(math.ceil(cd)))
+        return _apply_security_headers(
+            JSONResponse({**res, "retry_after": wait_s}, status_code=429, headers={"Retry-After": str(wait_s)})
+        )
+    return _apply_security_headers(JSONResponse(res, status_code=(200 if res.get("ok") else 400)))
+
+
+@router.post("/configure/scan-range")
+async def configure_scan_range(request: Request):
+    global _last_scan_range_at
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+
+    if _resync_lock.locked() or _backfill_lock.locked():
+        return _apply_security_headers(
+            JSONResponse(
+                {"ok": False, "detail": "A channel sync or scan is already running."},
+                status_code=429,
+                headers={"Retry-After": "5"},
+            )
+        )
+
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid JSON object."}, status_code=400))
+    except Exception:
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid JSON body."}, status_code=400))
+
+    raw_cidx = body.get("channel_index")
+    raw_start = body.get("start_id")
+    raw_end = body.get("end_id")
+    if any(isinstance(v, bool) for v in (raw_cidx, raw_start, raw_end)):
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "channel_index, start_id, and end_id must be integers."}, status_code=400))
+    try:
+        cidx = int(raw_cidx)
+        start_id = int(raw_start)
+        end_id = int(raw_end)
+    except (TypeError, ValueError):
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "channel_index, start_id, and end_id must be integers."}, status_code=400))
+
+    chat_id = _resolve_channel_index(cidx)
+    if chat_id is None:
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Unknown channel slot."}, status_code=400))
+    if start_id < 1 or end_id < start_id:
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid range (need 1 <= start_id <= end_id)."}, status_code=400))
+    if (end_id - start_id + 1) > 500:
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Range is capped at 500 message IDs per scan."}, status_code=400))
+
+    now_mono = time.monotonic()
+    if _last_scan_range_at > 0 and (now_mono - _last_scan_range_at) < 15.0:
+        wait_s = max(1, int(math.ceil(15.0 - (now_mono - _last_scan_range_at))))
+        return _apply_security_headers(
+            JSONResponse(
+                {"ok": False, "detail": f"Range scan cooldown active. Wait {wait_s}s.", "retry_after": wait_s},
+                status_code=429,
+                headers={"Retry-After": str(wait_s)},
+            )
+        )
+
+    from tg_client import tg_client_manager
+    async with _backfill_lock:
+        _last_scan_range_at = time.monotonic()
+        res = await tg_client_manager.scan_message_id_range(chat_id, start_id, end_id)
+    cd = _safe_float(res.get("cooldown"), 0.0)
+    if not res.get("ok") and cd > 0:
+        wait_s = max(1, int(math.ceil(cd)))
+        return _apply_security_headers(
+            JSONResponse({**res, "retry_after": wait_s}, status_code=429, headers={"Retry-After": str(wait_s)})
+        )
+    return _apply_security_headers(JSONResponse(res, status_code=(200 if res.get("ok") else 400)))
+
+
 @router.get("/configure/overrides")
 async def configure_list_overrides(request: Request):
     _check_wizard_enabled()
@@ -5613,6 +6060,38 @@ def _suggest_override_from_filename(file_name: str) -> tuple[str, str]:
     return key, title
 
 
+_GENERIC_FILENAME_RE = re.compile(
+    r"^(?:vid(?:eo)?|movie|film|clip|file|img|image|doc(?:ument)?|telegram|tg|untitled|sample|new|temp|part|ep|episode)?[\s._\-0-9a-f]*$",
+    re.IGNORECASE,
+)
+_SPLIT_HINT_RE = re.compile(r"(?:\.(?:00\d|0[1-9]\d)|\.part\s*\d+)\b", re.IGNORECASE)
+_BRACKET_GROUP_RE = re.compile(r"\[[^\]]{1,40}\]")
+_CRC_HEX_RE = re.compile(r"\[[0-9A-Fa-f]{8}\]")
+_SXXEXX_HINT_RE = re.compile(r"\bs\s*\d{1,2}\s*[._\- ]?\s*e\s*\d{1,3}\b|\b\d{1,2}x\d{1,3}\b", re.IGNORECASE)
+_LOOSE_EP_HINT_RE = re.compile(r"(?<![a-z0-9])(?:ep(?:isode)?\s*\d{1,4}|-\s*\d{2,4})(?![a-z0-9])", re.IGNORECASE)
+_YEAR_HINT_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+
+
+def _explain_unmatched_hint(file_name: str, suggested_key: str = "", media_type: str = "") -> str:
+    """Return a short plain-English tip explaining why a file likely missed metadata matching."""
+    fn = str(file_name or "").strip()
+    stem = re.sub(r"\.[a-z0-9]{2,4}$", "", fn, flags=re.IGNORECASE).strip()
+    skey = str(suggested_key or "").strip()
+    mtype = str(media_type or "").strip().lower()
+
+    if not skey or len(skey) < 3 or _GENERIC_FILENAME_RE.match(stem):
+        return "Generic filename — click Tag File to link the right title."
+    if _SPLIT_HINT_RE.search(fn):
+        return "Split file part — tag the main title or keep all parts in the same channel."
+    if len(_BRACKET_GROUP_RE.findall(fn)) >= 2 or _CRC_HEX_RE.search(fn):
+        return "Extra tags or CRC in filename — try Add Override with just the clean title."
+    if (mtype == "series" or _LOOSE_EP_HINT_RE.search(stem)) and not _SXXEXX_HINT_RE.search(stem):
+        return "No S01E01 tag found — try Add Override with episode remap or Tag File."
+    if not _YEAR_HINT_RE.search(stem) and mtype != "series":
+        return "No year in filename — try Add Override (with year) or Tag File."
+    return "No TMDB/Cinemeta match cached yet — click Add Override or Tag File."
+
+
 def _normalize_unmatched_items(raw) -> list[dict]:
     label_map = _channel_label_map()
     next_idx = len(label_map) + 1
@@ -5652,6 +6131,11 @@ def _normalize_unmatched_items(raw) -> list[dict]:
             s_title_raw = str(s_key_raw).title() if s_key_raw else auto_t
         lbl, cidx = _lbl(r.get("chat_id"), r.get("channel_index"))
         clean_key = _CTRL_RE.sub(" ", str(s_key_raw)).strip()[:200]
+        clean_mtype = _CTRL_RE.sub("", str(r.get("media_type") or "")).strip().lower()[:16]
+        raw_hint = str(r.get("hint") or "").strip()
+        hint_text = _CTRL_RE.sub(" ", raw_hint).strip()[:160] if raw_hint else _explain_unmatched_hint(
+            file_name, suggested_key=clean_key, media_type=clean_mtype
+        )
         items.append({
             "channel_label": lbl,
             "channel_index": cidx,
@@ -5659,11 +6143,12 @@ def _normalize_unmatched_items(raw) -> list[dict]:
             "file_name": file_name,
             "file_size": max(0, _safe_int(r.get("file_size"), 0)),
             "reason": _CTRL_RE.sub(" ", str(r.get("reason") or "unmatched")).strip()[:40],
+            "hint": hint_text,
             "suggested_key": clean_key,
             "suggested_match_key": clean_key,
             "suggested_title": _CTRL_RE.sub(" ", str(s_title_raw)).strip()[:200],
             "year": r.get("year") if isinstance(r.get("year"), int) else None,
-            "media_type": _CTRL_RE.sub("", str(r.get("media_type") or "")).strip().lower()[:16],
+            "media_type": clean_mtype,
         })
     return items
 
@@ -5757,6 +6242,74 @@ async def configure_unmatched(request: Request, limit: int = 100):
         logger.error(f"Failed to list unmatched media: {_sanitize_error(e)}")
         return _apply_security_headers(
             JSONResponse({"ok": False, "detail": "Failed to list unmatched files."}, status_code=500)
+        )
+
+
+@router.get("/configure/profiles")
+async def configure_list_profiles(request: Request):
+    _check_wizard_enabled()
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    fn = getattr(cache, "list_profile_prefs", None)
+    items = await asyncio.to_thread(fn) if callable(fn) else []
+    return _apply_security_headers(JSONResponse({"ok": True, "profiles": items}))
+
+
+@router.post("/configure/profiles")
+async def configure_save_profile(request: Request):
+    _check_wizard_enabled()
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    try:
+        raw_body = await request.body()
+        if len(raw_body) > 4096:
+            return _apply_security_headers(JSONResponse({"ok": False, "detail": "Payload too large."}, status_code=413))
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except Exception:
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid JSON body."}, status_code=400))
+    if not isinstance(payload, dict):
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Expected JSON object."}, status_code=400))
+
+    raw_profile = str(payload.get("profile") or "").strip()
+    max_quality = str(payload.get("max_quality") or "").strip()
+    sort_order = str(payload.get("sort_order") or "best").strip()
+    try:
+        saved = await asyncio.to_thread(cache.set_profile_prefs, raw_profile, max_quality, sort_order)
+        return _apply_security_headers(JSONResponse({"ok": True, "profile": saved}))
+    except ValueError as ve:
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": str(ve)}, status_code=400))
+    except Exception as e:
+        logger.error(f"Failed saving profile rule: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to save profile rule."}, status_code=500)
+        )
+
+
+@router.delete("/configure/profiles/{profile}")
+async def configure_delete_profile(profile: str, request: Request):
+    _check_wizard_enabled()
+    if _is_form_content_type(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unsupported content type"}, status_code=415))
+    if not _authorized(request):
+        return _apply_security_headers(JSONResponse({"detail": "Unauthorized"}, status_code=403))
+    csrf_err = _check_csrf(request)
+    if csrf_err is not None:
+        return csrf_err
+    clean_p = cache.normalize_profile(profile) if callable(getattr(cache, "normalize_profile", None)) else ""
+    if not clean_p or clean_p != str(profile or "").strip().lower():
+        return _apply_security_headers(JSONResponse({"ok": False, "detail": "Invalid profile name."}, status_code=400))
+    try:
+        deleted = await asyncio.to_thread(cache.delete_profile_prefs, clean_p)
+        return _apply_security_headers(JSONResponse({"ok": True, "deleted": bool(deleted), "profile": clean_p}))
+    except Exception as e:
+        logger.error(f"Failed deleting profile rule: {_sanitize_error(e)}")
+        return _apply_security_headers(
+            JSONResponse({"ok": False, "detail": "Failed to delete profile rule."}, status_code=500)
         )
 
 

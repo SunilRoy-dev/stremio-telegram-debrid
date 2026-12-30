@@ -419,6 +419,14 @@ def _open_and_migrate(path: str) -> sqlite3.Connection:
                 PRIMARY KEY (chat_id, msg_id)
             )
         """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS profile_prefs (
+                profile TEXT PRIMARY KEY,
+                max_quality TEXT NOT NULL DEFAULT '',
+                sort_order TEXT NOT NULL DEFAULT 'best',
+                updated_at REAL NOT NULL DEFAULT 0
+            )
+        """)
 
         # Non-destructive schema migrations for existing DBs
         _ensure_column(c, "channel_messages", "file_unique_id", "TEXT DEFAULT ''")
@@ -429,6 +437,8 @@ def _open_and_migrate(path: str) -> sqlite3.Connection:
         _ensure_column(c, "media_overrides", "description", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(c, "media_overrides", "episode_map", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(c, "media_overrides", "anime_id", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(c, "channel_cursors", "oldest_msg_id", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(c, "channel_cursors", "backfill_done", "INTEGER NOT NULL DEFAULT 0")
 
         c.execute("CREATE INDEX IF NOT EXISTS idx_kv_expires ON kv_cache (expires)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_kv_ns_expires ON kv_cache (ns, expires)")
@@ -831,7 +841,9 @@ def _cursor_touch_locked(
     added_count: Optional[int] = None,
 ) -> None:
     prev = conn.execute(
-        "SELECT last_msg_id, last_event_at, last_sync_at, indexed_count FROM channel_cursors WHERE chat_id=?",
+        "SELECT last_msg_id, last_event_at, last_sync_at, indexed_count, "
+        "COALESCE(oldest_msg_id, 0), COALESCE(backfill_done, 0) "
+        "FROM channel_cursors WHERE chat_id=?",
         (chat_id_str,),
     ).fetchone()
     if prev is not None and added_count is not None:
@@ -848,6 +860,8 @@ def _cursor_touch_locked(
     prev_msg = int(prev[0] or 0) if prev else 0
     prev_ev = float(prev[1] or 0.0) if prev else 0.0
     prev_sy = float(prev[2] or 0.0) if prev else 0.0
+    prev_oldest = int(prev[4] or 0) if prev else 0
+    prev_done = int(prev[5] or 0) if prev else 0
 
     new_msg = max(prev_msg, db_max_id)
     if last_msg_id is not None:
@@ -870,9 +884,9 @@ def _cursor_touch_locked(
 
     conn.execute(
         "INSERT OR REPLACE INTO channel_cursors "
-        "(chat_id, last_msg_id, last_event_at, last_sync_at, indexed_count) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (chat_id_str, new_msg, new_ev, new_sy, indexed_count),
+        "(chat_id, last_msg_id, last_event_at, last_sync_at, indexed_count, oldest_msg_id, backfill_done) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (chat_id_str, new_msg, new_ev, new_sy, indexed_count, prev_oldest, prev_done),
     )
 
 
@@ -899,13 +913,84 @@ def channel_cursor_update(
             logger.debug(f"channel_cursor_update failed: {e}")
 
 
+def channel_get_min_id(chat_id) -> int:
+    if conn is None or chat_id is None:
+        return 0
+    try:
+        with _db_lock:
+            row = conn.execute(
+                "SELECT COALESCE(MIN(msg_id), 0) FROM channel_messages WHERE chat_id=?",
+                (str(chat_id),),
+            ).fetchone()
+            return int(row[0] or 0) if row else 0
+    except Exception as e:
+        logger.debug(f"channel_get_min_id failed: {e}")
+        return 0
+
+
+def channel_cursor_get_backfill(chat_id) -> dict:
+    if conn is None or chat_id is None:
+        return {"oldest_msg_id": 0, "backfill_done": False}
+    try:
+        with _db_lock:
+            row = conn.execute(
+                "SELECT COALESCE(oldest_msg_id, 0), COALESCE(backfill_done, 0) "
+                "FROM channel_cursors WHERE chat_id=?",
+                (str(chat_id),),
+            ).fetchone()
+        if not row:
+            return {"oldest_msg_id": 0, "backfill_done": False}
+        return {"oldest_msg_id": int(row[0] or 0), "backfill_done": bool(row[1])}
+    except Exception as e:
+        logger.debug(f"channel_cursor_get_backfill failed: {e}")
+        return {"oldest_msg_id": 0, "backfill_done": False}
+
+
+def channel_cursor_update_backfill(
+    chat_id,
+    oldest_msg_id: Optional[int] = None,
+    backfill_done: Optional[bool] = None,
+) -> None:
+    if conn is None or chat_id is None:
+        return
+    chat_id_str = str(chat_id)
+    with _db_lock:
+        try:
+            _cursor_touch_locked(chat_id_str, added_count=0)
+            row = conn.execute(
+                "SELECT COALESCE(oldest_msg_id, 0), COALESCE(backfill_done, 0) "
+                "FROM channel_cursors WHERE chat_id=?",
+                (chat_id_str,),
+            ).fetchone()
+            cur_oldest = int(row[0] or 0) if row else 0
+            cur_done = int(row[1] or 0) if row else 0
+            new_oldest = cur_oldest
+            if oldest_msg_id is not None:
+                try:
+                    cand = max(0, int(oldest_msg_id))
+                    if cand > 0:
+                        new_oldest = cand if cur_oldest <= 0 else min(cur_oldest, cand)
+                except (TypeError, ValueError):
+                    pass
+            new_done = cur_done if backfill_done is None else (1 if backfill_done else 0)
+            conn.execute(
+                "UPDATE channel_cursors SET oldest_msg_id=?, backfill_done=? WHERE chat_id=?",
+                (new_oldest, new_done, chat_id_str),
+            )
+            conn.commit()
+        except Exception as e:
+            _safe_rollback_locked()
+            logger.debug(f"channel_cursor_update_backfill failed: {e}")
+
+
 def channel_cursors_get() -> List[dict]:
     if conn is None:
         return []
     try:
         with _db_lock:
             rows = conn.execute(
-                "SELECT chat_id, last_msg_id, last_event_at, last_sync_at, indexed_count "
+                "SELECT chat_id, last_msg_id, last_event_at, last_sync_at, indexed_count, "
+                "COALESCE(oldest_msg_id, 0), COALESCE(backfill_done, 0) "
                 "FROM channel_cursors ORDER BY chat_id ASC"
             ).fetchall()
         return [
@@ -915,6 +1000,8 @@ def channel_cursors_get() -> List[dict]:
                 "last_event_at": float(r[2] or 0.0),
                 "last_sync_at": float(r[3] or 0.0),
                 "indexed_count": int(r[4] or 0),
+                "oldest_msg_id": int(r[5] or 0),
+                "backfill_done": bool(r[6]),
             }
             for r in rows
         ]
@@ -3571,8 +3658,127 @@ def resolve_channel_index_to_chat_id(channel_index: int, configured_chat_ids: li
         return None
 
 
+_MAX_EXPORT_PROFILE_PREFS = 100
+_VALID_PROFILE_MAX_QUALITIES = ("", "2160p", "1080p", "720p", "480p")
+_VALID_PROFILE_SORT_ORDERS = ("best", "smallest", "newest")
+
+
+def normalize_profile_pref_values(max_quality: str = "", sort_order: str = "best") -> tuple[str, str]:
+    """Validate and normalize per-profile quality cap and sort order."""
+    raw_q = str(max_quality or "").strip().lower()
+    if raw_q in ("", "all", "any", "none"):
+        clean_q = ""
+    elif raw_q in ("4k", "uhd", "2160", "2160p"):
+        clean_q = "2160p"
+    elif raw_q in ("1080", "1080p", "fhd"):
+        clean_q = "1080p"
+    elif raw_q in ("720", "720p", "hd"):
+        clean_q = "720p"
+    elif raw_q in ("480", "480p", "sd"):
+        clean_q = "480p"
+    else:
+        raise ValueError("max_quality must be one of: '', '2160p', '1080p', '720p', '480p'")
+
+    raw_s = str(sort_order or "best").strip().lower()
+    if raw_s in ("", "best", "quality"):
+        clean_s = "best"
+    elif raw_s in ("smallest", "size_asc", "small"):
+        clean_s = "smallest"
+    elif raw_s in ("newest", "latest", "date_desc"):
+        clean_s = "newest"
+    else:
+        raise ValueError("sort_order must be one of: 'best', 'smallest', 'newest'")
+    return clean_q, clean_s
+
+
+def get_profile_prefs(profile: str) -> dict:
+    """Return saved quality/sort preferences for a profile, or safe defaults."""
+    clean_p = normalize_profile(profile)
+    default = {"profile": clean_p, "max_quality": "", "sort_order": "best", "updated_at": 0.0}
+    if not clean_p or conn is None:
+        return default
+    try:
+        with _db_lock:
+            row = conn.execute(
+                "SELECT max_quality, sort_order, updated_at FROM profile_prefs WHERE profile=?",
+                (clean_p,),
+            ).fetchone()
+        if not row:
+            return default
+        clean_q, clean_s = normalize_profile_pref_values(row[0] or "", row[1] or "best")
+        return {
+            "profile": clean_p,
+            "max_quality": clean_q,
+            "sort_order": clean_s,
+            "updated_at": _safe_finite_float(row[2], 0.0),
+        }
+    except Exception:
+        return default
+
+
+def list_profile_prefs() -> List[dict]:
+    """List all saved per-profile quality/sort preferences sorted by profile name."""
+    if conn is None:
+        return []
+    try:
+        with _db_lock:
+            rows = conn.execute(
+                "SELECT profile, max_quality, sort_order, updated_at "
+                "FROM profile_prefs ORDER BY profile ASC LIMIT ?",
+                (_MAX_EXPORT_PROFILE_PREFS,),
+            ).fetchall()
+    except Exception:
+        return []
+    out = []
+    for p, mq, so, upd in rows:
+        clean_p = normalize_profile(p)
+        if not clean_p:
+            continue
+        try:
+            clean_q, clean_s = normalize_profile_pref_values(mq or "", so or "best")
+        except ValueError:
+            clean_q, clean_s = "", "best"
+        out.append({
+            "profile": clean_p,
+            "max_quality": clean_q,
+            "sort_order": clean_s,
+            "updated_at": _safe_finite_float(upd, 0.0),
+        })
+    return out
+
+
+def set_profile_prefs(profile: str, max_quality: str = "", sort_order: str = "best") -> dict:
+    """Create or update per-profile quality cap and sort order."""
+    clean_p = normalize_profile(profile)
+    if not clean_p:
+        raise ValueError("Profile name must be 1-32 characters (a-z, 0-9, _ or -)")
+    clean_q, clean_s = normalize_profile_pref_values(max_quality, sort_order)
+    if conn is None:
+        raise RuntimeError("Cache database is not initialized")
+    now = time.time()
+    with _db_lock:
+        conn.execute(
+            "INSERT OR REPLACE INTO profile_prefs (profile, max_quality, sort_order, updated_at) "
+            "VALUES (?, ?, ?, ?)",
+            (clean_p, clean_q, clean_s, now),
+        )
+        conn.commit()
+    return {"profile": clean_p, "max_quality": clean_q, "sort_order": clean_s, "updated_at": now}
+
+
+def delete_profile_prefs(profile: str) -> bool:
+    """Delete saved preferences for a profile. Returns True if a row was removed."""
+    clean_p = normalize_profile(profile)
+    if not clean_p or conn is None:
+        return False
+    with _db_lock:
+        cur = conn.execute("DELETE FROM profile_prefs WHERE profile=?", (clean_p,))
+        conn.commit()
+        return (cur.rowcount or 0) > 0
+
+
 def export_user_data() -> dict:
-    """Export non-secret overrides, watch history, show_map, and upload_tags (no credentials/tokens)."""
+    """Export non-secret overrides, watch history, show_map, upload_tags, and profile_prefs (no credentials/tokens)."""
     if conn is None:
         return {
             "version": _USER_DATA_VERSION,
@@ -3580,6 +3786,7 @@ def export_user_data() -> dict:
             "watch_sessions": [],
             "show_map": [],
             "upload_tags": [],
+            "profile_prefs": [],
         }
     with _db_lock:
         ov_rows = conn.execute(
@@ -3604,6 +3811,11 @@ def export_user_data() -> dict:
             "FROM upload_tags ORDER BY tagged_at DESC, chat_id ASC, msg_id ASC LIMIT ?",
             (_MAX_EXPORT_UPLOAD_TAGS,),
         ).fetchall()
+        pp_rows = conn.execute(
+            "SELECT profile, max_quality, sort_order, updated_at "
+            "FROM profile_prefs ORDER BY profile ASC LIMIT ?",
+            (_MAX_EXPORT_PROFILE_PREFS,),
+        ).fetchall()
     return {
         "version": _USER_DATA_VERSION,
         "truncated": {
@@ -3611,6 +3823,7 @@ def export_user_data() -> dict:
             "watch_sessions": len(ws_rows) >= _MAX_EXPORT_WATCH_SESSIONS,
             "show_map": len(sm_rows) >= _MAX_EXPORT_SHOW_MAP,
             "upload_tags": len(ut_rows) >= _MAX_EXPORT_UPLOAD_TAGS,
+            "profile_prefs": len(pp_rows) >= _MAX_EXPORT_PROFILE_PREFS,
         },
         "media_overrides": [_row_to_override(r) for r in ov_rows],
         "watch_sessions": [
@@ -3646,6 +3859,16 @@ def export_user_data() -> dict:
             for r in sm_rows
         ],
         "upload_tags": [_row_to_upload_tag(r) for r in ut_rows],
+        "profile_prefs": [
+            {
+                "profile": normalize_profile(r[0] or ""),
+                "max_quality": str(r[1] or ""),
+                "sort_order": str(r[2] or "best"),
+                "updated_at": _safe_finite_float(r[3], 0.0),
+            }
+            for r in pp_rows
+            if normalize_profile(r[0] or "")
+        ],
     }
 
 
@@ -3664,6 +3887,7 @@ def import_user_data(payload: dict, merge_strategy: str = "newer_wins") -> dict:
     raw_sessions = payload.get("watch_sessions", [])
     raw_show_map = payload.get("show_map", [])
     raw_upload_tags = payload.get("upload_tags", [])
+    raw_profile_prefs = payload.get("profile_prefs", [])
     if not isinstance(raw_overrides, list):
         raise ValueError("media_overrides must be a list")
     if not isinstance(raw_sessions, list):
@@ -3672,6 +3896,8 @@ def import_user_data(payload: dict, merge_strategy: str = "newer_wins") -> dict:
         raise ValueError("show_map must be a list")
     if not isinstance(raw_upload_tags, list):
         raise ValueError("upload_tags must be a list")
+    if not isinstance(raw_profile_prefs, list):
+        raise ValueError("profile_prefs must be a list")
     if len(raw_overrides) > _MAX_EXPORT_OVERRIDES:
         raise ValueError(f"media_overrides exceeds maximum of {_MAX_EXPORT_OVERRIDES} items")
     if len(raw_sessions) > _MAX_EXPORT_WATCH_SESSIONS:
@@ -3680,6 +3906,20 @@ def import_user_data(payload: dict, merge_strategy: str = "newer_wins") -> dict:
         raise ValueError(f"show_map exceeds maximum of {_MAX_EXPORT_SHOW_MAP} items")
     if len(raw_upload_tags) > _MAX_EXPORT_UPLOAD_TAGS:
         raise ValueError(f"upload_tags exceeds maximum of {_MAX_EXPORT_UPLOAD_TAGS} items")
+    if len(raw_profile_prefs) > _MAX_EXPORT_PROFILE_PREFS:
+        raise ValueError(f"profile_prefs exceeds maximum of {_MAX_EXPORT_PROFILE_PREFS} items")
+
+    pp_params = []
+    for idx, item in enumerate(raw_profile_prefs):
+        if not isinstance(item, dict):
+            raise ValueError(f"profile_prefs[{idx}] must be an object")
+        clean_p = normalize_profile(item.get("profile", ""))
+        if not clean_p:
+            raise ValueError(f"profile_prefs[{idx}].profile must be 1-32 characters (a-z, 0-9, _ or -)")
+        clean_q, clean_s = normalize_profile_pref_values(
+            item.get("max_quality", ""), item.get("sort_order", "best")
+        )
+        pp_params.append((clean_p, clean_q, clean_s, _safe_finite_float(item.get("updated_at"), time.time())))
 
     ov_params = []
     for idx, item in enumerate(raw_overrides):
@@ -3908,6 +4148,19 @@ def import_user_data(payload: dict, merge_strategy: str = "newer_wins") -> dict:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 )
                 conn.executemany(ut_sql, ut_params)
+            if pp_params:
+                pp_sql = (
+                    "INSERT INTO profile_prefs (profile, max_quality, sort_order, updated_at) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(profile) DO UPDATE SET "
+                    "max_quality=excluded.max_quality, sort_order=excluded.sort_order, "
+                    "updated_at=excluded.updated_at "
+                    "WHERE excluded.updated_at >= profile_prefs.updated_at"
+                    if use_newer_wins else
+                    "INSERT OR REPLACE INTO profile_prefs (profile, max_quality, sort_order, updated_at) "
+                    "VALUES (?, ?, ?, ?)"
+                )
+                conn.executemany(pp_sql, pp_params)
             conn.commit()
             _overrides_cache = None
             return {
@@ -3916,6 +4169,7 @@ def import_user_data(payload: dict, merge_strategy: str = "newer_wins") -> dict:
                 "imported_watch_sessions": len(ws_params),
                 "imported_show_map": len(sm_params),
                 "imported_upload_tags": len(ut_params),
+                "imported_profile_prefs": len(pp_params),
             }
         except Exception:
             _safe_rollback_locked()
