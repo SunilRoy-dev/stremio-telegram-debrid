@@ -743,9 +743,15 @@ def test_wizard_save_returns_base_url_and_test_rclone_cooldown(isolated_env, mon
     def _noop_reconfigure():
         return None
 
+    async def _noop_async_reconfigure():
+        return None
+
     async def _fake_test_conn():
         return {"ok": True, "count": 2, "detail": "Connected"}
 
+    import tg_client
+    monkeypatch.setattr(wizard, "_last_reconfigure_at", 0.0)
+    monkeypatch.setattr(tg_client.tg_client_manager, "reconfigure", _noop_async_reconfigure)
     monkeypatch.setattr(wizard, "_on_reconfigure", _noop_reconfigure)
     monkeypatch.setattr(gdrive.gdrive_client, "test_connection", _fake_test_conn)
 
