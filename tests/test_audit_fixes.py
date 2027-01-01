@@ -94,6 +94,44 @@ def test_api_key_does_not_unlock_wizard(isolated_db, monkeypatch):
     assert config_store.verify_wizard_password("realwizardpass") is True
 
 
+def test_configure_password_page_distinguishes_user_states(isolated_db, monkeypatch):
+    # 1. Existing user with API_KEY set, no CONFIG_PASSWORD: clear message without false "or API_KEY" hint
+    monkeypatch.setenv("API_KEY", "supersecretapikey123")
+    monkeypatch.delenv("CONFIG_PASSWORD", raising=False)
+    monkeypatch.setattr(Config, "API_KEY", "supersecretapikey123")
+    monkeypatch.setattr(Config, "CONFIG_PASSWORD", "")
+    html_locked = wizard._render_password_page(first_run=False)
+    assert "Existing addon detected" in html_locked
+    assert "CONFIG_PASSWORD" in html_locked
+    assert "or <code>API_KEY</code>" not in html_locked
+    assert "cannot</strong> unlock" in html_locked
+
+    # 2. Existing user with CONFIG_PASSWORD + API_KEY: clarifies CONFIG_PASSWORD != API_KEY
+    monkeypatch.setenv("CONFIG_PASSWORD", "realwizardpass")
+    monkeypatch.setattr(Config, "CONFIG_PASSWORD", "realwizardpass")
+    html_login = wizard._render_password_page(first_run=False)
+    assert "Sign in to Configure" in html_login
+    assert "not your manifest" in html_login
+    assert "or API key" not in html_login
+
+    # 3. Brand-new user (first run)
+    html_claim = wizard._render_password_page(first_run=True)
+    assert "First-time setup" in html_claim
+    assert "Setup Token" in html_claim
+    assert "CONFIG_PASSWORD" in html_claim
+
+    # 4. Corrupted config.json
+    (isolated_db / "config.json").write_text("{bad json", encoding="utf-8")
+    html_err = wizard._render_password_page(first_run=False)
+    assert "Settings file could not be read" in html_err
+
+
+def test_pyrogram_min_channel_id_widened_for_modern_channels():
+    assert tg_client._MODERN_MIN_CHANNEL_ID == -1009999999999
+    assert tg_client._MODERN_MIN_CHANNEL_ID < -1004407203772
+    assert tg_client._MODERN_MIN_CHANNEL_ID < -1003003401546
+
+
 def test_export_import_tuning_roundtrip(monkeypatch):
     monkeypatch.setattr(Config, "DEPLOYMENT_MODE", "local_tunnel")
     monkeypatch.setattr(Config, "HLS_SEGMENT_TYPE", "fmp4")

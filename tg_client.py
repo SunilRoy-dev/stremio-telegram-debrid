@@ -35,6 +35,13 @@ from utils import get_message_filename, parse_split_info
 
 logger = logging.getLogger("tg_client")
 
+# Pyrogram 2.0.106 caps MIN_CHANNEL_ID at -1002147483647, which raises
+# `ValueError: Peer id invalid` for newer Telegram channel IDs (e.g. -1003..., -1004...).
+# Widen it safely so get_peer_type() recognizes modern channel/supergroup IDs.
+_MODERN_MIN_CHANNEL_ID = -1009999999999
+if isinstance(getattr(utils, "MIN_CHANNEL_ID", None), int) and utils.MIN_CHANNEL_ID > _MODERN_MIN_CHANNEL_ID:
+    utils.MIN_CHANNEL_ID = _MODERN_MIN_CHANNEL_ID
+
 # Optional Pyrogram error classes (matched by both type and class name for version/mock safety)
 def _optional_error(*names):
     found = []

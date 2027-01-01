@@ -1400,53 +1400,97 @@ def _render_password_page(error: str = "", first_run: bool = False) -> str:
     err = f'<div class="alert error">{markupsafe.escape(error)}</div>' if error else ""
     if first_run:
         notice = """
-        <div class="alert info">
-            <strong>First-run setup:</strong> For your safety, only the owner can claim this server.
-            Paste the one-time Setup Token from your hosting platform logs, or set
-            <code>CONFIG_PASSWORD</code> in your environment variables and restart.
-        </div>
-        <form id="claimForm" class="login-box">
-            <h2>Claim this addon</h2>
-            <div class="field"><label for="setupToken">Setup Token</label>
-            <input id="setupToken" type="password" placeholder="Paste the one-time Setup Token from logs" autocomplete="off" spellcheck="false" required></div>
-            <div class="field"><label for="newPass">Set owner password</label>
-            <input id="newPass" type="password" placeholder="Choose a strong password (min 6 chars)" autocomplete="new-password" required></div>
-            <div class="field"><label for="newPass2">Repeat password</label>
-            <input id="newPass2" type="password" placeholder="Repeat the password" autocomplete="new-password" required></div>
-            <button type="submit" class="btn primary">Claim &amp; open wizard</button>
-        </form>"""
-        return _wrap_page("Setup", notice, page_mode="claim")
+        <div class="login-box">
+            <h2>First-time setup</h2>
+            <p class="sub">
+                This is your private <strong>/configure</strong> page where you connect your Telegram channels,
+                set posters/language, and copy your Stremio or Nuvio install link.
+            </p>
+            <div class="alert info">
+                <strong>New server detected:</strong> Nobody owns this addon yet. To prove you deployed it,
+                paste the one-time <strong>Setup Token</strong> from your host&apos;s startup logs
+                (or add <code>CONFIG_PASSWORD</code> in your host&apos;s environment variables / secrets and restart).
+            </div>
+            <form id="claimForm">
+                <div class="field"><label for="setupToken">Setup Token (from server logs)</label>
+                <input id="setupToken" type="password" placeholder="Paste the one-time Setup Token from logs" autocomplete="off" spellcheck="false" required></div>
+                <div class="field"><label for="newPass">Create owner password (<code>CONFIG_PASSWORD</code>)</label>
+                <input id="newPass" type="password" placeholder="Choose a password (min 6 characters)" autocomplete="new-password" required>
+                <div class="hint">Remember this password — you will use it whenever you come back to <code>/configure</code>.</div></div>
+                <div class="field"><label for="newPass2">Repeat password</label>
+                <input id="newPass2" type="password" placeholder="Repeat the password" autocomplete="new-password" required></div>
+                <button type="submit" class="btn primary" style="width:100%;margin-top:6px;">Claim &amp; open wizard</button>
+            </form>
+        </div>"""
+        return _wrap_page("First-time setup", notice, page_mode="claim")
+
+    cfg_state = config_store._config_file_state()
+    has_env_api_key = bool(os.getenv("API_KEY", "").strip())
+
+    if cfg_state == "error":
+        corrupt_msg = """
+        <div class="login-box">
+            <h2>Settings file could not be read</h2>
+            <p class="sub">
+                An existing <code>data/config.json</code> file was found, so this server knows you are not a new user —
+                but the file looks damaged or unreadable.
+            </p>
+            <div class="alert error" style="text-align:left;">
+                <strong>How to fix:</strong> Repair or delete <code>data/config.json</code>, make sure the folder is writable,
+                and restart the app. (Adding <code>CONFIG_PASSWORD</code> alone will not unlock a broken config file.)
+            </div>
+        </div>"""
+        return _wrap_page("Config Error", corrupt_msg, page_mode="locked")
 
     if not config_store.can_unlock_wizard():
-        locked_msg = """
+        if has_env_api_key:
+            reason_html = """
+            <div class="alert info" style="text-align:left;">
+                <strong>Existing addon detected:</strong> Your <code>API_KEY</code> and/or settings are already set,
+                so this addon knows you are an existing user (not a first-time setup).
+                <br><br>
+                <strong>Why didn&apos;t it open automatically?</strong><br>
+                Your <code>API_KEY</code> only protects your Stremio / Nuvio / M3U links.
+                For security, it <strong>cannot</strong> unlock <code>/configure</code> — otherwise anyone who gets
+                your shared playlist link could view or change your Telegram settings.
+            </div>"""
+        else:
+            reason_html = """
+            <div class="alert info" style="text-align:left;">
+                <strong>Existing addon detected:</strong> Credentials or a config file are already present,
+                so first-time setup is closed for your safety.
+            </div>"""
+        locked_msg = f"""
         <div class="login-box">
-            <h2>Wizard Locked</h2>
-            <div class="alert info" style="margin-top: 14px; text-align: left;">
-                This instance has credentials or a config file already present. To access the web wizard,
-                please add <code>CONFIG_PASSWORD</code> or <code>API_KEY</code> to your environment variables / secrets
-                (or repair a corrupted <code>data/config.json</code>).
-            </div>
+            <h2>Set a wizard password to unlock</h2>
+            <p class="sub">Add a separate <code>CONFIG_PASSWORD</code> so only you can open this settings page.</p>
+            {reason_html}
+            <ol class="setup-steps">
+                <li>Open your host&apos;s <strong>Environment Variables / Secrets</strong> (for example: Hugging Face &rarr; <strong>Settings &rarr; Variables and secrets</strong>, Render &rarr; <strong>Environment</strong>, or your local <code>.env</code>).</li>
+                <li>Add a new secret named <code>CONFIG_PASSWORD</code> (at least 6 characters, different from <code>API_KEY</code>).</li>
+                <li>Restart the addon, refresh this page, and sign in with that password.</li>
+            </ol>
+            <div class="hint" style="margin-top:12px;">Your addon keeps streaming normally in Stremio &amp; Nuvio while this page is locked.</div>
         </div>"""
         return _wrap_page("Locked", locked_msg, page_mode="locked")
 
-    has_api_key = bool(os.getenv("API_KEY", "").strip()) and config_store._config_file_state() != "error"
-    sub_text = (
-        "This configuration wizard is protected. Enter your owner password or API key to unlock it."
-        if has_api_key
-        else "This configuration wizard is protected. Only the owner who deployed this addon can unlock it."
+    api_key_note = (
+        '<div class="hint" style="margin-top:6px;">Use <code>CONFIG_PASSWORD</code> here — not your manifest <code>API_KEY</code> (which is only for Stremio / Nuvio / M3U links).</div>'
+        if has_env_api_key
+        else ""
     )
-    placeholder = "Enter owner password or API key" if has_api_key else "Enter the owner password"
 
     return _wrap_page(
-        "Locked",
+        "Sign in",
         f"""
     <form id="loginForm" class="login-box">
-        <h2>Owner access</h2>
-        <p class="sub">{sub_text}</p>
+        <h2>Sign in to Configure</h2>
+        <p class="sub">This is your private admin page for connecting Telegram channels, picking poster languages, and copying install links.</p>
         {err}
-        <div class="field"><label for="pass">Password</label>
-        <input id="pass" type="password" placeholder="{placeholder}" autocomplete="current-password"></div>
-        <button type="submit" class="btn primary">Unlock</button>
+        <div class="field"><label for="pass">Owner password (<code>CONFIG_PASSWORD</code>)</label>
+        <input id="pass" type="password" placeholder="Enter your CONFIG_PASSWORD" autocomplete="current-password">
+        {api_key_note}</div>
+        <button type="submit" class="btn primary" style="width:100%;margin-top:6px;">Unlock settings</button>
     </form>""",
         page_mode="login",
     )
@@ -1663,13 +1707,31 @@ def _render_wizard(
 
     html = f"""
     <div class="wizard-header">
-        <h1>Configuration Wizard</h1>
-        <p>Set up your Telegram Stremio addon without touching env files. Changes are validated and applied instantly.</p>
+        <h1>Setup &amp; Settings</h1>
+        <p>Connect your private Telegram channels (and optionally Google Drive) to watch your own videos in <strong>Stremio</strong>, <strong>Nuvio</strong>, or <strong>VLC / MPV / Kodi</strong>.</p>
         <div class="stats-row">
             <div class="stat"><span class="stat-num" id="statCache">{cached_entries}</span><span class="stat-label">cached entries</span></div>
             <div class="stat"><span class="stat-num" id="statSessions">{watch_sessions}</span><span class="stat-label">watch sessions</span></div>
             <div class="stat"><span class="stat-num" id="statShows">{tracked_shows}</span><span class="stat-label">tracked shows</span></div>
         </div>
+    </div>
+
+    <div class="quickstart-card">
+        <div class="manifest-title">Quick Start &mdash; 3 simple steps</div>
+        <ol class="setup-steps" style="margin-top:8px;">
+            <li><strong>Fill in Section 1</strong> below with your Telegram API details and channel ID (the only required step).</li>
+            <li><strong>Click &ldquo;Save &amp; apply&rdquo;</strong> at the bottom of the page.</li>
+            <li><strong>Copy your Addon URL</strong> and paste it into Stremio (&rarr; Add-ons) or Nuvio (&rarr; Settings &rarr; Add-ons).</li>
+        </ol>
+        <details class="key-guide">
+            <summary>Confused about keys &amp; passwords? What each one does</summary>
+            <ul>
+                <li><code>CONFIG_PASSWORD</code> &mdash; Unlocks <strong>this settings page</strong> (<code>/configure</code>). Keep it private.</li>
+                <li><code>API_KEY</code> &mdash; Optional lock on your <strong>Stremio / Nuvio / M3U links</strong>. It is safe to put in your player app, and <em>cannot</em> open this settings page.</li>
+                <li><code>USER_SESSION_STRING</code> &mdash; Lets the addon read your private channels and videos over 2 GB (recommended over a bot token).</li>
+                <li><code>TMDB_API_KEY</code> &mdash; Optional free key for posters, genres, and your language (without it, English Cinemeta posters are used automatically).</li>
+            </ul>
+        </details>
     </div>
 
     <div id="statusAlertBanner" class="alert {alert_cls}" style="{alert_style}" role="status">
@@ -1683,17 +1745,74 @@ def _render_wizard(
     <div id="alerts"></div>
 
     <div id="manifestBox" class="manifest-card" style="{manifest_display}">
-        <div class="manifest-title">Addon Manifest URL</div>
+        <div class="manifest-title">Your Addon Install URL</div>
         <div class="copy-row">
             <input id="savedManifestUrl" type="text" readonly value="{esc_manifest}">
             <button type="button" class="btn secondary" id="btnCopyManifest">Copy URL</button>
         </div>
-        <div class="hint">Paste this URL into Stremio &rarr; Add-ons to install your addon. Keep API-keyed URLs private.</div>
+        <div class="hint">Paste this URL into <strong>Stremio &rarr; Add-ons</strong> or <strong>Nuvio &rarr; Settings &rarr; Add-ons</strong>. If it contains your API key, only share it with people you trust.</div>
     </div>
 
-    <div id="profileLinksBox" class="manifest-card profile-links-card" data-base-url="{esc_base_url}">
-        <div class="manifest-title">Family Profile &amp; Playlist Links</div>
-        <div class="hint" style="margin-top:4px;">Generate separate watch-history links for Stremio or Nuvio (<code>/p/&lt;name&gt;/manifest.json</code>), a compact Nuvio Collections import link (<code>/nuvio-collections.json</code>), and an M3U playlist link for VLC, MPV, or Kodi (<code>/playlist.m3u</code>).</div>
+    <div class="group-label">Essential Setup (start here)</div>
+
+    <details class="sec" open>
+        <summary>1. Connect Telegram <span class="tag">required</span></summary>
+        <p class="hint" style="margin-top:8px;">Links this addon to the private Telegram channels where your videos live. Click <strong>Test Telegram connection</strong> after filling it in.</p>
+        <div class="grid">
+            {_field("API_ID", "API ID", values, "1234567", input_type="number", min_val="1")}
+            {_field("API_HASH", "API Hash", values, "0123456789abcdef0123456789abcdef", secret=True,
+                    hint="From my.telegram.org → API development tools")}
+        </div>
+        <div class="grid">
+            {_field("USER_SESSION_STRING", "User Session String (recommended)", values, "", secret=True,
+                    hint="Needed for files > 2 GB and public channels. Generate with the session notebook in /deployment/colab")}
+            {_field("BOT_TOKEN", "Bot Token (fallback)", values, "123456:ABC-DEF...", secret=True,
+                    hint="Bot must be admin in the target channels")}
+        </div>
+        <div class="grid">
+            {_field("TELEGRAM_CHANNEL_ID", "Media Channel IDs", values, "-1001234567890, -1009876543210",
+                    hint="Comma-separated. Right-click a channel in Telegram Desktop → Copy ID (needs developer mode)")}
+            {_field("LOG_CHANNEL_ID", "Log Channel ID (optional)", values, "-1001122334455",
+                    hint="Play/seek/stop logs with your region time, date, year and play counts are posted here")}
+        </div>
+        <button type="button" class="btn secondary" id="btnTest">Test Telegram connection</button>
+        <span id="testResult" class="test-result"></span>
+    </details>
+
+    <details class="sec">
+        <summary>2. Public URL, API key &amp; password <span class="tag rec">recommended</span></summary>
+        <p class="hint" style="margin-top:8px;">Sets the web address used in video links, lets you lock your Stremio URL with an <code>API_KEY</code>, and lets you change your <code>CONFIG_PASSWORD</code>.</p>
+        <div class="grid">
+            {_field("ADDON_URL", "Public Addon URL", values, "https://your-app.onrender.com",
+                    hint="Where this addon is reachable (used to build stream URLs)")}
+            {_field("API_KEY", "Manifest API Key (optional)", values, "", secret=True,
+                    hint="If set, the manifest is only served at /&lt;key&gt;/manifest.json (does NOT unlock /configure)")}
+        </div>
+        <div class="grid">
+            {_field("TIMEZONE", "Timezone for logs", values, "Asia/Kolkata",
+                    hint="IANA name or UTC+05:30 offset")}
+            {_field("CONFIG_PASSWORD", "Wizard password", values, "", secret=True, input_type="password",
+                    hint="Leave empty to keep the current password (changing logs out other sessions)")}
+        </div>
+    </details>
+
+    <details class="sec">
+        <summary>3. Posters &amp; language (TMDB) <span class="tag opt">optional</span></summary>
+        <p class="hint" style="margin-top:8px;">Adds better movie/show posters and titles in your language. You can skip this — English Cinemeta posters work automatically without a key.</p>
+        <div class="grid">
+            {_field("TMDB_API_KEY", "TMDB API Key (optional)", values, "", secret=True,
+                    hint="Free key from themoviedb.org. Enables TMDB posters + localized titles. Without it, Cinemeta (English) is used")}
+            <div class="field">
+                <label for="f_TMDB_LANGUAGE">Poster / title language</label>
+                <select id="f_TMDB_LANGUAGE" data-key="TMDB_LANGUAGE">{lang_options}</select>
+                <div class="hint">Applied as the TMDB language= parameter</div>
+            </div>
+        </div>
+    </details>
+
+    <details class="sec" id="profileLinksBox" data-base-url="{esc_base_url}">
+        <summary>Family profiles, Nuvio Collections &amp; VLC/M3U links <span class="tag opt">optional</span></summary>
+        <div class="hint" style="margin-top:8px;">Make separate links for each family member (so Continue Watching stays separate), a compact Nuvio Collections import link (<code>/nuvio-collections.json</code>), or an M3U playlist for VLC, MPV, or Kodi (<code>/playlist.m3u</code>).</div>
         <div class="grid" style="margin:12px 0 8px;">
             <div class="field">
                 <label for="pfName">Profile name (optional, a-z, 0-9, _ or -)</label>
@@ -1752,11 +1871,12 @@ def _render_wizard(
             <button type="button" class="btn secondary btn-sm" id="btnRefreshProfileRules">Refresh rules</button>
         </div>
         <div id="profileRulesList" style="margin-top:10px;"></div>
-    </div>
+    </details>
 
-    <div class="health-card" id="healthCard">
-        <div class="health-head">
-            <div class="health-title">Live Index, Cooldown &amp; Health</div>
+    <details class="sec" id="healthCard">
+        <summary>Live status, index &amp; bandwidth monitor <span class="tag opt">info</span></summary>
+        <div class="health-head" style="margin-top:10px;">
+            <div class="hint" style="margin-top:0;">Shows how many files are indexed, whether <code>ffmpeg</code> is ready, and monthly outbound data usage.</div>
             <button type="button" class="btn secondary btn-sm" id="btnRefreshHealth">Refresh</button>
         </div>
         <div id="healthWarning" class="alert warn" style="{warn_banner_style}">{markupsafe.escape(warn_banner_text)}</div>
@@ -1781,59 +1901,11 @@ def _render_wizard(
             <div class="hint" id="bwSub">{markupsafe.escape(bw_sub_text)}</div>
         </div>
         <div id="hChannels" class="h-channels"></div>
-    </div>
-
-    <details class="sec" open>
-        <summary>1. Telegram credentials <span class="tag">required</span></summary>
-        <div class="grid">
-            {_field("API_ID", "API ID", values, "1234567", input_type="number", min_val="1")}
-            {_field("API_HASH", "API Hash", values, "0123456789abcdef0123456789abcdef", secret=True,
-                    hint="From my.telegram.org → API development tools")}
-        </div>
-        <div class="grid">
-            {_field("USER_SESSION_STRING", "User Session String (recommended)", values, "", secret=True,
-                    hint="Needed for files > 2 GB and public channels. Generate with the session notebook in /deployment/colab")}
-            {_field("BOT_TOKEN", "Bot Token (fallback)", values, "123456:ABC-DEF...", secret=True,
-                    hint="Bot must be admin in the target channels")}
-        </div>
-        <div class="grid">
-            {_field("TELEGRAM_CHANNEL_ID", "Media Channel IDs", values, "-1001234567890, -1009876543210",
-                    hint="Comma-separated. Right-click a channel in Telegram Desktop → Copy ID (needs developer mode)")}
-            {_field("LOG_CHANNEL_ID", "Log Channel ID (optional)", values, "-1001122334455",
-                    hint="Play/seek/stop logs with your region time, date, year and play counts are posted here")}
-        </div>
-        <button type="button" class="btn secondary" id="btnTest">Test Telegram connection</button>
-        <span id="testResult" class="test-result"></span>
     </details>
 
-    <details class="sec">
-        <summary>2. Addon URL &amp; access</summary>
-        <div class="grid">
-            {_field("ADDON_URL", "Public Addon URL", values, "https://your-app.onrender.com",
-                    hint="Where this addon is reachable (used to build stream URLs)")}
-            {_field("API_KEY", "Manifest API Key (optional)", values, "", secret=True,
-                    hint="If set, the manifest is only served at /&lt;key&gt;/manifest.json")}
-        </div>
-        <div class="grid">
-            {_field("TIMEZONE", "Timezone for logs", values, "Asia/Kolkata",
-                    hint="IANA name or UTC+05:30 offset")}
-            {_field("CONFIG_PASSWORD", "Wizard password", values, "", secret=True, input_type="password",
-                    hint="Leave empty to keep the current password (changing logs out other sessions)")}
-        </div>
-    </details>
-
-    <details class="sec">
-        <summary>3. Posters, genres &amp; language (TMDB)</summary>
-        <div class="grid">
-            {_field("TMDB_API_KEY", "TMDB API Key (optional)", values, "", secret=True,
-                    hint="Free key from themoviedb.org. Enables TMDB posters + localized titles. Without it, Cinemeta (English) is used")}
-            <div class="field">
-                <label for="f_TMDB_LANGUAGE">Poster / title language</label>
-                <select id="f_TMDB_LANGUAGE" data-key="TMDB_LANGUAGE">{lang_options}</select>
-                <div class="hint">Applied as the TMDB language= parameter</div>
-            </div>
-        </div>
-    </details>
+    <details class="sec advanced-hub" id="advancedToolsHub">
+        <summary>Optional &amp; Advanced Tools <span class="tag adv">skip if you&apos;re new</span></summary>
+        <p class="hint" style="margin-top:8px;">Your addon already works fine with the defaults. Open this only if you want rate limiting, Google Drive, Cloudflare proxy, manual title fixes, backups, or older-file scanning.</p>
 
     <details class="sec">
         <summary>4. Cache &amp; protection</summary>
@@ -2388,6 +2460,8 @@ def _render_wizard(
         </div>
     </details>
 
+    </details>
+
     <div class="actions">
         <button type="button" class="btn primary" id="btnSave">Save &amp; apply</button>
         <button type="button" class="btn secondary" id="btnResync">Resync channels</button>
@@ -2777,6 +2851,8 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
         setVal('qt_year', item.year ? String(item.year) : '');
         const mt = String(item.media_type || '').toLowerCase();
         setVal('qt_type', (mt === 'series' || mt === 'movie') ? mt : 'movie');
+        const hub = document.getElementById('advancedToolsHub');
+        if (hub) hub.open = true;
         const det = document.getElementById('secUploadSession');
         if (det) det.open = true;
         const targetEl = document.getElementById('qt_title') || document.getElementById('qt_msg_id');
@@ -2945,6 +3021,8 @@ def _wrap_page(inner_title: str, body: str, page_mode: str = "wizard") -> str:
             epText = ov.episode_map.trim();
         }
         setVal('ov_episode_map', epText);
+        const hub = document.getElementById('advancedToolsHub');
+        if (hub) hub.open = true;
         const det = document.getElementById('secOverrides');
         if (det) det.open = true;
         const keyEl = document.getElementById('ov_key');
@@ -4085,6 +4163,20 @@ h1 {{ font-family:'Plus Jakarta Sans',sans-serif; font-size:1.7rem; letter-spaci
 .sec {{ padding:20px 24px; margin-bottom:16px; }}
 .sec summary {{ font-family:'Plus Jakarta Sans',sans-serif; font-weight:600; cursor:pointer; user-select:none; outline:none; }}
 .sec summary .tag {{ font-size:.66rem; background:rgba(239,68,68,.15); color:var(--red); border:1px solid rgba(239,68,68,.4); padding:2px 8px; border-radius:99px; margin-left:8px; vertical-align:middle; }}
+.sec summary .tag.rec {{ background:rgba(96,165,250,.15); color:var(--accent); border-color:rgba(96,165,250,.4); }}
+.sec summary .tag.opt {{ background:rgba(161,161,170,.12); color:var(--text2); border-color:rgba(161,161,170,.35); }}
+.sec summary .tag.adv {{ background:rgba(245,158,11,.14); color:#fcd34d; border-color:rgba(245,158,11,.4); }}
+.quickstart-card {{ background:linear-gradient(180deg,rgba(37,99,235,.09),rgba(24,24,27,.95)); border:1px solid rgba(96,165,250,.35); border-radius:12px; padding:18px 22px; margin-bottom:16px; }}
+.setup-steps {{ margin:10px 0 0 20px; font-size:.86rem; color:var(--text2); line-height:1.65; }}
+.setup-steps li {{ margin-bottom:6px; }}
+.setup-steps strong {{ color:var(--text); }}
+.setup-steps code, .key-guide code, .login-box code {{ background:#27272a; padding:1px 5px; border-radius:4px; font-size:.78rem; color:var(--text); }}
+.key-guide {{ margin-top:12px; padding-top:10px; border-top:1px solid rgba(96,165,250,.22); font-size:.82rem; color:var(--text2); }}
+.key-guide summary {{ cursor:pointer; font-weight:600; color:var(--accent); outline:none; }}
+.key-guide ul {{ margin:8px 0 0 18px; line-height:1.6; }}
+.group-label {{ font-size:.72rem; font-weight:700; text-transform:uppercase; letter-spacing:.08em; color:var(--text2); margin:18px 0 8px 4px; }}
+.advanced-hub {{ border-style:dashed; }}
+.advanced-hub > .sec {{ margin-top:12px; margin-bottom:10px; padding:16px 18px; background:#0f0f12; }}
 .grid {{ display:grid; grid-template-columns:1fr; gap:14px; margin:18px 0 6px; }}
 @media(min-width:640px) {{ .grid {{ grid-template-columns:1fr 1fr; }} }}
 .field label, .login-box label {{ display:block; font-size:.78rem; font-weight:600; color:var(--text2); margin-bottom:6px; text-transform:uppercase; letter-spacing:.04em; }}
